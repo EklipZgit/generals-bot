@@ -250,17 +250,28 @@ function Invoke-ReplayTrueMapDump {
     $legacyGiorPath = Join-Path $Map.Directory.FullName "$replayId.gior"
     $server = Get-ReplayServerFromLogFolder -LogFolderPath $Map.Directory.FullName
 
-    # ReplayTxtmapDump walks S3 -> server /api/replay backup (only when
-    # /api/serverSettings reports aws_replay_saving_down) -> S3, checks the
-    # local replay_data/ outage fallback first, simulates to $Turn, and
-    # refuses to write a "true" map that contradicts the bot's visible tiles.
+    # ReplayTxtmapDump walks S3 -> server /api/replay backup -> S3 (the
+    # backup is always tried: replays written while saving was down live
+    # there until backfilled, regardless of the current saving state),
+    # checks the local replay_data/ outage fallback first, simulates to
+    # $Turn, and refuses to write a "true" map that contradicts the bot's
+    # visible tiles.
     # A cached .gior is reused instead of re-downloading; a .gior left in the
     # log folder by older runs is still read (read-only), but new downloads
-    # always land in the cache.
+    # always land in the cache. A zero-byte cache file is the corpse of an
+    # interrupted download (killed scan/host) and would otherwise poison the
+    # cache permanently: the dumper prefers --replay-file and then dies with
+    # 'replay bytes failed to decode' on every turn of the game.
+    if ((Test-Path $giorPath) -and (Get-Item $giorPath).Length -eq 0)
+    {
+        Remove-Item $giorPath -Force -ErrorAction SilentlyContinue
+    }
     $nodeArgs = @($dumper)
+    $usedCachedReplayFile = $false
     if (Test-Path $giorPath)
     {
         $nodeArgs += @('--replay-file', $giorPath)
+        $usedCachedReplayFile = $true
     }
     elseif (Test-Path $legacyGiorPath)
     {
@@ -290,7 +301,39 @@ function Invoke-ReplayTrueMapDump {
         $nodeArgs += @('--moves-turns', "$MovesTurns")
     }
     Write-Host "dumping true map state for replay $replayId turn $Turn (server=$server)"
-    $dumpOutput = & node @nodeArgs 2>&1
+    # ScanRecentGamesForFogDesyncs.ps1 scans batches of games where some
+    # replays are not yet published; node exits nonzero after printing
+    # 'replay unavailable' to stderr. In hosts where native stderr respects
+    # ErrorActionPreference (the scan sets it to Stop) every stderr line -
+    # including benign ones like the view-orientation notice - becomes a
+    # terminating NativeCommandError that kills the pipeline mid-dump, before
+    # node finishes writing the truemap. That behavior applies to plain
+    # Windows PowerShell 5.1 stderr redirections (both 2>&1 and 2>file), and
+    # $PSNativeCommandUseErrorActionPreference only exists in PowerShell 7.3+,
+    # so the only host-proof invocation is System.Diagnostics.Process: stderr
+    # is captured in-process and never enters a PowerShell error stream at
+    # all. Both streams are tiny here (the truemap itself goes to --out), so
+    # sequential reads cannot deadlock.
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = 'node'
+    $psi.Arguments = (($nodeArgs | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join ' ')
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $stdoutText = $proc.StandardOutput.ReadToEnd()
+    $stderrText = $proc.StandardError.ReadToEnd()
+    $proc.WaitForExit()
+    $nodeExitCode = $proc.ExitCode
+    $dumpOutput = @()
+    foreach ($text in @($stdoutText, $stderrText))
+    {
+        if (-not [string]::IsNullOrEmpty($text))
+        {
+            $dumpOutput += ($text -split "`r?`n" | Where-Object { $_.Length -gt 0 })
+        }
+    }
 
     # MOVES|<playerIndex>|<queue_player_moves_str>|<username> marker lines list
     # the moves each player successfully executed over the next MovesTurns
@@ -310,8 +353,21 @@ function Invoke-ReplayTrueMapDump {
     }
     $dumpOutput | ForEach-Object { Write-Host "    $_" }
 
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $trueMapPath))
+    if ($nodeExitCode -ne 0 -or -not (Test-Path $trueMapPath))
     {
+        if ($usedCachedReplayFile -and (Test-Path $giorPath))
+        {
+            # A truncated-but-nonzero cache corpse (interrupted download)
+            # decodes badly exactly like this. Purge it and retry once; the
+            # retry drops into the download branch, so it cannot loop.
+            Write-Warning "cached replay bytes for $replayId failed to decode; purging cache and re-downloading."
+            Remove-Item $giorPath -Force -ErrorAction SilentlyContinue
+            if ($NoVerify)
+            {
+                return Invoke-ReplayTrueMapDump -Map $Map -Turn $Turn -PlayerIndex $PlayerIndex -MovesTurns $MovesTurns -NoVerify
+            }
+            return Invoke-ReplayTrueMapDump -Map $Map -Turn $Turn -PlayerIndex $PlayerIndex -MovesTurns $MovesTurns
+        }
         Write-Warning "true-state dump failed for replay $replayId turn $Turn; generating test without a truemap."
         return $null
     }

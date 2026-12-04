@@ -1,0 +1,45 @@
+|   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   
+        bG1     M   M   M                               M   M
+                        C42                                     M   M       M   C47
+                M
+                M           C43     M       M
+    C47             M       M                               M   C42
+                M   M   M           M   M           C43                 M   aG1
+                                                            M               M
+            M                           M                           M       M
+        M                                       M   M       M       M
+    M           M
+M       M               M           M   M           M   M
+            M           M                                               M   M
+M   M       M                   M       M   M           M       M       M
+M       M   M   M               M           M                   M
+            M   M       M           M           M   M       M
+M   M               M                   M   M   M
+                    M               C45             M           M   M
+            M                                                   M               M
+        M               M               C45     M   M       M   M               M
+M                       C42 M   M   C48                 M       M           M
+|   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   
+turn=1
+player_index=0
+mode=1v1
+aUsername=Human.exe
+aStars=77
+aScore=1
+aTiles=1
+aStandingArmy=0
+aCityCount=1
+aGeneral=19,5
+aDead=False
+aLeftGame=True
+aLeftGameTurn=460
+bUsername=q4523654
+bStars=47
+bScore=1
+bTiles=1
+bStandingArmy=0
+bCityCount=1
+bGeneral=2,0
+bDead=False
+bLeftGame=False
+bLeftGameTurn=-1

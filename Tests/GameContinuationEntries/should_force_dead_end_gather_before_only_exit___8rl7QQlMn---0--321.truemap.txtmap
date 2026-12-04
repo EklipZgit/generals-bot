@@ -1,0 +1,63 @@
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+     M              M
+M                   M    M    M              M         a4   M         M              M    M
+M         M                        M    a2   a2   a2   a2   a2        M    M         M
+M              a4        M    a4   a3   a3   a3   a2   a2   a2   M    a5   M    a1   a1   aC6
+               a4   M    b4   M    M    b4   M    a2   M    a1   M    a58  a1   a1   M    M
+     M    M    a5   a5   b4   a3   a3   b3   b3   M    a3   a1   a1   aG41 a2   a1   a1   aC3
+     M    M    a4   b4   b4   b4   M    b3   b3   a3   a3   a3   a3   a2   a2   a1   M    M
+          M    M    a4   b5   M    a5   a3   a3   a3   a3   a3   a3   a2   a2   a1   a1
+     M              M    b5   a4   a3   a3   C48  M    a1   a1   a12  aC15 a5   aC36 M
+          M         b3   b3   a3   a3   M         C48  M    M    a2   a2   a1   a4
+     M    M    M    b4   b4   M    a3   a2                  a1   a12  a1   M    M
+                    M    b2   b3   a2   a2                  a2   a2   a2                  M
+                         b5   M    a1   a1   a3   b3   b2   a2   M    M    M
+                    M                   M    b3   b2   b2   M                        M
+               M                             b3   b2   b3   b3   b3        M         M
+          M              b5   b2   bC18 b2   b2   bC23      M    b4             M
+                              b2   M    M    b4   b2   M    b3   b3   b3        M    M
+     M              M    b2   b1   b1   b1   M    b2   b3   b3   b3             M
+                    M         M    b1   b1   b1   bG67 M    M    b3
+                                   b1   M    b1   b30  b1   M                        M
+M              b1   b1   b1   bC2  b1   b1   b9   b2   bC3  b1   b2
+     M              M    M    M                        M
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+turn=321
+player_index=0
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=1
+mode=1v1
+aUsername=Human.exe
+aStars=76
+aScore=371
+aTiles=85
+aStandingArmy=286
+aCityCount=5
+aGeneral=14,5
+aDead=False
+aLeftGame=False
+aLeftGameTurn=-1
+aAggressionFactor=0
+aDelta25Tiles=5
+aDelta25Score=137
+aCityGainedTurn=0
+aCityLostTurn=0
+aLastSeenMoveTurn=321
+aKnowsKingLocation=False
+bUsername=zzd_bot release
+bStars=72
+bScore=315
+bTiles=70
+bStandingArmy=245
+bCityCount=5
+bGeneral=10,18
+bDead=False
+bLeftGame=False
+bLeftGameTurn=-1
+bAggressionFactor=169
+bDelta25Tiles=5
+bDelta25Score=69
+bCityGainedTurn=296
+bCityLostTurn=0
+bLastSeenMoveTurn=297
+bKnowsKingLocation=False

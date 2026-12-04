@@ -9,7 +9,8 @@ from Gather import GatherDebug
 from Path import Path
 from Sim.GameSimulator import GameSimulatorHost
 from TestBase import TestBase
-from base.client.tile import TILE_EMPTY
+from base.client.map import MapBase
+from base.client.tile import TILE_EMPTY, Tile
 from bot_ek0x45 import EklipZBot
 from BotModules.BotTimings import BotTimings
 
@@ -1029,3 +1030,97 @@ b1   b1   b1   b1   b1   b1   bG1
         self.assertEqual(2, playerMap.At(7, 12).army)
         self.assertEqual(2, playerMap.At(6, 12).army)
         self.assertEqual(2, playerMap.At(9, 18).army)
+
+    def test_should_not_late_gather_through_drained_1s(self):
+        # Live game turns 151-165: the bot ran "MAIN GATHER OUTER" along the
+        # 11,5->10,5->9,5->8,5->8,4->7,4->6,4->5,4->4,4->4,5->3,5->2,5->2,6->2,7->2,8->2,9
+        # chain but ordered it front-segment-first: it gathered 6,4->5,4->4,4->4,5 on
+        # t151-153, then only started pulling the 11,5->8,5 tail on t156. The tail stack
+        # then had to re-cross 8,4->7,4->6,4->5,4->4,4->4,5 on t160-165 while those tiles
+        # sat at 1 army - ~3 wasted turns vs pulling the whole chain tail-first from t151.
+        # Spec: the chain is either pulled tail-first immediately, or the 2s are left
+        # alone - never a late gather that re-crosses tiles we already drained.
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_late_gather_through_drained_1s___W4n-vudVl---0--151.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_late_gather_through_drained_1s___W4n-vudVl---0--151.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 151, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=151)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 151
+        # simHost.queue_player_moves_str(general.player, '6,4->5,4->4,4->4,5  3,16->3,15->2,15  11,5->10,5->9,5  4,5->3,5  9,5->8,5->8,4->7,4->6,4->5,4->4,4->4,5->3,5->2,5->2,6->2,7->2,8->2,9  3,9->2,9->2,10  3,10->2,10->1,10')  # replay line for Human.exe
+        # proof: pull the whole chain tail-first from turn 1 - every hop lands on an
+        # ungathered 2, so no move ever lands on a drained friendly tile.
+        # simHost.queue_player_moves_str(general.player, '11,5->10,5->9,5->8,5->8,4->7,4->6,4->5,4->4,4->4,5->3,5->2,5->2,6->2,7->2,8->2,9  3,16->3,15->2,15  3,9->2,9->2,10  3,10->2,10->1,10')
+        simHost.queue_player_moves_str(1, '9,6->9,7->9,8->9,9  18,5->18,6->17,6  11,10->11,9  8,8->8,9  11,4->12,4->13,4->14,4->15,4->15,5->16,5  17,4->16,4->16,5  16,9->16,8  16,5->16,6->17,6->17,7->17,8->16,8->15,8->15,9->14,9->13,9')  # replay moves: zzd_bot release
+        simHost.include_assert_no_low_value_gather_crossings()
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=14)
+        self.assertNoFriendliesKilled(map, general)
+
+    def _load_continue_gather_branch_sim(self, debugMode: bool) -> typing.Tuple[GameSimulatorHost, MapBase, Tile, MapBase]:
+        mapFile = 'GameContinuationEntries/should_continue_gather_branch_after_initial_leaf_move___D48mSlH5o---0--200.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_continue_gather_branch_after_initial_leaf_move___D48mSlH5o---0--200.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 200, fill_out_tiles=True)
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=200)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 200
+        # simHost.queue_player_moves_str(general.player, '18,6->17,6  19,7->19,8  17,6->16,6  19,8->19,9  6,4->6,3  7,8->6,8  7,4->7,5  16,6->16,7  19,9->19,10  17,17->17,16  16,7->16,8  19,15->19,14  19,10->19,11->18,11  17,16->17,15  18,10->18,11->18,12  15,15->16,15  16,16->16,15  18,12->18,13  16,8->15,8->14,8->13,8  7,5->7,6->7,7')  # replay line for Human.exe
+        # proof: after the forced initial leaf move, continue the same branch trunkward without interspersing other leaves.
+        # simHost.queue_player_moves_str(general.player, '18,6->17,6->16,6->16,7->16,8->15,8->14,8->13,8')
+        # Force only the already-selected live initial move; every later move must come from the bot.
+        simHost.queue_player_moves_str(general.player, '18,6->17,6')
+        simHost.queue_player_moves_str(enemyGeneral.player, '2,1->2,2  1,2->2,2  none  7,2->7,3  7,1->8,1  6,0->5,0->4,0->4,1->3,1->3,2  0,1->0,2->1,2  1,3->2,3->3,3  1,6->2,6->3,6  2,1->2,2  1,2->2,2->3,2->3,3->3,4->3,5  3,6->4,6  3,5->4,5->4,6z')  # replay moves: CMO2026
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+        return simHost, map, general, playerMap
+
+    def _assert_first_four_gather_branch_moves(self, simHost: GameSimulatorHost, player: int) -> None:
+        expectedMoves = [
+            (18, 6, 17, 6),
+            (17, 6, 16, 6),
+            (16, 6, 16, 7),
+            (16, 7, 16, 8),
+        ]
+        actualMoves = simHost.sim.players[player].move_history
+        for index, expectedMove in enumerate(expectedMoves):
+            with self.subTest(moveIndex=index, expectedMove=expectedMove):
+                self.assertLess(index, len(actualMoves))
+                actualMove = actualMoves[index]
+                self.assertIsNotNone(actualMove)
+                if actualMove is not None:
+                    actualCoords = (actualMove.source.x, actualMove.source.y, actualMove.dest.x, actualMove.dest.y)
+                    self.assertEqual(expectedMove, actualCoords)
+
+    def test_should_continue_gather_branch_after_initial_leaf_move_4_turns(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        simHost, map, general, playerMap = self._load_continue_gather_branch_sim(debugMode)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=4)
+        self.assertNoFriendliesKilled(map, general)
+        self._assert_first_four_gather_branch_moves(simHost, general.player)
+
+    def test_should_continue_gather_branch_after_initial_leaf_move_8_turns(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        simHost, map, general, playerMap = self._load_continue_gather_branch_sim(debugMode)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=8)
+        self.assertNoFriendliesKilled(map, general)
+        self._assert_first_four_gather_branch_moves(simHost, general.player)
+
+        reachedMainGatherPath = playerMap.At(14, 8).army >= 10
+        alreadyExpandingFromMainPath = any(
+            playerMap.At(x, y).player == general.player
+            for x, y in [(13, 8), (14, 7), (13, 7)])
+        self.assertTrue(
+            reachedMainGatherPath or alreadyExpandingFromMainPath,
+            f'the consolidated branch army should reach the 14,8 main gather path or already be expanding through 13,8/14,7/13,7 (14,8 army was {playerMap.At(14, 8).army})')

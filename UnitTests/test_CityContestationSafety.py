@@ -157,12 +157,14 @@ a1   a1   a1   a1   a1   a1   a1   a1
         self.assertIn(map.At(4, 0), safe)
 
     def test_safe_approaches__targets_beyond_speculative_bridge_do_not_count(self):
-        # Approach (3,0) is enemy land adjacent to the speculative city at
-        # (2,0). The only corridor to the >=3 enemy targets beyond it passes
-        # through a SECOND undiscovered predicted city at (4,0), which BFS may
-        # not traverse - so the approach is denied. Control: with (4,0) as
-        # ordinary enemy land the corridor opens and the same approach is
-        # safe, isolating the bridge effect.
+        # Approach (3,0) is unobserved enemy land adjacent to the speculative
+        # city at (2,0). The only corridor to the >=3 enemy targets beyond it
+        # passes through a SECOND undiscovered predicted city at (4,0), which
+        # BFS may not traverse - so the approach is denied. Control: with
+        # (4,0) as ordinary enemy land the corridor opens and the same
+        # approach is safe, isolating the bridge effect. (3,0) is marked
+        # undiscovered since observed enemy land at the approach is itself
+        # proof of reachability under the wall-break rule.
         mapDataSpec = """
 |    |    |    |    |    |    |    |    |
 aG20 a1   bC3  b1   bC3  b1   b1   b1
@@ -172,8 +174,11 @@ a1   a1   a1   a1   a1   a1   a1   bG20
         map, general, enemyGeneral = self._load(mapDataSpec)
         city = _mark_speculative(map.At(2, 0))
         _mark_speculative(map.At(4, 0))
+        approach = map.At(3, 0)
+        approach.discovered = False
+        approach.visible = False
         safe = get_safe_predicted_city_approaches(map, city)
-        self.assertNotIn(map.At(3, 0), safe)
+        self.assertNotIn(approach, safe)
         self.assertEqual(0, len(safe))
 
         mapDataLand = """
@@ -186,6 +191,43 @@ a1   a1   a1   a1   a1   a1   a1   bG20
         city2 = _mark_speculative(map2.At(2, 0))
         safe2 = get_safe_predicted_city_approaches(map2, city2)
         self.assertIn(map2.At(3, 0), safe2)
+
+    def test_safe_approaches__observed_enemy_land_proves_wall_break_approach(self):
+        # Approach (2,0) is unobserved fog with too few alternate targets,
+        # but discovered enemy land (2,1) sits inside its connected region.
+        # Observed enemy land on this side of the wall is proof of a real
+        # wall break (or real land connection), so the approach is safe.
+        mapData = """
+|    |    |    |    |    |    |    |    |
+aG20 a1   b1   bC3  b1   b1   b1   b1
+a1   a1   b1   a1   a1   a1   a1   bG20
+|    |    |    |    |    |    |    |
+        """
+        map, general, enemyGeneral = self._load(mapData)
+        city = _mark_speculative(map.At(3, 0))
+        approach = map.At(2, 0)
+        approach.discovered = False
+        approach.visible = False
+        safe = get_safe_predicted_city_approaches(map, city)
+        self.assertIn(approach, safe)
+
+    def test_safe_approaches__enemy_land_beyond_our_land_does_not_prove(self):
+        # Enemy land at (8,0) is reachable from the our-side approach (4,1)
+        # only through our own territory - border adjacency, not breach
+        # proof - so the approach is still denied.
+        mapData = """
+|    |    |    |    |    |    |    |    |    |
+aG20 a1   a1   a1   a1   a1   a1   a1   b1
+M    M    M    M    a1   bC3  b1   b1   b1
+M    M    M    M    M    b1   b1   b1   b1
+M    M    M    M    a1   a1   a1   a1   bG20
+a1   a1   a1   a1   a1   a1   a1   a1   a1
+|    |    |    |    |    |    |    |    |
+        """
+        map, general, enemyGeneral = self._load(mapData)
+        city = _mark_speculative(map.At(5, 1))
+        safe = get_safe_predicted_city_approaches(map, city)
+        self.assertNotIn(map.At(4, 1), safe)
 
     def test_safe_approaches__distant_enemy_outside_depth_does_not_count(self):
         # The only enemy land is a single b1 tile far outside BFS depth 3 of

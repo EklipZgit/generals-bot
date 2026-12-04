@@ -1,0 +1,168 @@
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+e2   e2                       M              e1   e1   e1   e1   e1                                 C46            c1   c1   M         C49  c1   M    M    M
+e2             M         M         C49       e1        M                                                           c1   c1   M    M    M    c1   c1   c1   c1
+e2        M    M    e2   e2        e1   e1   e1   C45       M    h1   h1   h1   h1   h1   h1   h1   h1   hG7  M    C41  c1        M    c1   c1   c1   cC31 c1
+e2   e2   e2   e2   e2   M         e1        M    M    h1   h17  h1             M                                       c1   M    M    c1   M    c1   c1   c1
+e2   e2   M                        e1             h1   h1   M         a1   a1   M    M                   M              c1   c1   M    M         M    c1   M
+e2   e2   M         e1   e1   e1   e1   e1   e1   h1   M    M    M    a1   M    a1   M         M         M              c1   c1   c1   c1   M    c1   c1   c2
+e2   e2   e3   e3   e1        M    e1             h1   a1   M    a1   a1   C46  a1   a4             M                   c1   M    M    c1   c1   c1   cG3  c2
+e2   e2   C46  e3   e1   e1   e1   e1   M         h1   a1   a1   a1   a1   a2   a2   a2   M                             c1   M    C41  c1   c1   c1   c2   c2
+e2   e2   M    e3   e1   e1   M              M    h1   a1   a1   aG36 a1   a2   a2   a2        M                        c1             M    M    c1   c2   c2
+M    e2   e2   eG14 e1   e1   M    e2   e2        M    a1   a1   aC5  a1   a2   a2   a2                                 c1   c1   c1   c1   c1   c1   M    c2
+M    M    e2   e2   e2   e2   e2   e2   M    M         a1   M    a1   a1   M    a2   M    M    C42  M                             M    M    c2   c2   c2   c2
+M    e2   e2   e2   M    e2   C41            M         a1             M    M    M    b1   b1   b1   M    M
+     e2   e2   e2   M                             M    M              M    M    b1   b1   b1   M    b1   M    M
+M              M                             M                   M         b1   b1   b1   b1   b1   b1   M         M                                       M
+M              M                   M                   C42                 C43            b1   b1   b1   M                   M         M         C42  M
+                                                       C41            M                   b1   b1   M    C41                 M              b1   b1   M
+     M         M                             M                             M         M    b1   b1   b1   b1   M         M    M         M    b1   b1   M
+                                                  C47  M              M    M         b1   b1   b1   b1   b1   b1   M    b2   b2   M    b1   b1   b1   M    M
+M                                                      M    M                   M    M    M              M    bC2  M    b1   b1   M    b1   b1   b2   b1   M
+     d1   d1   d2   d2   d2                                      M    M                                  b22  b1   b1   b1   b1   b2   b1   M    M    b1   b1
+d1   d1   d1   d2   d2   d2                                                     C46  f1   f1   f1   f1   f1   b1   C46  b1   b1   b1   b1   b35  b1   b1   b1
+d1   d1   d1   d2   d2   d2                  C45                           C41       f1   f1   M    M    f1   b1   M    b1   b1   C41  M    b1   b1   b2   b1
+     d1   d1   d2   d2   M                   M         M    M         M    f1   f2   f1   f1   f1   f1   f1   b1   b1   b1   b1   b1   M    b1   b1   b1   b1
+M    d1   d1   C46  d2   d1   d1   d1   M    f2   f1   f3   f2   f2   f2   M    f1   f1   f1   f1   f1   f1   b1   b1   b1   b2   b2   M    b1   b1   b1   M
+     d1   d1   d1   d1   d1   M    d1   d1   d1   d1   d11  d1   f1   d1   d1   d23  f1   f1   f1   M         M    b1   b1   b1   b1   b1   b1   b2   b1   M
+          C41  M    d2   dG5                 M              d1   d1   d1   M    fG35 f2   f2   f2        M         b1   M    b1   b1   bG5  M    C46  b1   M
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+turn=149
+player_index=1
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=0
+mode=ffa
+aUsername=guanner
+aStars=47
+aScore=87
+aTiles=35
+aStandingArmy=52
+aCityCount=2
+aGeneral=13,8
+aDead=False
+aLeftGame=True
+aLeftGameTurn=729
+aAggressionFactor=0
+aDelta25Tiles=4
+aDelta25Score=-15
+aCityGainedTurn=105
+aCityLostTurn=2
+aLastSeenMoveTurn=0
+aKnowsKingLocation=False
+bUsername=Human.exe
+bStars=55
+bScore=167
+bTiles=99
+bStandingArmy=68
+bCityCount=2
+bGeneral=27,25
+bDead=False
+bLeftGame=False
+bLeftGameTurn=-1
+bAggressionFactor=0
+bDelta25Tiles=50
+bDelta25Score=51
+bCityGainedTurn=0
+bCityLostTurn=0
+bLastSeenMoveTurn=149
+bKnowsKingLocation=False
+cUsername=syndicate
+cStars=54
+cScore=100
+cTiles=57
+cStandingArmy=43
+cCityCount=2
+cGeneral=30,6
+cDead=False
+cLeftGame=False
+cLeftGameTurn=-1
+cAggressionFactor=0
+cDelta25Tiles=10
+cDelta25Score=-22
+cCityGainedTurn=0
+cCityLostTurn=2
+cLastSeenMoveTurn=0
+cKnowsKingLocation=False
+dUsername=skinner2
+dStars=48
+dScore=95
+dTiles=46
+dStandingArmy=49
+dCityCount=1
+dGeneral=5,25
+dDead=False
+dLeftGame=True
+dLeftGameTurn=757
+dAggressionFactor=0
+dDelta25Tiles=8
+dDelta25Score=6
+dCityGainedTurn=0
+dCityLostTurn=2
+dLastSeenMoveTurn=0
+dKnowsKingLocation=False
+eUsername=Zhj
+eStars=14
+eScore=129
+eTiles=70
+eStandingArmy=59
+eCityCount=1
+eGeneral=3,9
+eDead=False
+eLeftGame=False
+eLeftGameTurn=-1
+eAggressionFactor=0
+eDelta25Tiles=24
+eDelta25Score=8
+eCityGainedTurn=0
+eCityLostTurn=2
+eLastSeenMoveTurn=0
+eKnowsKingLocation=False
+fUsername=syyovo
+fStars=12
+fScore=79
+fTiles=35
+fStandingArmy=44
+fCityCount=1
+fGeneral=16,25
+fDead=False
+fLeftGame=False
+fLeftGameTurn=-1
+fAggressionFactor=0
+fDelta25Tiles=6
+fDelta25Score=6
+fCityGainedTurn=0
+fCityLostTurn=2
+fLastSeenMoveTurn=105
+fKnowsKingLocation=False
+gUsername=ohdearmyfriend
+gStars=32
+gScore=0
+gTiles=0
+gStandingArmy=0
+gCityCount=0
+gDead=True
+gLeftGame=False
+gLeftGameTurn=-1
+gAggressionFactor=255
+gDelta25Tiles=-25
+gDelta25Score=-50
+gCityGainedTurn=114
+gCityLostTurn=2
+gLastSeenMoveTurn=109
+gKnowsKingLocation=False
+hUsername=78901
+hStars=30
+hScore=40
+hTiles=18
+hStandingArmy=22
+hCityCount=1
+hGeneral=21,2
+hDead=False
+hLeftGame=False
+hLeftGameTurn=-1
+hAggressionFactor=0
+hDelta25Tiles=17
+hDelta25Score=-13
+hCityGainedTurn=0
+hCityLostTurn=2
+hLastSeenMoveTurn=0
+hKnowsKingLocation=False

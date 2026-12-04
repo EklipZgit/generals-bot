@@ -1,0 +1,110 @@
+|   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   
+        C48                     M           M           C43                 M       M       C46         gG1
+        C46 dG1 C44         M           M           M                   M       M       C44         C48
+    M           M                       M   M                                       M                           M
+M       M               M   M   M       M           M       M               M               M               M
+        M       M   M           M                                   M       C48                         M       M
+                M   M           M                       M                           C46     M   M   M
+                            M                       M                       fG1     M       M       M
+                                C46     M                                                   C44     M
+M                       cG1     M               M                       M           M   M   M   M
+            M               C44     M           M                                   M               M   M
+                    C48         M                                   M   M           M           M           M   M
+M       M                   M                           M               M       M                   M
+    M                                       M           M       M   M                                           M
+    M   C48     M                                                       M                       M
+        eG1 C44         M       M       M                                       M                   M
+M                                   M   M   M   M                   C48                     M       M
+C46                             M   M           C46         hG1 C44 M       C42                 C44
+M   M                       M   M       M           M   M           M       M           M                   aG1
+                        M   M       M   M               M                                   M   C48
+M   M   M       M                   M           M   M   M                                                       C46
+                M               M           M                   M   M           M           M
+        M                       M   M           M   M       M   M           M   M               M
+                        M                       M       M                   M   C49         M                   M
+                M   C44             C48             C45                             C41                 M
+M                   bG1     C46     M                           M                               M           M   M
+|   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   
+turn=1
+player_index=0
+mode=ffa
+aUsername=dipus
+aStars=48
+aScore=1
+aTiles=1
+aStandingArmy=0
+aCityCount=1
+aGeneral=27,17
+aDead=False
+aLeftGame=False
+aLeftGameTurn=-1
+bUsername=nsdfcoebrtr
+bStars=3
+bScore=1
+bTiles=1
+bStandingArmy=0
+bCityCount=1
+bGeneral=5,24
+bDead=False
+bLeftGame=True
+bLeftGameTurn=705
+cUsername=chump1
+cStars=23
+cScore=1
+cTiles=1
+cStandingArmy=0
+cCityCount=1
+cGeneral=6,8
+cDead=False
+cLeftGame=False
+cLeftGameTurn=-1
+dUsername=Corporallo
+dStars=26
+dScore=1
+dTiles=1
+dStandingArmy=0
+dCityCount=1
+dGeneral=3,1
+dDead=False
+dLeftGame=False
+dLeftGameTurn=-1
+eUsername=guanner
+eStars=49
+eScore=1
+eTiles=1
+eStandingArmy=0
+eCityCount=1
+eGeneral=2,14
+eDead=False
+eLeftGame=False
+eLeftGameTurn=-1
+fUsername=EklipZ
+fStars=57
+fScore=1
+fTiles=1
+fStandingArmy=0
+fCityCount=1
+fGeneral=19,6
+fDead=False
+fLeftGame=False
+fLeftGameTurn=-1
+gUsername=kezr
+gStars=32
+gScore=1
+gTiles=1
+gStandingArmy=0
+gCityCount=1
+gGeneral=26,0
+gDead=False
+gLeftGame=False
+gLeftGameTurn=-1
+hUsername=mmp612
+hStars=34
+hScore=1
+hTiles=1
+hStandingArmy=0
+hCityCount=1
+hGeneral=15,16
+hDead=False
+hLeftGame=False
+hLeftGameTurn=-1

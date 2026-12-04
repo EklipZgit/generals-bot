@@ -38,6 +38,7 @@ The `TargetStyle` enum in `ViewInfo.py` defines standard colors used for targete
 | WHITE | `(200, 200, 200)` | Defensive spanning tree |
 | YELLOW | `(255, 255, 0)` | Alternate enemy general positions |
 | GRAY | `(160, 160, 160)` | Duplicate flow option tiles, all-in targets |
+| PINK | `(240, 50, 230)` | Loop-exploitability rubber-band cycle tiles |
 
 **Definition**: `ViewInfo.py` lines 31-41
 **Color mapping**: `ViewInfo.get_color_from_target_style()` lines 133-154
@@ -61,6 +62,48 @@ Targeted tiles are rendered with colored circles around them. Many use `add_targ
 **Method**: `ViewInfo.add_targeted_tiles_with_legend()` in `ViewInfo.py` (lines 198-201)
 
 ---
+
+## Loop Exploitability Rendering
+
+When `CityAnalyzer` runs fresh loop-attack analysis on a pathability change
+(gated on `info_render_neutral_city_scores`, default True), each contributing
+loop band is drawn as:
+
+- **Pink-family circles**: every tile in the rubber-band cycle. Each successive
+  analysis drawn on the same turn gets a ±30 RGB-shifted variant of P_PINK and
+  a 2px smaller radius so overlapping city bands stay distinguishable.
+- **Rotating colors** (GOLD/TEAL/ORANGE/PURPLE/YELLOW/BLUE/WHITE/GREEN): each
+  contiguous crossing tile set gets its own color
+- **`CD##` text** (topRightGridText): the crossing depth on each crossing tile
+
+By default two analyses draw marks per turn: the fresh analysis for the
+neutral city closest to our general, and the fresh analysis for the enemy city
+closest to our general (whose exploitability is measured against the predicted
+enemy general). All fresh analyses still emit their info lines.
+`render_city_loop_analysis(bot, city=tile)` draws an arbitrary city's cached
+analysis on demand for debugging.
+
+**Location**: `BotRendering.py:render_city_loop_analysis()` |
+**Source data**: `CityAnalyzer.new_loop_analyses` (drained after `re_scan`)
+
+### Per-city stat text (every turn)
+
+With `info_render_neutral_city_scores` on (default True), every scored city
+tile gets:
+
+- **`n{value}` / `e{value}`** (bottomLeftGridText): the main weighted score —
+  `n` on neutral cities, `e` on enemy cities — rendered even when the heavier
+  city-priority debug stats are off
+- **`l{score}`** (bottomMidRightGridText) beside **`x{factor}`** (bottomMidLeftGridText):
+  loop exploitability score and its distance factor. On neutral cities the
+  factor is applied to our distance (e.g. `l165`/`x6.2` = exploitability 165
+  treating the city as ~6.2x farther from our general). On enemy cities the
+  factor is informational only — the score measures how badly the ENEMY would
+  get loop-abused defending it.
+
+---
+
+## Flow Expansion Rendering
 
 ## Flow Expansion Rendering
 
@@ -91,16 +134,35 @@ The viewer supports multiple text overlay positions on each tile:
 
 | Position | Variable Name | Common Uses |
 |----------|---------------|-------------|
-| Top Right | `topRightGridText` | Tile deltas, choke widths, island names, city scores |
+| Top Left | `topLeftGridText` | (available, nothing writes to it currently) |
+| Top Right | `topRightGridText` | Tile deltas, choke widths, island names, city scores, general prediction edB, loop crossing depth (CD##) |
 | Mid Right | `midRightGridText` | Enemy vision seen status, city scores, delta old army |
-| Bottom Mid Right | `bottomMidRightGridText` | Army emergence values, tile deltas, tile states, city scores |
+| Bottom Mid Right | `bottomMidRightGridText` | Army emergence values, tile deltas, tile states, city scores, general prediction s score, city loop exploitability (l) |
 | Bottom Right | `bottomRightGridText` | Tile deltas, city scores |
-| Bottom Left | `bottomLeftGridText` | Tile deltas, centrality distances, pathway distances, city scores |
-| Bottom Mid Left | `bottomMidLeftGridText` | Tile deltas, intercept plan metrics |
-| Mid Left | `midLeftGridText` | Enemy vision visible status |
+| Bottom Left | `bottomLeftGridText` | Tile deltas, centrality distances, pathway distances, city scores, general prediction sf |
+| Bottom Mid Left | `bottomMidLeftGridText` | Tile deltas, intercept plan metrics, city loop factor (x) |
+| Mid Left | `midLeftGridText` | Enemy vision visible status, city rank labels |
 
 **Definition**: `ViewInfo.py` lines 116-122
 **Rendering**: `base/viewer.py` lines 860-886
+
+---
+
+## General Prediction Overlay
+
+Rendered by `BotRendering.render_general_prediction_weights_in_view_info()` on
+the target enemy's remaining valid general candidate tiles only (invalid or
+eliminated candidates get no text):
+
+| Label | Position | Meaning |
+|-------|----------|---------|
+| sfN.N | bottomLeftGridText | Spawn fairness weight (active-fairness maps only) |
+| edBNN | topRightGridText | Emergence distance bonus (distance-sum component) |
+| sNN | bottomMidRightGridText | Final pick score: clip(fairEd - 0.85*max)*clip(gate - 0.2*max) when the gated formula is live, else the additive composite |
+
+Island unique_id/name text is no longer written to the main game viewInfo;
+flow-expand debug viewInfos and tile-island test classes still call
+`TileIslandBuilder.add_tile_islands_to_view_info()` with `renderIslandNames=True`.
 
 ---
 

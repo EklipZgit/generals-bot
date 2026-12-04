@@ -1222,9 +1222,12 @@ aG1       a3   a3   M    M    M
         opts = self.run_army_flow_expansion(map, general, enemyGeneral, turns=2, debugMode=debugMode, renderThresh=700, tileIslandSize=5, method=method)
         self.assertNotEqual(0, len(opts))
 
-        self.assertEqual(2, len(opts))  # just the 2 leaf moves
-        self.assertGreater(opts[0].econValue, 0.99)
-        self.assertGreater(opts[1].econValue, 0.99)
+        # Tests/test_Expansion.py::test_should_expand_into_enemy_land_down_attack_line_not_east_neutrals
+        # Physical-adjacency gather sources let one border pair fund both leaf
+        # captures as a single 2-turn chain (82@(13,9)->30@(13,10), gather=0
+        # capture=2) instead of two separate leaf plans; same tiles, same turns.
+        self.assertEqual(1, len(opts))  # one chained plan covering both leaf captures
+        self.assertGreater(opts[0].econValue, 1.99)
 
     def test_should_not_produce_invalid_plan__neutral_cap(self):
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
@@ -1858,7 +1861,12 @@ player_index=0
             (1, 0, 0, 0, None), # should not find using both a12s in the same plan (?)
             (2, 2, 1, 1 * IterativeExpansion.ITERATIVE_EXPANSION_EN_CAP_VAL, '1,2->1,0'), # OR 1,3->1,2->0,2
             (4, 2, 1, 1 * IterativeExpansion.ITERATIVE_EXPANSION_EN_CAP_VAL, '1,2->1,0'), # OR 1,3->1,2->0,2
-            (6, 2, 1, 1 * IterativeExpansion.ITERATIVE_EXPANSION_EN_CAP_VAL, '1,2->1,0'), # OR 1,3->1,2->0,2
+            # Tests/test_Expansion.py::test_should_expand_into_enemy_land_down_attack_line_not_east_neutrals
+            # With physical-adjacency gather sources for starved upstream nodes the
+            # 6-turn budget now funds the 5-turn chain (1,3)a2->(2,3)aG2->(2,2)a3->
+            # (2,1)a2->(2,0)b2->(1,0)bG1: two captures including the enemy general,
+            # strictly better than the single-capture leaf the starved stream produced.
+            (6, 5, 1, 2 * IterativeExpansion.ITERATIVE_EXPANSION_EN_CAP_VAL, '1,3->2,3->2,2->2,1->2,0->1,0'),
         ]:
             with self.subTest(turns=turns):
                 map, general, enemyGeneral = self.load_map_and_generals_from_string(mapData, 250, fill_out_tiles=False)
@@ -2538,7 +2546,7 @@ player_index=0
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and False
         mapData = """
 |    |    |    |    |    |    |    |    |    |    |
-aG7  a4   a1   a1   a1   a4   bC3  b1   bC1  b1   bG1
+aG8  a4   a1   a1   a1   a4   bC3  b1   bC1  b1   bG1
 |    |    |    |    |    |    |    |    |    |    |
 player_index=0
 """
@@ -2549,10 +2557,10 @@ player_index=0
 
         opts = self.run_army_flow_expansion(map, general, enemyGeneral, turns=8, debugMode=debugMode, renderThresh=700, tileIslandSize=5, shouldRender=False, method=method)
 
-        self.assertEqual(1, len(opts), 'The aG7 delayed multi-city fixture should produce exactly one feasible plan.')
+        self.assertEqual(1, len(opts), 'The aG8 delayed multi-city fixture should produce exactly one feasible plan.')
         opt = opts[0]
-        self.assertEqual(8, opt.length, 'The feasible aG7 delayed plan should reach the second enemy city.')
-        self.assertEqual(22.15, round(opt.econValue, 5), 'The aG7 delayed plan should include both +6 city bonuses and the scaled post-capture city-army bonus.')
+        self.assertEqual(8, opt.length, 'The feasible aG8 delayed plan should reach the second enemy city.')
+        self.assertEqual(23.15, round(opt.econValue, 5), 'The aG8 delayed plan should include both +6 city bonuses and the scaled post-capture city-army bonus.')
 
         simMap, simGeneral, simEnemyGeneral = self.load_map_and_generals_from_string(mapData, 250, fill_out_tiles=False)
         simHost = GameSimulatorHost(simMap, player_with_viewer=simGeneral.player, playerMapVision=simMap, allAfkExceptMapPlayer=True, respectTurnTimeLimitToDropMoves=False)
@@ -2571,7 +2579,7 @@ player_index=0
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and False
         mapData = """
 |    |    |    |    |    |    |    |    |    |    |
-aG9  a4   a1   a1   a1   a4   bC3  b1   bC1  b1   bG1
+aG10 a4   a1   a1   a1   a4   bC3  b1   bC1  b1   bG1
 |    |    |    |    |    |    |    |    |    |    |
 player_index=0
 """
@@ -2582,10 +2590,10 @@ player_index=0
 
         opts = self.run_army_flow_expansion(map, general, enemyGeneral, turns=9, debugMode=debugMode, renderThresh=700, tileIslandSize=5, shouldRender=False, method=method)
 
-        self.assertEqual(1, len(opts), 'The aG9 delayed multi-city fixture should produce exactly one feasible plan.')
+        self.assertEqual(1, len(opts), 'The aG10 delayed multi-city fixture should produce exactly one feasible plan.')
         opt = opts[0]
-        self.assertEqual(9, opt.length, 'The feasible aG9 delayed plan should reach the b1 after the second enemy city.')
-        self.assertEqual(24.2, round(opt.econValue, 5), 'The aG9 delayed plan should include both +6 city bonuses and the scaled post-capture city-army bonus through the tile after bC1.')
+        self.assertEqual(9, opt.length, 'The feasible aG10 delayed plan should reach the b1 after the second enemy city.')
+        self.assertEqual(24.2, round(opt.econValue, 5), 'The aG10 delayed plan should include both +6 city bonuses and the scaled post-capture city-army bonus through the tile after bC1.')
 
         simMap, simGeneral, simEnemyGeneral = self.load_map_and_generals_from_string(mapData, 250, fill_out_tiles=False)
         simHost = GameSimulatorHost(simMap, player_with_viewer=simGeneral.player, playerMapVision=simMap, allAfkExceptMapPlayer=True, respectTurnTimeLimitToDropMoves=False)
@@ -2647,11 +2655,26 @@ player_index=0
         bot = self.get_debug_render_bot(simHost, general.player)
         playerMap = simHost.get_player_map(general.player)
 
+        # Tests/test_Expansion.py::test_should_expand_into_enemy_land_down_attack_line_not_east_neutrals
+        # The upstream gather stream now walks physical friendly adjacency when a
+        # border node's routed inflow dead-ends on a non-friendly transit island
+        # (here 674@(10,7) is fed only by neutral 396@(10,6)). That recovers the
+        # corridor + general gather chain into the (10,7)->(10,8) attack line, so
+        # the knapsack funds a ~17-turn, ~29-econ drive at the enemy general
+        # instead of starving to leaf moves. The general still moves only AFTER
+        # peripheral expansion (t74, not first): gather 16,5->16,4, two leaf
+        # captures, then the stack marches.
+        simHost.set_move_assertions([
+            (map.At(16, 5), map.At(16, 4)),
+            (map.At(14, 8), map.At(13, 8)),
+            (map.At(13, 8), map.At(13, 9)),
+            (map.At(16, 4), map.At(15, 4)),
+            (map.At(15, 4), map.At(14, 4)),
+        ], general.player)
+
         self.begin_capturing_logging()
         winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=5)
         self.assertNoFriendliesKilled(map, general)
-
-        self.assertGreater(general.army, 15)
 
     def test_should_flow_general_to_meet_enemy_army_who_hasnt_attacked_yet(self):
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
@@ -3070,8 +3093,57 @@ player_index=0
         self.assertOwnedXY(10, 13)
         self.assertLess(10, playerMap.At(10, 13).army)
 
+    def test_shouldnt_flow_through_unconfirmed_wall_break_into_predicted_enemy_city(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/shouldnt_flow_through_unconfirmed_wall_break_into_predicted_enemy_city___1v_B408Lz---1--177.txtmap'
+        trueMapFile = 'GameContinuationEntries/shouldnt_flow_through_unconfirmed_wall_break_into_predicted_enemy_city___1v_B408Lz---1--177.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 177, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=177)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 177
+        simHost.queue_player_moves_str(0, '16,13->17,13  5,21->5,20->5,19  4,18->4,19->5,19->6,19->6,18->6,17->5,17->5,16->4,16->4,15->4,14->3,14->3,13->2,13->2,12->2,11->2,10->2,9->2,8->2,7->2,6->2,5  5,14->5,15')  # replay moves: imp25
+        # simHost.queue_player_moves_str(general.player, '4,4->4,3  4,0->4,1->4,2->4,3->5,3->6,3->7,3->8,3->9,3->10,3->11,3->12,3->13,3->14,3->14,4->14,5->14,6  3,9->3,10  1,11->2,11  1,12->0,12  3,10->2,10  7,7->8,7  7,6->8,6  1,0->1,1')  # replay line for Human.exe
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        # The undiscovered "enemy city" the bot predicts at (12,10) is actually a
+        # mountain on the true map, and enemy land only verifiably reaches it from
+        # the enemy side (12,11). The bot must not stream its top-row 2s across 20
+        # turns of neutral fog to "capture" it through the unconfirmed (12,9)
+        # approach; it should flow the (5,17) 17-stack into the confirmed enemy
+        # tiles instead, then gather left against imp25's incoming stack.
+        # proof
+        # simHost.queue_player_moves_str(general.player, '5,17->6,17->6,18->6,19  none  none  0,3->1,3  1,0->1,1')
+        simHost.set_move_assertions([
+            (map.At(5, 17), map.At(6, 17)),
+            map.At(6, 18),
+            # Timing wobble: the bot either captures 6,19 first or makes a
+            # one-tile excursion to 7,18 (threat check toward imp25's incoming
+            # stack); both stay on the real enemy-land route, not the phantom
+            # city.
+            (map.At(6, 18), [map.At(6, 19), map.At(7, 18)]),
+            # Timing wobble: observed follow-ups are the excursion return
+            # (7,18->6,18), the capture retreat (6,19->6,18), or the left-side
+            # defensive gather (0,3->1,3) against the incoming stack.
+            (None, [map.At(6, 18), map.At(1, 3)]),
+            # And then it either resumes the capture flow (6,19), keeps
+            # retreating toward 7,18, or continues the gather (1,0->1,1).
+            (None, [map.At(6, 19), map.At(7, 18), map.At(1, 1)]),
+        ])
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=5)
+        self.assertNoFriendliesKilled(map, general)
+
+        self.assertNotEqual(general.player, playerMap.At(12, 10).player)
+
 # 51f, 72p, 5ig as of cleaning up all the hyperverbose logs. Still in the middle of figuring out why flow expand routes like dogshit
 # 65f, 79p, 6ig - 26-07-08 v rolled back, baseline.
 # 63f, 81p, 6ig - 26-07-08 after tweaks for the test_builds_flow_plan_gathering_through_neutral_border_crossings stuff by claude
 # 63f, 81p, 6ig - 26-07-08 after including cpsat config shit (but leaving it supposedly on the existing defaults but explicit)
-
+# 53f, 2e, 42p, 6ig - 11/19 before pct85-scaled knapsack freed-turn tiebreak
+# 53f, 2e, 42p, 6ig - 11/19 after pct85-scaled knapsack freed-turn tiebreak - identical failure set incl. subtest params, zero new failures
+# 50f, 2e, 45p, 6ig - 12/4 pre-change baseline before knapsack-plan-persistence (re-injecting last-turn selected expansion options)

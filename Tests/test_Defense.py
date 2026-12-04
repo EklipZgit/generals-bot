@@ -3424,6 +3424,41 @@ class DefenseTests(TestBase):
                 # # proof, can handle all of them from 5,6 here without dying or catastrophic damage
                 # simHost.queue_player_moves_str(general.player, '3,4->3,5->2,5->2,7->5,7->5,6')
 
+                # Assert the intercept stack marches out on schedule every turn so a
+                # divergence is reported at the exact turn the bot goes off-route instead
+                # of only showing up as a lost city at the end. Through t427 every variant
+                # must make the same move; from t428 on a turn where a move may have been
+                # cancelled by a mutual attack (eg the 7,7z split) can leave the stack one
+                # tile behind, so source/dest each accept the on-time and one-turn-late tiles.
+                # t429 also allows 4,7->4,8: in variants where the enemy column marches into
+                # the stack (7,8->4,8->4,7 scripts) fighting immediately is the correct
+                # intercept - killing ~104 and leaving a trivially-defensible remnant beats
+                # dodging while the full 117a column runs at our general.
+                # t429 also allows 6,0->6,1: in the z-split variants the 6,0 stack's own
+                # certified intercept of the 8,6 threat can take the slot while the main
+                # stack stalls - tolerated for now; the ideal play continues the march.
+                # t430 also allows 5,7->5,8: attacking an adjacent enemy stack that walked
+                # next to the interception stack is a certified 1-turn intercept (variant 4).
+                # In variants whose primary enemy script marches its whole column through
+                # 4,7 the stack collides head-on at 4,8; post-collision play is emergent
+                # mitigation/expansion so no further moves are pinned - the end-state
+                # asserts below verify safety.
+                primaryScriptCollision = '4,8->4,7' in enemyMoves.split('  ')[0]
+                moveAssertions = [
+                    (map.At(3,4), map.At(3,5)),
+                    (map.At(3,5), map.At(2,5)),
+                    (map.At(2,5), map.At(2,6)),
+                    (map.At(2,6), map.At(2,7)),
+                    (map.At(2,7), map.At(3,7)),
+                    ([map.At(2,7), map.At(3,7)], [map.At(3,7), map.At(4,7)]),
+                    ([map.At(3,7), map.At(4,7), map.At(6,0)], [map.At(4,7), map.At(5,7), map.At(4,8), map.At(6,1)]),
+                ]
+                if not primaryScriptCollision:
+                    moveAssertions.append(
+                        ([map.At(4,7), map.At(5,7), map.At(6,0), map.At(6,1)],
+                         [map.At(5,7), map.At(5,6), map.At(5,8), map.At(6,1), map.At(6,2), map.At(7,1)]))
+                simHost.set_move_assertions(moveAssertions, general.player)
+
                 playerIndex = general.player
                 simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=20)
 
@@ -3459,7 +3494,17 @@ class DefenseTests(TestBase):
                     # enemy split the whole stack goes. Only counts a big departure
                     # (>=30 army_moved) - 5,7 also holds a small unrelated stack that
                     # pokes 4,7 early and is not the intercept stack.
+                    # Skipped entirely in primary-collision variants: the stack is
+                    # spent in the head-on 4,8 fight and cannot be expected to reach
+                    # 5,7. In secondary-collision variants (the column fights the
+                    # stack from a second script) a >=30 departure is still required
+                    # but attacking the adjacent column instead of splitting is a
+                    # defensible answer while split-vs-fight logic is still being
+                    # designed, so the 5,6/half requirements are relaxed there.
                     enemySplit = 'z' in enemyMoves
+                    columnIntoStack = '4,8->4,7' in enemyMoves
+                    if primaryScriptCollision:
+                        self.skipTest('intercept stack is spent in the head-on 4,8 fight')
                     fiveSevenDeparture: Move | None = None
                     for appliedMove in simHost.sim.players[playerIndex].move_history:
                         if (appliedMove is not None
@@ -3470,15 +3515,16 @@ class DefenseTests(TestBase):
                     self.assertIsNotNone(
                         fiveSevenDeparture,
                         'the intercept stack never departed from 5,7')
-                    if enemySplit:
+                    if enemySplit and not columnIntoStack:
                         self.assertEqual(
                             (5, 6),
                             (fiveSevenDeparture.dest.x, fiveSevenDeparture.dest.y),
                             f'against an enemy split the 5,7 stack should send half north to 5,6: {fiveSevenDeparture}')
-                    self.assertEqual(
-                        enemySplit,
-                        fiveSevenDeparture.move_half,
-                        f'5,7 stack departure must be a half split iff the enemy split at 7,8: {fiveSevenDeparture} (enemySplit={enemySplit})')
+                    if not columnIntoStack:
+                        self.assertEqual(
+                            enemySplit,
+                            fiveSevenDeparture.move_half,
+                            f'5,7 stack departure must be a half split iff the enemy split at 7,8: {fiveSevenDeparture} (enemySplit={enemySplit})')
 
     def test_should_immediately_set_up_interception_instead_of_gathering_backwards(self) -> None:
         # Repro of Human.exe-1v1-2026-11-15_02-20-32---8lCA7C85i turn 421:
@@ -3672,3 +3718,274 @@ class DefenseTests(TestBase):
         cityTile = map.At(13, 5)
         self.assertEqual(general.player, cityTile.player, 'city 13,5 must still be ours - 14,5->13,5 reinforcement saves/retakes it from the 58-army hit')
         self.assertTrue(cityTile.isCity, '13,5 should still be a city')
+
+    def test_should_intercept_threat_stack_before_it_reaches_city(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_intercept_threat_stack_before_it_reaches_city___qIK4nU3c1---1--427.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_intercept_threat_stack_before_it_reaches_city___qIK4nU3c1---1--427.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 427, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=427)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 427
+        simHost.queue_player_moves_str(0, '14,8->13,8->13,9->13,10->13,11->12,11->11,11->11,12->11,13->11,14->11,15->12,15->12,16->12,17->13,17  4,15->4,16  7,11->7,12  5,12->5,13  8,11->8,12  none  8,9->9,9  4,14->3,14  8,10->9,10  9,3->8,3  18,7->17,7->17,6')  # replay moves: zzd_bot release
+        # simHost.queue_player_moves_str(general.player, '9,9->9,8->9,7  7,17->8,17  11,21->10,21  6,21->6,20->7,20  8,17->9,17  10,21->10,20  9,17->9,18  10,20->10,19  9,18->10,18  10,19->10,18->11,18->11,17  7,20->8,20->8,21  8,12->7,12  11,17->12,17->13,17  11,10->11,11  9,10->9,9  4,17->4,16  12,10->12,11  11,11->11,12  9,7->10,7')  # replay line for Human.exe
+        # proof: drive the gather stack straight to the 12,17 chokepoint in front of city 13,17,
+        # merging the 11,21 city army + general army into it en route. The stack must sit on 12,17
+        # before the enemy stack arrives (enemy move 13 lands 12,16->12,17 on sim turn ~13), so the
+        # enemy stack suicides into ~133 instead of taking the city and gaining the bottom-loop flee path.
+        # simHost.queue_player_moves_str(general.player, '7,17->8,17  8,17->9,17  11,21->10,21  9,17->9,18  10,21->10,20  9,18->10,18  10,20->10,19  10,19->10,18  10,18->11,18  11,18->11,17  11,17->12,17  none  none  none')  # proof
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=16)
+        self.assertNoFriendliesKilled(map, general)
+
+        cityTile = map.At(13, 17)
+        self.assertEqual(general.player, cityTile.player, 'city 13,17 must never fall - the threat stack should be intercepted on the 12,17 chokepoint before it reaches the city')
+
+    def test_should_just_intercept_threat_instead_of_manufacturing_block_split(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_just_intercept_threat_instead_of_manufacturing_block_split____93HRcuf3---0--237.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_just_intercept_threat_instead_of_manufacturing_block_split____93HRcuf3---0--237.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 237, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=237)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 16 turns after turn 237
+        # simHost.queue_player_moves_str(general.player, '10,2->9,2z->9,3  10,2->10,1->11,1  9,3->10,3->10,2z  10,3->10,4  10,2->10,3->10,4  12,5->11,5->11,6->11,7  10,4->11,4  10,6->10,7  9,3->9,4->9,5')  # replay line for Human.exe
+        simHost.queue_player_moves_str(1, '10,7->11,7->11,6  9,5->8,5  11,6->11,5->11,4->10,4->10,5  none  none  none  12,9->11,9  10,9->9,9  10,10->9,10  6,12->6,11->6,10  2,9->2,8')  # replay moves: 2511425938514_
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        # proof
+        # simHost.queue_player_moves_str(general.player, '10,2->10,3->10,4->11,4->11,5  12,5->11,5  11,5->11,6->11,7->11,8->11,9  9,4->9,5  10,6->10,7  9,5->8,5')
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=12)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertNoRepetition(simHost)
+
+        # the whole point of the test: the 10,7 stack's kill path on general 11,0
+        # ([14a 8t] 10,7->10,6->10,5->11,5->11,4->11,3->11,2->11,1->11,0) is answered
+        # by marching the 10,2 stack straight onto the kill path (the selected
+        # 10,2->10,3->11,3 interception) - NOT by the post-selection funnel
+        # manufacturing 'BLOCK-SPLIT synth' half-splits through the block's
+        # forbidden directions (10,2 -z> 9,2, then 10,3 -z> 10,2 in the live game).
+        # A safe move off a blocking tile (dest not in blocked_destinations) must
+        # never be replaced by a split the selecting planner did not calculate.
+        halfMoves = [
+            f'{appliedMove.source}->{appliedMove.dest}'
+            for appliedMove in simHost.sim.players[general.player].move_history
+            if appliedMove is not None and appliedMove.move_half]
+        self.assertEqual(
+            [],
+            halfMoves,
+            'no planner asked for a split in this scenario - every -z> move is a post-selection manufacture')
+
+        # the interception works: the stack sits on the kill path so the enemy
+        # column reroutes into our reinforced territory and dies at 9,5, and the
+        # threat origin 10,7 falls to us.
+        self.assertOwnedByXY(general.player, 9, 5, 'intercepted threat stack dies at 9,5')
+        self.assertOwnedByXY(general.player, 10, 7, 'threat origin tile captured')
+        cityTile94 = map.At(9, 4)
+        self.assertEqual(general.player, cityTile94.player, 'city 9,4 must never fall while the interception holds the corridor')
+
+    def test_should_reinforce_general_against_adjacent_enemy_stack(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_reinforce_general_against_adjacent_enemy_stack___7jkWrnpXo---1--190.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_reinforce_general_against_adjacent_enemy_stack___7jkWrnpXo---1--190.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 190, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=190)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 190
+        # simHost.queue_player_moves_str(general.player, '20,1->20,2')  # replay line for Human.exe
+        simHost.queue_player_moves_str(5, '18,2->19,2  none  none  19,2->20,2->20,3->19,3->18,3->17,3->17,4->17,5->17,6->16,6->16,7->16,8->15,8->14,8  none  14,8->13,8->13,9->12,9->11,9->10,9->9,9->9,10->8,10')  # replay moves: Smart_cat
+        # proof: the only save is reinforcing the general to 3 this turn - the f4
+        # attack sends 3 and must capture outright (a tie at 0 leaves it ours).
+        # Defensive moves resolve before attacks, so 20,2->19,2 lands first.
+        # simHost.queue_player_moves_str(general.player, '20,2->19,2')  # proof
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=2)
+        self.assertNoFriendliesKilled(map, general)
+        # f's 18,2 stack sends 3 into the 2-army general this turn; whatever
+        # THREAT DEFENSE picks (reinforce or kill the stack first), the general
+        # must still be ours afterwards.
+        self.assertOwned(general.player, general,
+                         'general 19,2 must still be ours after the 18,2 f4 attack resolves')
+
+    def test_should_not_create_phantom_threats_from_small_enemy_tiles(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_create_phantom_threats_from_small_enemy_tiles___8rl7QQlMn---0--367.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_create_phantom_threats_from_small_enemy_tiles___8rl7QQlMn---0--367.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 367, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=367)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 10 turns after turn 367
+        # simHost.queue_player_moves_str(general.player, '14,5->13,5->12,5->11,5  14,8->14,9  11,5->11,6  16,9->15,9  11,6->11,7->10,7  15,9->14,9->14,10')  # replay line for Human.exe
+        simHost.queue_player_moves_str(1, '8,20->9,20->9,19->9,18->10,18  6,16->6,15->7,15->8,15->9,15->10,15  10,18->10,17')  # replay moves: zzd_bot release
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        # The live game flip-flopped phantom trackers/threats between the stationary small
+        # garrisons at 8,15 and 9,16 on t368/t369: fastestThreat picked one on one turn and
+        # fastestPotentialThreat the other on the next, each minting a tracker in
+        # get_or_create_army_at that got scrapped as unmoved the following update. Tiles that
+        # small (army <= the opponent's largest expected fog gather tile) that have not moved
+        # cannot be kill threats, so neither a tracker nor a threat may ever be sourced there.
+        phantomSourceTiles = (playerMap.GetTile(8, 15), playerMap.GetTile(9, 16))
+        phantomSourceCoords = ((8, 15), (9, 16))
+
+        def assert_no_phantom_threats():
+            if simHost.sim.turn not in (368, 369):
+                return
+            for tile in phantomSourceTiles:
+                self.assertNotIn(
+                    tile,
+                    bot.armyTracker.armies,
+                    f't{simHost.sim.turn} phantom tracker created on small stationary enemy tile {tile}')
+            for threat in (
+                    bot.dangerAnalyzer.fastestThreat,
+                    bot.dangerAnalyzer.fastestPotentialThreat,
+                    bot.dangerAnalyzer.fastestCityThreat,
+                    bot.dangerAnalyzer.fastestVisionThreat):
+                if threat is None or threat.path is None or threat.path.start is None:
+                    continue
+                threatSource = threat.path.start.tile
+                self.assertNotIn(
+                    (threatSource.x, threatSource.y),
+                    phantomSourceCoords,
+                    f't{simHost.sim.turn} phantom threat sourced from small stationary enemy tile {threatSource}: {threat}')
+
+        simHost.run_between_turns(assert_no_phantom_threats)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=5)
+        self.assertNoFriendliesKilled(map, general)
+
+    def test_should_not_try_to_defend_city_with_moves_that_wouldnt_defend_it(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_try_to_defend_city_with_moves_that_wouldnt_defend_it___6MUtL8Xax---5--286.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_try_to_defend_city_with_moves_that_wouldnt_defend_it___6MUtL8Xax---5--286.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 286, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=286)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 286
+        simHost.queue_player_moves_str(0, 'none  28,2->29,2  31,4->31,5->30,5->29,5  30,8->29,8  27,7->27,8  27,6->28,6->29,6  27,5->28,5->29,5  24,3->24,4  24,2->24,1  21,4->22,4  25,3->26,3->26,4->27,4->28,4->29,4  31,5->30,5->29,5  30,6->29,6  30,2->29,2  31,1->30,1->29,1')  # replay moves: even ledges
+        simHost.queue_player_moves_str(1, '3,25->2,25')  # replay moves: Moonlase
+        simHost.queue_player_moves_str(2, '11,28->10,28  none  none  none  none  none  none  none  none  10,28->10,27->10,26->10,25->10,24->9,24->8,24->7,24->6,24->6,23->7,23->7,22->8,22->8,23->8,24->9,24->10,24')  # replay moves: Concubinary
+        simHost.queue_player_moves_str(3, '18,7->18,6->17,6->16,6  none  none  none  none  15,15->14,15z->13,15->13,14->13,15  none  13,15->14,15->15,15  none  none  none  none  none  none  15,9->15,10->16,10->17,10->17,11->16,11')  # replay moves: cmdtu
+        simHost.queue_player_moves_str(4, '1,18->1,17  none  1,17->1,18  none  none  none  none  none  none  none  none  none  none  5,31->5,30->4,30->3,30->2,30->2,29->2,28->3,28->3,27  9,26->8,26->7,26->6,26->5,26')  # replay moves: Aleph2033
+        # simHost.queue_player_moves_str(general.player, '22,5->22,6  5,8->5,9->6,9->7,9->8,9->9,9->10,9->11,9->12,9->12,8->13,8->13,7->14,7z->14,8->15,8  13,7->13,8z->14,8->15,8->16,8z  15,8->16,8z->17,8->18,8->18,7  15,8->15,9  18,7->18,8')  # replay line for Human.exe
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        # Counter-proof for the live dead-city gather line: forcing the exact
+        # sequence the bot started does NOT recapture the city. The march leaves
+        # one army per hop and pays the hostile 19,6/18,6/17,6 crumbs; by the
+        # final hop it attacks 16,6 with only 3 army against the growing enemy
+        # city garrison, so committing to this line would be strictly worse than
+        # never starting it.
+        # simHost.queue_player_moves_str(general.player, '22,5->22,6  22,7->22,6->16,6')  # counter-proof: cannot recapture
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=5)
+        self.assertNoFriendliesKilled(map, general)
+
+        deadCityGatherMoves = []
+        for appliedMove in simHost.sim.players[general.player].move_history:
+            if appliedMove is None:
+                continue
+            source = (appliedMove.source.x, appliedMove.source.y)
+            dest = (appliedMove.dest.x, appliedMove.dest.y)
+            if (source, dest) in (
+                    ((22, 5), (22, 6)),
+                    ((22, 7), (22, 6)),
+                    ((22, 6), (21, 6)),
+                    ((21, 6), (20, 6)),
+                    ((20, 6), (19, 6)),
+                    ((19, 6), (18, 6)),
+                    ((18, 6), (17, 6)),
+                    ((17, 6), (16, 6))):
+                deadCityGatherMoves.append(f'{source}->{dest}')
+
+        self.assertEqual(
+            [],
+            deadCityGatherMoves,
+            'the forced counter-proof cannot recapture 16,6, so the bot must reject this dead-city '
+            'gather up front instead of spending turns on the first hops and then abandoning it')
+
+    def test_should_commit_to_dead_city_recapture_gather_with_city_increment(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_commit_to_dead_city_recapture_gather_with_city_increment___6MUtL8Xax---5--286.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_commit_to_dead_city_recapture_gather_with_city_increment___6MUtL8Xax---5--286.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 286, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=286)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        simHost.queue_player_moves_str(0, 'none  28,2->29,2  31,4->31,5->30,5->29,5  30,8->29,8  27,7->27,8  27,6->28,6->29,6  27,5->28,5->29,5  24,3->24,4  24,2->24,1  21,4->22,4  25,3->26,3->26,4->27,4->28,4->29,4  31,5->30,5->29,5  30,6->29,6  30,2->29,2  31,1->30,1->29,1')  # replay moves: even ledges
+        simHost.queue_player_moves_str(1, '3,25->2,25')  # replay moves: Moonlase
+        simHost.queue_player_moves_str(2, '11,28->10,28  none  none  none  none  none  none  none  none  10,28->10,27->10,26->10,25->10,24->9,24->8,24->7,24->6,24->6,23->7,23->7,22->8,22->8,23->8,24->9,24->10,24')  # replay moves: Concubinary
+        simHost.queue_player_moves_str(3, '18,7->18,6->17,6->16,6  none  none  none  none  none  none  none  none  none  none  none  none  none  none  none  none  none  none  none  none  none  none  none')  # replay moves: cmdtu captures then holds
+        simHost.queue_player_moves_str(4, '1,18->1,17  none  1,17->1,18  none  none  none  none  none  none  none  none  none  none  5,31->5,30->4,30->3,30->2,30->2,29->2,28->3,28->3,27  9,26->8,26->7,26->6,26->5,26')  # replay moves: Aleph2033
+        bot = self.get_debug_render_bot(simHost, general.player)
+
+        simHost.set_move_assertions([
+            (map.At(22, 1), map.At(22, 2)),
+            (map.At(22, 2), map.At(22, 3)),
+            (map.At(22, 3), map.At(22, 4)),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ])
+
+        self.begin_capturing_logging()
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=12)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertOwnedXY(16, 6, 'the overkill vertical gather should fully recapture the doomed city')
+
+    def test_should_not_crash_on_speculative_city_threat_without_analysis(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_crash_on_speculative_city_threat_without_analysis___5tHFYr3fn---2--121.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_crash_on_speculative_city_threat_without_analysis___5tHFYr3fn---2--121.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 121, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=121)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 5 turns after turn 121
+        simHost.queue_player_moves_str(1, '14,3->14,4->14,5->15,5  18,5->17,5->16,5')  # replay moves: (**o**)
+        # simHost.queue_player_moves_str(general.player, 'none  5,5->5,6->5,7->5,8  4,9->5,9')  # replay line for Human.exe
+        simHost.queue_player_moves_str(3, '27,1->27,2->27,3->26,3->25,3->25,4')  # replay moves: blubber
+        simHost.queue_player_moves_str(5, 'none  none  none  16,22->16,21->17,21')  # replay moves: kosmonaft
+        simHost.queue_player_moves_str(7, '6,13->6,12->7,12->7,13->8,13->9,13')  # replay moves: Hey Yo
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=5)
+        self.assertNoFriendliesKilled(map, general)

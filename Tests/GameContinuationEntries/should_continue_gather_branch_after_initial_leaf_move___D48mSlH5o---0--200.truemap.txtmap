@@ -1,0 +1,59 @@
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+                    b3   b3   b3   b2   b2        M    M              M
+b2        bC22 b3   b3   M    M    b2             C41            M              M
+b2   bG22 b2   b3        M         b2                                                M
+M    b3   b2   b3        M                             M         M    b3   b3   b3   b3   C48
+     M    b2   b3        M    a2   a24                                b3   b3        b3        M
+     M    b2   b3   b2   b3   a2   a2   M                             b3   b3   M    M         C41
+M    b3   b2   b2   b2        M    a2   M         M    M         b3   b3   M    a4   a3   a3   M
+     M    M    M    b2        M    a2   b3   M         b3   b3   b3   b4   M    a4             a3
+     C45            b2             a2   a2   b3   b2   b2   b3   b3   a3   a6   a3             a3
+M              M    b2        M    b3   a2   a2   a2   b2   a2   b3   a3   a3   a3   M    M    a4
+C49                 b2             b3   b3                  a2   b3   b3   a3   a3   a4   a4   a3
+M              C48  b2   M                                  a2   a2   a2   a3   a3   a4   a4   a3
+     M              b2   M              M              M    M    b4   a2   a3   a3   a4   a4   M
+                    b2   b2   b2   M                   M    M    M    a2   a2   a2   a2   a2   aG16
+          M              M    b2   b2   b2                       M         M    a2   a3   a3   a2
+                    a3   a3   a3   M    b2        M         C45  a2   M    a2   a2   a2   a2   aC8
+                    M    M    a3   a3   b2   C49  a2   a3   a2   a2   a2   M    a2   a2   M    M
+          M    M              M         b2   b2   b2   b2   b2   b2   b2   b2   b2   a3
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+turn=200
+player_index=0
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=1
+mode=1v1
+aUsername=Human.exe
+aStars=30
+aScore=236
+aTiles=73
+aStandingArmy=163
+aCityCount=2
+aGeneral=19,13
+aDead=False
+aLeftGame=False
+aLeftGameTurn=-1
+aAggressionFactor=0
+aDelta25Tiles=6
+aDelta25Score=75
+aCityGainedTurn=0
+aCityLostTurn=0
+aLastSeenMoveTurn=200
+aKnowsKingLocation=False
+bUsername=CMO2026
+bStars=49
+bScore=240
+bTiles=80
+bStandingArmy=160
+bCityCount=2
+bGeneral=1,2
+bDead=False
+bLeftGame=False
+bLeftGameTurn=-1
+bAggressionFactor=238
+bDelta25Tiles=17
+bDelta25Score=82
+bCityGainedTurn=124
+bCityLostTurn=0
+bLastSeenMoveTurn=199
+bKnowsKingLocation=False

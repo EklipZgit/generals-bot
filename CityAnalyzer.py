@@ -3,6 +3,7 @@ import typing
 
 import DebugHelper
 import SearchUtils
+from Algorithms.LoopDetector import LoopDetector, LoopScoreResult
 from BoardAnalyzer import BoardAnalyzer
 from Interfaces import MapMatrixInterface
 from MapMatrix import MapMatrix
@@ -28,6 +29,8 @@ class CityScoreData(object):
         'distance_from_player_general',
         'distance_from_enemy_general',
         'intergeneral_distance_through_city',
+        'loop_exploitability',
+        'loop_exploitability_factor',
     )
 
     def __init__(self, tile: Tile):
@@ -71,6 +74,12 @@ class CityScoreData(object):
         self.distance_from_player_general: int = 1000
         self.distance_from_enemy_general: int = 1000
         self.intergeneral_distance_through_city: int = 1000
+
+        self.loop_exploitability: int = 0
+        """Total loop-attack exploitability found for this city against our general + frontier owned cities."""
+        self.loop_exploitability_factor: float = 1.0
+        """(32 + loop_exploitability) / 32 distance multiplier - a loop-vulnerable city is scored
+        as this many times further from our general than it really is (equiv. closer to the enemy)."""
 
     def get_weighted_neutral_value(self, log: bool = True) -> float:
         totalScore = self.city_defensability_score * self.city_relevance_score * self.city_expandability_score * self.city_general_defense_score
@@ -116,12 +125,31 @@ class CityAnalyzer(object):
         self.last_targeted_neut_city: Tile | None = None
         self.win_condition_analyzer = None
 
+        self._loop_detector: LoopDetector | None = LoopDetector(map)
+        self._loop_analysis_cache: typing.Dict[Tile, LoopScoreResult] = {}
+        """Per-neutral-city loop exploitability, invalidated via reset_reachability (pathability
+        changes - city captures / discovered city ownership flips) and by the
+        distance_mapper.resets_total generation check in re_scan."""
+        self._enemy_loop_analysis_cache: typing.Dict[Tile, LoopScoreResult] = {}
+        """Per-enemy-city loop exploitability against the ENEMY's own anchors (predicted enemy
+        general + the enemy's discovered owned cities) - how loop-abusable a city is for whoever
+        holds it, i.e. how well WE could dance a recapture defense around it."""
+        self._loop_cache_generation: int = -1
+        self._enemy_loop_cache_key: typing.Tuple[int, typing.FrozenSet[int]] | None = None
+        """(enemy general tile_index, frozenset(enemy city tile_indexes)) the enemy cache was
+        built against - the predicted general moves without a pathability recalc, so the enemy
+        cache rebuilds when this key changes even if resets_total did not."""
+        self.new_loop_analyses: typing.List[typing.Tuple[Tile, LoopScoreResult]] = []
+        """Freshly-computed positive loop analyses from the latest re_scan (cache misses only).
+        Drained by BotRendering.render_city_loop_analysis for the pink band / CD## debug render."""
+
         self.ensure_reachability_matrix_built()
 
     def __getstate__(self):
         state = self.__dict__.copy()
-        if "map" in state:
-            del state["map"]
+        for key in ("map", "_loop_detector", "_loop_analysis_cache", "_enemy_loop_analysis_cache", "new_loop_analyses"):
+            if key in state:
+                del state[key]
         return state
 
     def __setstate__(self, state):
@@ -129,6 +157,12 @@ class CityAnalyzer(object):
             state["last_scan_turn"] = -1
         self.__dict__.update(state)
         self.map = None
+        self._loop_detector = None
+        self._loop_analysis_cache = {}
+        self._enemy_loop_analysis_cache = {}
+        self._loop_cache_generation = -1
+        self._enemy_loop_cache_key = None
+        self.new_loop_analyses = []
 
     def re_scan(self, board_analysis: BoardAnalyzer):
         self.last_scan_turn = self.map.turn
@@ -140,17 +174,63 @@ class CityAnalyzer(object):
         self.enemy_contested_cities: typing.Set[Tile] = set()
         self.large_neutral_negatives: typing.Set[Tile] = set()
         self.cities_in_play: typing.Set[Tile] = set()
+        self.new_loop_analyses: typing.List[typing.Tuple[Tile, LoopScoreResult]] = []
 
         if self.reachability_costs_matrix is None:
             self.ensure_reachability_matrix_built(force=True)
+
+        # pathability generation check: distance_mapper.recalculate() fires from event handlers
+        # (captures, discovered ownership flips) AND internally in map.update when pathable tile
+        # counts change (swamps/modifiers) - resets_total catches all of them.
+        curLoopGeneration = self.map.distance_mapper.resets_total
+        if self._loop_cache_generation != curLoopGeneration:
+            self._loop_analysis_cache.clear()
+            self._enemy_loop_analysis_cache.clear()
+            self._loop_cache_generation = curLoopGeneration
 
         allyDistMap = None
         teammate = None
 
         if self.map.is_2v2:
             teammate = self.map.players[[t for t in self.map.teammates][0]]
-            if not teammate.dead:
+            # Tests/test_ArmyTracker.py::ArmyTrackerTests.test_should_not_magician_army_into_nothing_when_it_clearly_moved_up_into_fog -
+            # player.dead intentionally lags one turn behind a general capture (score-diff leftGame protocol in
+            # map.update()), while players[].general is cleared immediately when the capture is processed. For that
+            # one-turn window a 'living' teammate legitimately has general=None, so dead alone cannot guard this.
+            if not teammate.dead and teammate.general is not None:
                 allyDistMap = self.map.distance_mapper.get_tile_dist_matrix(teammate.general)
+
+        # Loop-attack anchors: our general always (3x weighted in the detector), plus teammate
+        # generals in 2v2, plus our owned cities (the detector reduces them to the frontier set).
+        loopGenerals: typing.List[Tile] = [self.general]
+        if self.map.is_2v2:
+            for teammateIdx in self.map.teammates:
+                teammatePlayer = self.map.players[teammateIdx]
+                if not teammatePlayer.dead and teammatePlayer.general is not None:
+                    loopGenerals.append(teammatePlayer.general)
+        loopCities: typing.List[Tile] = list(self.map.players[self.general.player].cities)
+
+        # Enemy-side loop anchors: the PREDICTED enemy general (intergeneral_analysis.tileB,
+        # 3x weighted) plus every enemy's discovered owned cities. The same geometry from the
+        # defender's side - a high score on an enemy city means the enemy can't defend/retake it
+        # without getting run around the loop. The cache key folds the anchor set in, so a moved
+        # general prediction or a flipped enemy city rebuilds the enemy results without waiting
+        # for a pathability generation change.
+        enemyLoopGen: Tile | None = None
+        enemyLoopCities: typing.List[Tile] = []
+        if board_analysis.intergeneral_analysis is not None:
+            enemyLoopGen = board_analysis.intergeneral_analysis.tileB
+            enemyPlayers = SearchUtils.where(
+                self.map.players,
+                lambda pl: not self.map.is_player_on_team_with(self.general.player, pl.index) and not pl.dead)
+            for enPlayer in enemyPlayers:
+                for enCity in enPlayer.cities:
+                    if enCity.discovered and enCity.isCity:
+                        enemyLoopCities.append(enCity)
+            enemyCacheKey = (enemyLoopGen.tile_index, frozenset(t.tile_index for t in enemyLoopCities))
+            if self._enemy_loop_cache_key != enemyCacheKey:
+                self._enemy_loop_analysis_cache.clear()
+                self._enemy_loop_cache_key = enemyCacheKey
 
         expensiveCities = []
         numCities = [0]
@@ -186,6 +266,16 @@ class CityAnalyzer(object):
                 else:
                     score.neutral_city_nearby_score = 50000 / (1 + tile.army)
                     score.friendly_city_nearby_score = 20000 / (1 + tile.army)
+
+            if tile.isNeutral:
+                # Tests/test_CityAnalyzer.py::test_should_not_take_contested_neutral_city_on_enemy_frontline -
+                # a neutral city on the far side of a mountain wall from our defensive posture gets
+                # abused by enemy loop attacks (they recapture then threaten our general from behind
+                # while our response walks the wrong side). The factor must land on the score BEFORE
+                # _calculate_distance_scores so the ratio/differential/through-city values reflect it.
+                loopResult = self._get_cached_loop_analysis(tile, loopGenerals, loopCities)
+                score.loop_exploitability = loopResult.score
+                score.loop_exploitability_factor = LoopDetector.compute_exploitability_factor(loopResult.score)
 
             self._calculate_distance_scores(tile, board_analysis, score)
             self._calculate_relevance_score(tile, board_analysis, score)
@@ -226,6 +316,14 @@ class CityAnalyzer(object):
                 self.enemy_city_scores[tile] = score
                 if self.is_contested(tile):
                     self.enemy_contested_cities.add(tile)
+                if enemyLoopGen is not None and tile.discovered:
+                    # Tests/test_CityAnalyzer.py: loop exploitability of this enemy city measured
+                    # against the ENEMY's own anchors - how badly the enemy would get loop-abused
+                    # defending/retaking it. Informational for now (contest-picking later); the
+                    # factor is NOT applied to distance scoring like the neutral-city one is.
+                    enemyLoopResult = self._get_cached_enemy_loop_analysis(tile, enemyLoopGen, enemyLoopCities)
+                    score.loop_exploitability = enemyLoopResult.score
+                    score.loop_exploitability_factor = LoopDetector.compute_exploitability_factor(enemyLoopResult.score)
             #
             # else:
             #     self.undiscovered_mountain_scores[tile] = score
@@ -243,6 +341,46 @@ class CityAnalyzer(object):
     def reset_reachability(self):
         self.reachability_costs_matrix = None
         self.reachable_from_matrix = None
+        self._loop_analysis_cache.clear()
+        self._enemy_loop_analysis_cache.clear()
+
+    def _get_cached_loop_analysis(self, city: Tile, generals: typing.List[Tile], cities: typing.List[Tile]) -> LoopScoreResult:
+        """
+        Loop-attack exploitability for a neutral city, cached until reset_reachability (the same
+        pathability-generation boundary the map's distance_mapper.recalculate events mark).
+        """
+        cached = self._loop_analysis_cache.get(city)
+        if cached is not None:
+            return cached
+        if self._loop_detector is None:
+            # deserialized analyzers (BotSerialization resume) drop the detector with the map;
+            # rebuild lazily on first real scan
+            self._loop_detector = LoopDetector(self.map)
+        result = self._loop_detector.get_total_loop_exploitability_detail(city, generals, cities)
+        self._loop_analysis_cache[city] = result
+        if result.score > 0:
+            self.new_loop_analyses.append((city, result))
+        return result
+
+    def _get_cached_enemy_loop_analysis(self, city: Tile, enemyGeneral: Tile, enemyCities: typing.List[Tile]) -> LoopScoreResult:
+        """
+        Loop-attack exploitability of an enemy-owned city measured against the enemy's own
+        anchors (predicted enemy general 3x + other discovered enemy cities), cached until the
+        anchor set key or the pathability generation changes - see re_scan.
+        """
+        cached = self._enemy_loop_analysis_cache.get(city)
+        if cached is not None:
+            return cached
+        if self._loop_detector is None:
+            self._loop_detector = LoopDetector(self.map)
+        result = self._loop_detector.get_total_loop_exploitability_detail(
+            city,
+            [enemyGeneral],
+            [c for c in enemyCities if c is not city])
+        self._enemy_loop_analysis_cache[city] = result
+        if result.score > 0:
+            self.new_loop_analyses.append((city, result))
+        return result
 
     def ensure_reachability_matrix_built(self, force: bool = False):
         if self.reachability_costs_matrix is not None and not force:
@@ -275,6 +413,18 @@ class CityAnalyzer(object):
                 continue
             score.distance_from_player_general = min(score.distance_from_player_general, board_analysis.intergeneral_analysis.aMap[adj] + 1)
             score.distance_from_enemy_general = min(score.distance_from_enemy_general, board_analysis.intergeneral_analysis.bMap[adj] + 1)
+
+        # enemy-city loop factors are informational only (contest-picking data) - only neutral
+        # city capture viability gets the 'effectively further from us' distance inflation.
+        if score.tile.isNeutral and score.loop_exploitability_factor != 1.0:
+            # Tests/test_CityAnalyzer.py::test_should_not_take_contested_neutral_city_on_enemy_frontline -
+            # a loop-exploitable neutral city is 'effectively' much further from us than the true
+            # distance suggests: the enemy recaptures it and then loops around the wall at our
+            # general while our response is committed the wrong way. Inflating our distance
+            # (equivalent to shrinking the enemy's) raises general_distances_ratio, drops
+            # intergeneral_distance_differential (city is 'out of the way'), and crushes
+            # defensability via the squared ratio - all consistently 'further from us'.
+            score.distance_from_player_general = int(score.distance_from_player_general * score.loop_exploitability_factor)
 
         currentShortest = board_analysis.intergeneral_analysis.shortestPathWay.distance
 
@@ -309,6 +459,7 @@ class CityAnalyzer(object):
 
         tilesNearbyFriendlyCounter = Counter(3)
         tilesNearbyEnemyCounter = Counter(3)
+        tilesNearbyEnemyEffectiveArmyCounter = Counter(0)
         def scoreNearbyTerritoryFunc(curTile: Tile, distance: int):
             if curTile.isNeutral or curTile.isObstacle:
                 return
@@ -317,11 +468,34 @@ class CityAnalyzer(object):
                 tilesNearbyFriendlyCounter.add(1)
             else:
                 tilesNearbyEnemyCounter.add(1)
+                tilesNearbyEnemyEffectiveArmyCounter.add(max(0, curTile.army - 1))
 
         maxDist = min(15, board_analysis.intergeneral_analysis.shortestPathWay.distance // 4)
         self.foreach_around_city(tile, board_analysis, maxDist, scoreNearbyTerritoryFunc)
 
-        score.city_defensability_score = (score.friendly_city_nearby_score + tilesNearbyFriendlyCounter.value // 2) / score.general_distances_ratio_squared_capped / tilesNearbyEnemyCounter.value
+        # Tests/test_CityContestation.py::CityContestationTests.test_should_capture_and_contest_city_3_17_when_winning:
+        # ENEMY cities: raw enemy TILE count is a meaningless contest measure - 14 scattered
+        # 1-army tiles cannot retake anything, while a consolidated hidden stack can. What
+        # matters is the army the owner can actually bring against the city: effective army
+        # already nearby (army-1 per tile, immediately available) plus their fog army
+        # (standingArmy - visibleStandingArmy, an exact upper bound from the public scoreboard)
+        # discounted by the walk distance from their predicted general to the city, since fog
+        # army massed far away cannot arrive in time to contest. X3Xn0OPgU t88: green's ~7 fog
+        # army sat on their general 9 tiles from the city while every nearby green tile was a
+        # 1-army stub, so the city was indefensible for them - yet the tile-count denominator
+        # scored defensability 0.34 and the trivially-capturable city was never even evaluated.
+        # (Neutral cities keep the legacy tile-count denominator: their 'owner' has no army.)
+        isEnemyCity = tile.player >= 0 and not self.map.is_player_on_team_with(tile.player, board_analysis.general.player)
+        if isEnemyCity:
+            ownerPlayerObj = self.map.players[tile.player]
+            enemyFogArmy = max(0, ownerPlayerObj.standingArmy - ownerPlayerObj.visibleStandingArmy)
+            enemyGenDist = max(1, score.distance_from_enemy_general)
+            fogContestArmy = enemyFogArmy / max(1.0, enemyGenDist / 3.0)
+            enemyDenominator = max(1.0, tilesNearbyEnemyEffectiveArmyCounter.value + fogContestArmy)
+        else:
+            enemyDenominator = tilesNearbyEnemyCounter.value
+
+        score.city_defensability_score = (score.friendly_city_nearby_score + tilesNearbyFriendlyCounter.value // 2) / score.general_distances_ratio_squared_capped / enemyDenominator
 
     def _calculate_nearby_city_scores(self, tile: Tile, board_analysis: BoardAnalyzer, score: CityScoreData):
         """

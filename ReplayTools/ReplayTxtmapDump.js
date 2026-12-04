@@ -14,8 +14,13 @@
 //      run_config.txt, defaulting to this repo's own root)
 //
 // Replay acquisition mirrors ReplayLoader's bounded policy: for each server
-// region it tries S3 -> (only when /api/serverSettings reports
-// aws_replay_saving_down) the game-server /api/replay backup -> S3 once more.
+// region it tries S3 -> the game-server /api/replay backup -> S3 once more.
+// The backup is always tried: aws_replay_saving_down reports the CURRENT
+// saving state, which says nothing about where a replay written hours ago
+// lives - games played while saving was down sit on the backup until they
+// are backfilled to S3, so gating the backup attempt on the present-tense
+// settings flag falsely reports those replays as unavailable once AWS
+// recovers but before the backfill lands.
 // 'auto' walks the known regions in order, after checking the local on-disk
 // replay_data/ fallback used while AWS replay saving is down. replay_data is
 // written by the (private) game server repo, so it resolves as the parent of
@@ -172,16 +177,6 @@ async function fetchBytes(axios, url) {
   return bytes;
 }
 
-async function savingDown(axios, origin) {
-  try {
-    const response = await axios.get(`${origin}/api/serverSettings`,
-      { timeout: 10000, maxRedirects: 0 });
-    return response.data && response.data.aws_replay_saving_down === true;
-  } catch (error) {
-    return false;
-  }
-}
-
 // The local-disk fallback the game server writes while AWS replay saving is
 // down (ReplayStorage): <replay_data>/<serverId>/<id>/replay.gior. Any
 // serverId folder holding the id counts - bot games on a local dev server
@@ -214,13 +209,16 @@ async function fetchRemoteReplay(axios, replayId, server) {
   const s3 = `https://generalsio-replays-${server}.s3.amazonaws.com/${encodeURIComponent(replayId)}.gior`;
   const backup = `${BACKUP_ORIGINS[server]}/api/replay/${encodeURIComponent(replayId)}`;
   const urls = [s3, backup, s3];
-  for (const [index, url] of urls.entries()) {
+  for (const url of urls) {
     try {
       return { bytes: await fetchBytes(axios, url), source: url };
     } catch (error) {
-      // Same gate as ReplayLoader: the backup route is only contacted when a
-      // fresh settings fetch explicitly reports replay saving down.
-      if (index === 0 && !await savingDown(axios, BACKUP_ORIGINS[server])) break;
+      // A missing replay 404s on every route; keep walking the fallback
+      // chain. No settings gate: replays written while saving was down live
+      // on the backup until backfilled, regardless of the CURRENT value of
+      // aws_replay_saving_down (tonight's FFA batch played during the outage
+      // was falsely reported 'unavailable on all attempted sources' once AWS
+      // recovered but before the backfill landed).
     }
   }
   return null;
@@ -320,11 +318,12 @@ function tileOwnerChar(owner) {
 // each transform before the dump is rejected. mirrorX/rot180 are involutions
 // on the same dims; rot90cw/rot90ccw swap width/height and are NOT
 // involutions, so they need the explicit inverse below.
-const ORIENTATIONS = ['none', 'mirrorX', 'rot180', 'rot90cw', 'rot90ccw', 'antiTranspose'];
+const ORIENTATIONS = ['none', 'mirrorX', 'mirrorY', 'rot180', 'rot90cw', 'rot90ccw', 'antiTranspose', 'transpose'];
 
-// Display dims produced by an orientation: rot90/anti-transpose swap width/height.
+// Display dims produced by an orientation: rot90/anti-transpose/transpose swap width/height.
 function displayDims(width, height, orientation) {
-  if (orientation === 'rot90cw' || orientation === 'rot90ccw' || orientation === 'antiTranspose') {
+  if (orientation === 'rot90cw' || orientation === 'rot90ccw' || orientation === 'antiTranspose'
+      || orientation === 'transpose') {
     return [height, width];
   }
   return [width, height];
@@ -336,6 +335,10 @@ function canonToDisplayIndex(index, width, height, orientation) {
   const y = Math.floor(index / width);
   if (orientation === 'mirrorX') {
     return y * width + (width - 1 - x);
+  }
+  if (orientation === 'mirrorY') {
+    // canonical (x,y) -> display (x, height-1-y); display width = width
+    return (height - 1 - y) * width + x;
   }
   if (orientation === 'rot180') {
     return (height - 1 - y) * width + (width - 1 - x);
@@ -352,6 +355,10 @@ function canonToDisplayIndex(index, width, height, orientation) {
     // canonical (x,y) -> display (height-1-y, width-1-x); display width = height
     return (width - 1 - x) * height + (height - 1 - y);
   }
+  if (orientation === 'transpose') {
+    // canonical (x,y) -> display (y, x); display width = height
+    return x * height + y;
+  }
   return index;
 }
 
@@ -363,6 +370,35 @@ function normalizeOrientation(orientation) {
     throw new Error(`unknown orientation '${orientation}'; expected one of: ${ORIENTATIONS.join(', ')}`);
   }
   return value;
+}
+
+// The replay's serialized per-player transform bits (VERT=1, HORIZ=2,
+// ROTATE_90=4, see shared/GameMatrixTranslator.js in the game repo) are the
+// authoritative record of how the live client view was mirrored/rotated
+// relative to the canonical map - the live game randomizes them per player
+// seat, so guessing from visible cells is only a fallback for replays too
+// old to carry them. The mapping below composes the server's
+// MatrixUtils.getTransformedMatrix pipeline (rotate first = transpose with
+// the vertical-flip bit inverted, then horizontal flip, then vertical flip)
+// into the matching ORIENTATIONS entry:
+//   0 ----: (x,y)                     none
+//   1 v---: (x,H-1-y)                 mirrorY
+//   2 -h--: (W-1-x,y)                 mirrorX
+//   3 vh--: (W-1-x,H-1-y)             rot180
+//   4 --r-: transpose+vertflip        rot90ccw  (y,W-1-x)
+//   5 v-r-: transpose only            transpose  (y,x)
+//   6 -hr-: transpose+horiz+vertflip  antiTranspose (H-1-y,W-1-x)
+//   7 vhr-: transpose+horiz           rot90cw   (H-1-y,x)
+// (W/H are canonical dims; the r cases transpose so display dims swap.)
+function orientationFromTransformBits(bits) {
+  const table = [
+    'none', 'mirrorY', 'mirrorX', 'rot180',
+    'rot90ccw', 'transpose', 'antiTranspose', 'rot90cw',
+  ];
+  if (bits < 0 || bits > 7) {
+    throw new Error(`invalid player transform bits ${bits}; only the low 3 bits are defined`);
+  }
+  return table[bits];
 }
 
 // canonical index -> {x, y} in the orientation's display frame. Shared by the
@@ -382,6 +418,10 @@ function displayToCanonIndex(index, displayWidth, width, height, orientation) {
   if (orientation === 'mirrorX') {
     return y * width + (width - 1 - x);
   }
+  if (orientation === 'mirrorY') {
+    // forward: dx=cx, dy=height-1-cy  =>  cx=dx, cy=height-1-dy
+    return (height - 1 - y) * width + x;
+  }
   if (orientation === 'rot180') {
     return (height - 1 - y) * width + (width - 1 - x);
   }
@@ -396,6 +436,10 @@ function displayToCanonIndex(index, displayWidth, width, height, orientation) {
   if (orientation === 'antiTranspose') {
     // forward: dx=height-1-cy, dy=width-1-cx  =>  cx=width-1-dy, cy=height-1-dx
     return (height - 1 - x) * width + (width - 1 - y);
+  }
+  if (orientation === 'transpose') {
+    // forward: dx=cy, dy=cx  =>  cx=dy, cy=dx
+    return x * width + y;
   }
   return index;
 }
@@ -667,11 +711,27 @@ async function main() {
   game.recalculateScores();
 
   let orientation = normalizeOrientation(args.orientation);
+  // The live game randomizes the per-player view transform (mirror/rotate)
+  // and serializes the bits into the replay, so the correct orientation is
+  // authoritative, not a guess: replay.player_transforms[playerIndex] maps
+  // through orientationFromTransformBits. Only replays too old to carry the
+  // array fall back to the verify-and-guess loop below.
+  const hasTransformBits = !args.orientation
+      && replay.player_transforms
+      && replay.player_transforms.length > playerIndex;
+  if (hasTransformBits) {
+    const bits = replay.player_transforms[playerIndex];
+    orientation = orientationFromTransformBits(bits);
+    if (orientation !== 'none') {
+      console.error(`player ${playerIndex} transform bits ${bits} -> ${orientation} view orientation (from replay)`);
+    }
+  }
   if (botTxtmap && args.verify !== false) {
     // The client view can be mirrored/rotated relative to the replay's
-    // canonical board (FFA seat views, second-player 1v1 rotation). Detect
-    // it by re-verifying under each transform before rejecting the dump.
-    if (!args.orientation) {
+    // canonical board (FFA seat views, second-player 1v1 rotation). When the
+    // replay carries no transform bits, detect it by re-verifying under each
+    // transform before rejecting the dump.
+    if (!args.orientation && !hasTransformBits) {
       let best = null;
       for (const candidate of ORIENTATIONS) {
         const errors = verifyAgainstBotMap(game, Map, botTxtmap, playerIndex, candidate);
@@ -769,6 +829,10 @@ async function main() {
       game.nextTurn();
       extraTurns++;
     }
+    // The recording loop sims to game end, so game.turn here is the replay's
+    // true final turn — callers replaying the game need it for run budgets
+    // and second-half windows (the 'none'-padded move strings undercount).
+    console.log(`ENDTURN|${game.turn}`);
 
     for (const movePlayerIndex of Object.keys(recorded)) {
       const moves = recorded[movePlayerIndex];
@@ -829,6 +893,7 @@ module.exports = {
   canonToDisplayIndex,
   displayToCanonIndex,
   normalizeOrientation,
+  orientationFromTransformBits,
   displayXYFromCanon,
   verifyAgainstBotMap,
   dumpTxtmap,

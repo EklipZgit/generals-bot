@@ -824,6 +824,15 @@ class GeneralsViewer(object):
                             r.top = pos_top - 2
                             self._screen.blit(text, r)
 
+                    if self._viewInfo.topLeftGridText is not None:
+                        text = self._viewInfo.topLeftGridText[self._map.GetTile(column, row)]
+                        if text is not None:
+                            textVal = clean_up_possible_float(text)
+                            if text == -1000000:  # then was skipped
+                                textVal = "x"
+                            self._screen.blit(self.small_font(textVal, color_small_font),
+                                              (pos_left + 2, pos_top - 2))
+
                     if self._viewInfo.midRightGridText is not None:
                         text = self._viewInfo.midRightGridText[self._map.GetTile(column, row)]
                         if text is not None:

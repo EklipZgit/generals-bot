@@ -39,6 +39,7 @@ class TargetStyle(Enum):
     WHITE = 8
     YELLOW = 9
     GRAY = 10
+    PINK = 11
 
 
 @dataclass(slots=True)
@@ -116,7 +117,7 @@ class ViewInfo(object):
         """
         self.playerTargetScores: typing.List[int] = []
 
-        self.targetedTiles: typing.List[typing.Tuple[Tile, TargetStyle, int]] = []
+        self.targetedTiles: typing.List[typing.Tuple[Tile, TargetStyle | typing.Tuple[int, int, int], int]] = []
         # Per-player predicted-general rings drawn by GeneralsViewer.draw_targets
         # from the joint FFA placement (BotRendering.populate_predicted_general_targets).
         self.predicted_general_targets: typing.List[PlayerGeneralPredictionTarget] = []
@@ -131,6 +132,7 @@ class ViewInfo(object):
         self.rows = map.rows
         self.paths: typing.Deque[PathColorer] = deque()
         self.topRightGridText: MapMatrixInterface[str | None] = MapMatrix(self.map, None)
+        self.topLeftGridText: MapMatrixInterface[str | None] = MapMatrix(self.map, None)
         self.midRightGridText: MapMatrixInterface[str | None] = MapMatrix(self.map, None)
         self.bottomMidRightGridText: MapMatrixInterface[str | None] = MapMatrix(self.map, None)
         self.bottomRightGridText: MapMatrixInterface[str | None] = MapMatrix(self.map, None)
@@ -147,7 +149,9 @@ class ViewInfo(object):
         self.statsLines: typing.List[str] = []
 
     @staticmethod
-    def get_color_from_target_style(targetStyle: TargetStyle) -> typing.Tuple[int, int, int]:
+    def get_color_from_target_style(targetStyle: TargetStyle | typing.Tuple[int, int, int]) -> typing.Tuple[int, int, int]:
+        if isinstance(targetStyle, tuple):
+            return targetStyle
         if targetStyle == TargetStyle.RED:
             return RED
         if targetStyle == TargetStyle.BLUE:
@@ -168,6 +172,8 @@ class ViewInfo(object):
             return 200, 200, 200
         if targetStyle == TargetStyle.ORANGE:
             return ORANGE
+        if targetStyle == TargetStyle.PINK:
+            return P_PINK
         return GRAY
 
     def clear_for_next_turn(self):
@@ -191,6 +197,7 @@ class ViewInfo(object):
         self.allInCounter: int = 0
         self.targetPlayer: int = -1
         self.topRightGridText: MapMatrixInterface[str | None] = MapMatrix(self.map, None)
+        self.topLeftGridText: MapMatrixInterface[str | None] = MapMatrix(self.map, None)
         self.midRightGridText: MapMatrixInterface[str | None] = MapMatrix(self.map, None)
         self.bottomMidRightGridText: MapMatrixInterface[str | None] = MapMatrix(self.map, None)
         self.bottomRightGridText: MapMatrixInterface[str | None] = MapMatrix(self.map, None)
@@ -210,7 +217,7 @@ class ViewInfo(object):
 
         self.evaluatedGrid = [[0 for y in range(self.rows)] for x in range(self.cols)]
 
-    def add_targeted_tile(self, tile: Tile, targetStyle: TargetStyle = TargetStyle.RED, radiusReduction: int = 6):
+    def add_targeted_tile(self, tile: Tile, targetStyle: TargetStyle | typing.Tuple[int, int, int] = TargetStyle.RED, radiusReduction: int = 6):
         self.targetedTiles.append((tile, targetStyle, radiusReduction))
 
     def add_targeted_tiles_with_legend(self, tiles: typing.Iterable[Tile], legend, targetStyle: TargetStyle = TargetStyle.RED, radiusReduction: int = 6):

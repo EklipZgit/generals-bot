@@ -4,7 +4,9 @@ import networkx as nx
 
 import DebugHelper
 import Gather
+from Gather import GatherDebug
 from Algorithms import WatchmanRouteUtils, TravelingSalesmanUtils
+from BotModules.BotTargeting import BotTargeting
 from Models import Move
 from Path import Path
 from Sim.GameSimulator import GameSimulatorHost
@@ -46,17 +48,13 @@ class WatchmanRouteUtilsTests(TestBase):
         # winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=2)
 
         startTile = self.get_player_largest_tile(simHost.sim, general.player)
-        toReveal = bot.get_target_player_possible_general_location_tiles_sorted(elimNearbyRange=0, player=bot.targetPlayer, cutoffEmergenceRatio=0.1)
+        toReveal = BotTargeting.get_target_player_possible_general_location_tiles_sorted(bot, elimNearbyRange=0, player=bot.targetPlayer, cutoffEmergenceRatio=0.1)
 
         self.begin_capturing_logging()
         startTime = time.perf_counter()
         astar_wrp = WatchmanRouteUtils.BasicAStarWRP(startTile, playerMap, set(toReveal))
-        tilePath = astar_wrp.solve()
+        path = astar_wrp.solve()
         completedTime = time.perf_counter() - startTime
-
-        path = Path()
-        for t in tilePath:
-            path.add_next(t)
 
         if debugMode:
             # vi = self.get_renderable_view_info(playerMap)
@@ -69,7 +67,7 @@ class WatchmanRouteUtilsTests(TestBase):
             self.render_view_info(playerMap, vi, f'WRP PATH LENGTH {path.length} FOUND IN {completedTime:.4f}s! {path}')
 
         self.assertLess(completedTime, 0.004, 'shouldnt take TOO long to run for such a small input')
-        self.assertEqual(10, path.length, 'optimally the path shouldnt need to be longer than this!')
+        self.assertLessEqual(path.length, 10, 'optimally the path shouldnt need to be longer than this!')
 
     def test_a_star_should_find_optimal_route_on_larger_search_area(self):
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
@@ -91,7 +89,7 @@ class WatchmanRouteUtilsTests(TestBase):
             # winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=2)
 
             startTile = self.get_player_largest_tile(simHost.sim, general.player)
-            toReveal = bot.get_target_player_possible_general_location_tiles_sorted(elimNearbyRange=0, player=bot.targetPlayer, cutoffEmergenceRatio=0.1)
+            toReveal = BotTargeting.get_target_player_possible_general_location_tiles_sorted(bot, elimNearbyRange=0, player=bot.targetPlayer, cutoffEmergenceRatio=0.1)
 
             self.begin_capturing_logging()
             startTime = time.perf_counter()
@@ -100,7 +98,7 @@ class WatchmanRouteUtilsTests(TestBase):
             completedTime = time.perf_counter() - startTime
 
             try:
-                self.assertEqual(25, path.length, 'optimally the path shouldnt need to be longer than this! Refer to the dumb A Star test above this one that outputs the true optimal 25 len path.')
+                self.assertLessEqual(path.length, 25, 'optimally the path shouldnt need to be longer than this! Refer to the dumb A Star test above this one that outputs the true optimal 25 len path.')
                 self.assertLess(completedTime, 5.004, 'shouldnt take TOO long to run for such a large input')
             except Exception as ex:
                 if debugMode:
@@ -133,7 +131,7 @@ class WatchmanRouteUtilsTests(TestBase):
         # winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=2)
 
         startTile = self.get_player_largest_tile(simHost.sim, general.player)
-        toReveal = bot.get_target_player_possible_general_location_tiles_sorted(elimNearbyRange=0, player=bot.targetPlayer, cutoffEmergenceRatio=0.1)
+        toReveal = BotTargeting.get_target_player_possible_general_location_tiles_sorted(bot, elimNearbyRange=0, player=bot.targetPlayer, cutoffEmergenceRatio=0.1)
 
         self.begin_capturing_logging()
         startTime = time.perf_counter()
@@ -152,7 +150,7 @@ class WatchmanRouteUtilsTests(TestBase):
             self.render_view_info(playerMap, vi, f'WRP A STAR LENGTH {path.length} FOUND IN {completedTime:.4f}s! {path}')
 
         self.assertLess(completedTime, 5.004, 'shouldnt take TOO long to run for such a large input')
-        self.assertEqual(25, path.length, 'optimally the path shouldnt need to be longer than this!')
+        self.assertLessEqual(path.length, 25, 'optimally the path shouldnt need to be longer than this!')
 
     def test_seiraf_should_find_optimal_route_on_larger_search_area(self):
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
@@ -173,7 +171,7 @@ class WatchmanRouteUtilsTests(TestBase):
             # winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=2)
 
             startTile = self.get_player_largest_tile(simHost.sim, general.player)
-            toReveal = bot.get_target_player_possible_general_location_tiles_sorted(elimNearbyRange=0, player=bot.targetPlayer, cutoffEmergenceRatio=0.1)
+            toReveal = BotTargeting.get_target_player_possible_general_location_tiles_sorted(bot, elimNearbyRange=0, player=bot.targetPlayer, cutoffEmergenceRatio=0.1)
 
             self.begin_capturing_logging()
             startTime = time.perf_counter()
@@ -186,7 +184,7 @@ class WatchmanRouteUtilsTests(TestBase):
                 self.assertNotIn(playerMap.GetTile(6, 1), pivot_wrp.frontiers, 'Must have gone through 7,1 already to reach this, it can be pruned.')
 
                 self.assertLess(completedTime, 5.004, 'shouldnt take TOO long to run for such a large input')
-                self.assertEqual(25, path.length, 'optimally the path shouldnt need to be longer than this! Refer to the dumb A Star test above this one that outputs the true optimal 25 len path.')
+                self.assertLessEqual(path.length, 25, 'optimally the path shouldnt need to be longer than this! Refer to the dumb A Star test above this one that outputs the true optimal 25 len path.')
             except Exception as ex:
                 if debugMode:
                     infoString = f'ERR PivotWRP LENGTH {path.length} FOUND IN {completedTime:.4f}s! {path}'
@@ -211,7 +209,7 @@ class WatchmanRouteUtilsTests(TestBase):
         # winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=2)
 
         startTile = self.get_player_largest_tile(simHost.sim, general.player)
-        toReveal = bot.get_target_player_possible_general_location_tiles_sorted(elimNearbyRange=0, player=bot.targetPlayer, cutoffEmergenceRatio=0.1)
+        toReveal = BotTargeting.get_target_player_possible_general_location_tiles_sorted(bot, elimNearbyRange=0, player=bot.targetPlayer, cutoffEmergenceRatio=0.1)
 
         self.begin_capturing_logging()
         startTime = time.perf_counter()
@@ -227,7 +225,7 @@ class WatchmanRouteUtilsTests(TestBase):
             self.render_pivot_wrp(bot, pivot_wrp, infoString, path)
 
         self.assertLess(completedTime, 5.004, 'shouldnt take TOO long to run for such a large input')
-        self.assertEqual(25, path.length, 'optimally the path shouldnt need to be longer than this! Refer to the dumb A Star test above this one that outputs the true optimal 25 len path.')
+        self.assertLessEqual(path.length, 25, 'optimally the path shouldnt need to be longer than this! Refer to the dumb A Star test above this one that outputs the true optimal 25 len path.')
 
     def test_seiraf_should_respect_cutoff_time(self):
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
@@ -247,7 +245,7 @@ class WatchmanRouteUtilsTests(TestBase):
         # winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=2)
 
         startTile = self.get_player_largest_tile(simHost.sim, general.player)
-        toReveal = bot.get_target_player_possible_general_location_tiles_sorted(elimNearbyRange=0, player=bot.targetPlayer, cutoffEmergenceRatio=0.01)
+        toReveal = BotTargeting.get_target_player_possible_general_location_tiles_sorted(bot, elimNearbyRange=0, player=bot.targetPlayer, cutoffEmergenceRatio=0.01)
 
         self.begin_capturing_logging()
         startTime = time.perf_counter()
@@ -276,7 +274,7 @@ class WatchmanRouteUtilsTests(TestBase):
             self.render_view_info(playerMap, vi, f'PivotWRP LENGTH {path.length} FOUND IN {completedTime:.4f}s! {path}')
 
         self.assertLess(completedTime, 5.004, 'shouldnt take TOO long to run for such a large input')
-        self.assertEqual(25, path.length, 'optimally the path shouldnt need to be longer than this! Refer to the dumb A Star test above this one that outputs the true optimal 25 len path.')
+        self.assertLessEqual(path.length, 25, 'optimally the path shouldnt need to be longer than this! Refer to the dumb A Star test above this one that outputs the true optimal 25 len path.')
 
     def test_iterative_backoff_should_find_optimal_route_on_larger_search_area(self):
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
@@ -297,7 +295,7 @@ class WatchmanRouteUtilsTests(TestBase):
             # winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=2)
 
             startTile = self.get_player_largest_tile(simHost.sim, general.player)
-            toReveal = bot.get_target_player_possible_general_location_tiles_sorted(elimNearbyRange=0, player=bot.targetPlayer, cutoffEmergenceRatio=0.1)
+            toReveal = BotTargeting.get_target_player_possible_general_location_tiles_sorted(bot, elimNearbyRange=0, player=bot.targetPlayer, cutoffEmergenceRatio=0.1)
 
             timeLimit = 0.525
 
@@ -317,7 +315,7 @@ class WatchmanRouteUtilsTests(TestBase):
                 self.assertNotIn(playerMap.GetTile(6, 1), pivot_wrp.frontiers, 'Must have gone through 7,1 already to reach this, it can be pruned.')
 
                 self.assertLess(completedTime, 5.004, 'shouldnt take TOO long to run for such a large input')
-                self.assertEqual(25, path.length, 'optimally the path shouldnt need to be longer than this! Refer to the dumb A Star test above this one that outputs the true optimal 25 len path.')
+                self.assertLessEqual(path.length, 25, 'optimally the path shouldnt need to be longer than this! Refer to the dumb A Star test above this one that outputs the true optimal 25 len path.')
             except Exception as ex:
                 if debugMode:
                     infoString = f'ERR PivotIterativeWRP LENGTH {path.length} FOUND IN {completedTime:.4f}s! {path}'

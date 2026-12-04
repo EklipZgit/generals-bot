@@ -1,0 +1,62 @@
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+M    M                        a2   a2   a2   a2   M    aG3  a1   a1   M                             M
+                         a2   a2   M    a2   a1   aC1  a1   a2   a1   a2   a2
+     a3   a3   a3   a2   a2   a2   M    M    a1   a31  a1   a2   a2   M                   M
+     a3   a3   a3        a1   C49  a1   a1   aC20 a3   a1   a2   M                             M
+     a3   a1   M    C46  a1   a1   M    a2   a2   a3   a3   a2   a1   a3   a3   C44
+M    a3   a1   M    M    a3   M    a2   a2   b4   a3   a1   a8   a1   a3   a3   a3   M
+M         a1   a1   a1   a2   a2   a2   a2   a1   a3   a5   M    a3        M    M    M    M
+          a1   a1   a1        M    b2   M    a1   b42  a3                                           M
+               a1   a1   M         b2   b1   b1   b1   b2   M         M         M
+          b2   b2        M         b1   b1        b2   b2   b3   M                             M
+b2   b1   b2   b3   M    a3   a2   b1             b2   b2   M                                       M
+b2   b1   b2   M    b2   M    b3   b1        M    M    b2   a2                  M
+M    b3   b2   b2   b2   b4   b3   b1   b3   M    a2   a2   a2   M
+b3   b3   b3   b2   M    b1   b1   b1   b3   b3   a3   a2   a1   a2        M
+b2   b2        b2   b3   M    b1   M         b3   M    a2                  M                   M
+b2   b2   M    b2   b1   b1   b1        M    M         M    M         M              M    M
+b2   b2        b2   b1   M    b3   b1   C49       M                   M    M         M
+     b2   b1   b2   b1   b1   M    b1   M                                       M    M    M    M    M
+M    b2   bC11 b1   bC10 b1   b3   b1   b2   b1   b1             M    M         M    M         M
+     b2   bG11 b1   b1   b1   M         b2   b1   b1             C46       M    M                   M
+M    b2   M    b1   b1   M         M         C44            M    M                   M    M         M
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+turn=237
+player_index=0
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=1
+mode=1v1
+aUsername=Human.exe
+aStars=77
+aScore=232
+aTiles=91
+aStandingArmy=141
+aCityCount=3
+aGeneral=11,0
+aDead=False
+aLeftGame=True
+aLeftGameTurn=719
+aAggressionFactor=0
+aDelta25Tiles=0
+aDelta25Score=63
+aCityGainedTurn=0
+aCityLostTurn=0
+aLastSeenMoveTurn=237
+aKnowsKingLocation=False
+bUsername=2511425938514_
+bStars=75
+bScore=232
+bTiles=91
+bStandingArmy=141
+bCityCount=3
+bGeneral=2,19
+bDead=False
+bLeftGame=False
+bLeftGameTurn=-1
+bAggressionFactor=432
+bDelta25Tiles=14
+bDelta25Score=59
+bCityGainedTurn=209
+bCityLostTurn=0
+bLastSeenMoveTurn=237
+bKnowsKingLocation=False

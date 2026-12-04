@@ -489,8 +489,12 @@ class FfaEndgameTests(unittest.TestCase):
         self.assertFalse(BotStateQueries.is_still_ffa_and_non_dominant(bot))
 
     def test_turtle_stays_turtle_below_aggression_threshold(self) -> None:
-        """aggression_factor <= 120 does not escalate TURTLE."""
-        bot = self._turtleBot(aggressorFactor=120)
+        """aggression_factor <= the turn-scaled aggression bar does not escalate TURTLE."""
+        # Tests/test_FFA.py::FFATests.test_should_target_brutongaster_adjacent_to_general_t50:
+        # is_player_aggressive now scales the bar with turn (1 tile in round 1, flat 120 by
+        # ~t250) - the fake map defaults turn=100 where the bar is 49, so the fixture sits
+        # exactly AT the scaled bar instead of the old flat 120.
+        bot = self._turtleBot(aggressorFactor=BotTimings.get_aggression_threshold(100))
         BotFfaEndgame.update_policy(bot)
         self.assertEqual(FfaEndgameMode.TURTLE, bot.ffa_endgame.decision.mode)
         self.assertEqual(-1, bot.ffa_endgame.retaliation_target)
@@ -779,73 +783,13 @@ class FfaEndgameTests(unittest.TestCase):
             prioritizing_neutral_city=prioritizing))
         return bot
 
-    def test_economy_get_move_returns_capture_cities_move(self) -> None:
-        """a ready neutral-city capture move is returned before any gather fallback."""
+    def test_economy_get_move_returns_none(self) -> None:
+        """ECONOMY never produces a move here: Tests/test_CityGather.py
+        ::test_should_play_useful_move_when_ffa_city_capture_gather_fails - the neutral-city
+        move is consumed from the already-evaluated city_capture_plan_option in bot_ek0x45;
+        a parallel re-search cannot produce anything the pipeline search could not."""
         bot = self._economyCityBot()
-        cityTile = _FakeTile(x=10, y=10, player=-1, isCity=True)
-        sentinelMove = _FakeMove(source=bot.general, dest=cityTile)
-        with patch.object(BotCityOps, 'capture_cities_with_plan_option', return_value=(None, sentinelMove, None)) as captureCities, \
-                patch.object(BotCityOps, 'find_neutral_city_path', side_effect=AssertionError('should not search')):
-            move = BotFfaEndgame.get_move(bot)
-        self.assertIs(sentinelMove, move)
-        captureCities.assert_called_once()
-        self.assertEqual(set(), captureCities.call_args[0][1])
-        self.assertTrue(captureCities.call_args[1]['forceNeutralCapture'])
-
-    def test_economy_get_move_uses_returned_capture_path(self) -> None:
-        """when capture_cities yields a path but no move, its first path move is used."""
-        bot = self._economyCityBot()
-        cityTile = _FakeTile(x=10, y=10, player=-1, isCity=True)
-        sentinelMove = object()
-        fakePath = _FakePath(tail=_FakePathTail(tile=cityTile), length=3)
-        with patch.object(BotCityOps, 'capture_cities_with_plan_option', return_value=(fakePath, None, None)), \
-                patch.object(BotPathingUtils, 'get_first_path_move', return_value=sentinelMove) as firstPathMove:
-            move = BotFfaEndgame.get_move(bot)
-        self.assertIs(sentinelMove, move)
-        firstPathMove.assert_called_once_with(bot, fakePath)
-
-    def test_economy_get_move_gathers_to_city_without_enemy_transit(self) -> None:
-        """unready city => gather toward it; enemy tiles are skipped, neutral/own are not."""
-        cityTile = _FakeTile(x=10, y=10, player=-1, isCity=True)
-        enemyTile = _FakeTile(x=5, y=5, player=1, army=9)
-        ourTile = _FakeTile(x=20, y=20, player=0, army=5)
-        bot = self._economyCityBot(mapTiles=[cityTile, enemyTile, ourTile])
-        neutPath = _FakePath(tail=_FakePathTail(tile=cityTile), length=4)
-        sentinelMove = object()
-        plan = _FakeGatherPlan(firstMove=sentinelMove)
-        captured: dict = {}
-
-        def fakeGather(map_, **kwargs):
-            captured.update(kwargs)
-            return plan
-
-        with patch.object(BotCityOps, 'capture_cities_with_plan_option', return_value=(None, None, None)), \
-                patch.object(BotCityOps, 'find_neutral_city_path', return_value=neutPath), \
-                patch.object(Gather, 'gather_approximate_turns_to_tiles', side_effect=fakeGather), \
-                patch.object(BotGatherOps, 'get_gather_tiebreak_matrix', return_value=None), \
-                patch.object(BotTimings, 'get_remaining_move_time', return_value=1.0):
-            move = BotFfaEndgame.get_move(bot)
-        self.assertIs(sentinelMove, move)
-        self.assertEqual([cityTile], captured['rootTiles'])
-        self.assertEqual(4, captured['approximateTargetTurns'])
-        self.assertIsNone(captured['captureMatrix'])
-        skipTiles = captured['skipTiles']
-        self.assertIn(enemyTile, skipTiles)
-        self.assertNotIn(cityTile, skipTiles)
-        self.assertNotIn(ourTile, skipTiles)
-
-    def test_economy_get_move_returns_none_without_city_or_for_other_modes(self) -> None:
-        """no reachable neutral city => None (caller falls through); non-ECONOMY => None."""
-        bot = self._economyCityBot()
-        with patch.object(BotCityOps, 'capture_cities_with_plan_option', return_value=(None, None, None)), \
-                patch.object(BotCityOps, 'find_neutral_city_path', return_value=None):
-            self.assertIsNone(BotFfaEndgame.get_move(bot))
-
-        enemyCityPath = _FakePath(tail=_FakePathTail(tile=_FakeTile(x=1, y=1, player=1, isCity=True)), length=3)
-        bot2 = self._economyCityBot()
-        with patch.object(BotCityOps, 'capture_cities_with_plan_option', return_value=(None, None, None)), \
-                patch.object(BotCityOps, 'find_neutral_city_path', return_value=enemyCityPath):
-            self.assertIsNone(BotFfaEndgame.get_move(bot2))
+        self.assertIsNone(BotFfaEndgame.get_move(bot))
 
         allInBot = self._threePlayerSet(97, 3, 74, 1, 167, 10)
         BotFfaEndgame.update_policy(allInBot)
@@ -914,6 +858,7 @@ class FfaEndgameTests(unittest.TestCase):
         bot = self._threePlayerSet(97, 3, 74, 1, 167, 10)
         BotFfaEndgame.update_policy(bot)
         self.assertEqual(FfaEndgameMode.ALL_IN, bot.ffa_endgame.decision.mode)
+        self.assertTrue(bot.is_all_in_losing)
         sentinelMove = object()
         threatObj = object()
         defCrit = {_FakeTile(x=2, y=2)}
@@ -926,6 +871,25 @@ class FfaEndgameTests(unittest.TestCase):
 
         with patch.object(BotStealthAllIn, 'get_committed_route_move', return_value=None), \
                 patch.object(BotStealthAllIn, 'get_stealth_all_in_move', return_value=None), \
+                patch.object(BotFfaEndgame, '_get_forward_fallback_move', return_value=None), \
+                patch.object(BotCombatOps, 'get_all_in_move', side_effect=fakeAllIn), \
+                patch.object(BotCityOps, 'capture_cities', side_effect=AssertionError('city invoked')):
+            move = BotFfaEndgame.get_attack_move(
+                bot, threat=threatObj, defenseCriticalTileSet=defCrit,
+                kingKillPath=kingKill, raceChance=0.4)
+        self.assertIs(sentinelMove, move)
+        # Tests/test_FFA.py::FFATests.test_should_ffa_all_in_finish_rally_kill_instead_of_overgathering:
+        # a committed losing all-in attacks with an empty defense set — threat-path defense
+        # pins must not gate the rally once "no viable general defense; continue all-in" is
+        # the standing verdict.
+        self.assertEqual(set(), captured['defenseTiles'])
+
+        # the ordinary (not committed-losing) all-in still forwards the real defense set
+        bot.is_all_in_losing = False
+        captured.clear()
+        with patch.object(BotStealthAllIn, 'get_committed_route_move', return_value=None), \
+                patch.object(BotStealthAllIn, 'get_stealth_all_in_move', return_value=None), \
+                patch.object(BotFfaEndgame, '_get_forward_fallback_move', return_value=None), \
                 patch.object(BotCombatOps, 'get_all_in_move', side_effect=fakeAllIn), \
                 patch.object(BotCityOps, 'capture_cities', side_effect=AssertionError('city invoked')):
             move = BotFfaEndgame.get_attack_move(

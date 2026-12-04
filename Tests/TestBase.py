@@ -85,6 +85,7 @@ class TestBase(unittest.TestCase):
         bot.info_render_leaf_move_values = False
         bot.info_render_army_emergence_values = True
         bot.info_render_city_priority_debug_info = False
+        bot.info_render_neutral_city_scores = False
         bot.info_render_general_undiscovered_prediction_values = False
         bot.info_render_tile_deltas = False
         bot.info_render_gather_locality_values = False

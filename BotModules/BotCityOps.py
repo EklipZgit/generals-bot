@@ -388,6 +388,194 @@ class BotCityOps:
         return planOption
 
     @staticmethod
+    def get_doomed_city_recapture_plan_option(
+            bot: EklipZBot,
+            threat: ThreatObj,
+            negativeTiles: typing.Set[Tile],
+    ) -> TilePlanInterface | None:
+        """Builds the value-competing recapture plan for a city the incoming threat cannot
+        be stopped from capturing. This deliberately uses the doomed-city gather shape, but
+        returns a GatherCapturePlan for the expansion knapsack instead of letting defense
+        seize the move by call-order priority."""
+        targetCity = threat.path.tail.tile
+        extraTurns = 6
+        if threat.turns == 0:
+            # Tests/test_Defense.py::DefenseTests.test_should_commit_to_dead_city_recapture_gather_with_city_increment:
+            # the shrinking threat path otherwise shortens the gather horizon exactly when the
+            # capture happens, excluding the trailing convoy that was started while the threat
+            # was farther out. Keep enough horizon on the capture turn for that already-moving
+            # convoy to remain in the same recapture evaluation.
+            extraTurns = 8
+        survivalThreshold = threat.threatValue + extraTurns // 2
+        _, _, _, gatherNodes = BotDefense.get_gather_to_threat_path(
+            bot,
+            threat,
+            requiredContribution=survivalThreshold,
+            additionalNegatives=negativeTiles,
+            addlTurns=extraTurns)
+        if gatherNodes is None:
+            return None
+
+        unprunedGatherNodes = GatherTreeNode.clone_nodes(gatherNodes)
+        hasConvoyInvestment = False
+        for node in GatherTreeNode.iterate_tree_nodes(unprunedGatherNodes):
+            if node.tile.player == bot.general.player and node.tile.army > 2 and node.tile.delta.fromTile is not None:
+                hasConvoyInvestment = True
+                break
+        prunedTurns, prunedValue, prunedGatherNodes = Gather.prune_mst_to_army_with_values(
+            gatherNodes,
+            survivalThreshold + 1,
+            bot.general.player,
+            teams=MapBase.get_teams_array(bot._map),
+            turn=bot._map.turn,
+            additionalIncrement=1,
+            additionalIncrementDelayTurns=0,
+            skipCityIncrementTiles={targetCity},
+            preferPrune=bot.expansion_plan.preferred_tiles if bot.expansion_plan is not None else None,
+            viewInfo=bot.viewInfo if bot.info_render_gather_values else None)
+        if prunedValue < survivalThreshold:
+            if threat.turns > 1 or not hasConvoyInvestment:
+                logbook.info(
+                    f'RECAPTURE_OPTION_REJECT city={targetCity} reason=insufficient_increment_adjusted_gather '
+                    f'prunedValue={prunedValue} required={survivalThreshold} turns={prunedTurns}')
+                return None
+            # Tests/test_Defense.py::DefenseTests.test_should_commit_to_dead_city_recapture_gather_with_city_increment:
+            # on the capture turn the increment-adjusted static prune can amputate the trailing
+            # convoy that is already in motion even though that convoy is exactly what makes the
+            # post-capture capture planner viable next turn. Keep the bounded unpruned gather for
+            # this one-turn ownership-transition evaluation so the same army remains visible to
+            # move selection instead of being orphaned by a model artifact.
+            prunedGatherNodes = unprunedGatherNodes
+
+        nodeLookup = {node.tile: node for node in GatherTreeNode.iterate_tree_nodes(prunedGatherNodes)}
+
+        def recapture_convoy_value_func(curTile: Tile, currentPriorityObject):
+            node = nodeLookup[curTile]
+            # Tests/test_Defense.py::DefenseTests.test_should_commit_to_dead_city_recapture_gather_with_city_increment:
+            # recapture gathers are a convoy, not independent leaf feeds. Once the deep tiles
+            # have been pulled into the moving chain, the large trailing stack must move before
+            # small forward crumbs or the chain orphans the army that made the plan viable.
+            # Army first preserves the convoy; trunk distance then starts the deepest untaken
+            # feeder when no convoy mass exists yet. This only orders leaves within the
+            # already-pruned gather forest; it cannot change forest membership.
+            return curTile.army, node.trunkDistance, 0 - curTile.x, 0 - curTile.y
+
+        move = BotGatherOps.get_tree_move_default(bot, prunedGatherNodes, recapture_convoy_value_func)
+        if move is None:
+            return None
+
+        gatherNegativeTiles = set(negativeTiles)
+        gatherNegativeTiles.update(threat.path.tileSet)
+        planOption = Gather.GatherCapturePlan.build_from_root_nodes(
+            bot._map,
+            prunedGatherNodes,
+            gatherNegativeTiles,
+            bot.general.player,
+            onlyCalculateFriendlyArmy=False,
+            captures={targetCity},
+            cloneNodes=True)
+        # Tests/test_Defense.py::DefenseTests.test_should_commit_to_dead_city_recapture_gather_with_city_increment:
+        # doomed-city recaptures must be valued by the exact same city-capture evaluator as
+        # ordinary city gathers so pre-capture recapture preparation competes in the expansion
+        # knapsack instead of receiving a special defense-only priority.
+        # Legacy GatherCapturePlan.value_func is leaf-move ordering only; economic valuation
+        # is applied independently below by _apply_city_capture_plan_value.
+        planOption.value_func = recapture_convoy_value_func
+        BotCityOps._apply_city_capture_plan_value(bot, planOption, targetCity)
+        logbook.info(
+            f'RECAPTURE_OPTION city={targetCity} source=incoming-threat move={move} '
+            f'value={prunedValue}/{survivalThreshold} turns={prunedTurns} econ={planOption.econValue:.1f}')
+        return planOption
+
+    @staticmethod
+    def get_contested_city_recapture_plan_option(
+            bot: EklipZBot,
+            targetCity: Tile,
+            negativeTiles: typing.Set[Tile],
+    ) -> TilePlanInterface | None:
+        """Builds the post-capture half of the same recapture evaluation through the ordinary
+        enemy-city capture planner, whose result is already a value-competing city plan."""
+        enemyArmyNear = BotCombatOps.sum_enemy_army_near_tile(bot, targetCity, 2)
+        targetArmy = max(2, int(enemyArmyNear * 1.1))
+        targetGatherArmy = targetCity.army + targetArmy
+        _, move, planOption = BotCityOps.plan_city_capture_with_plan_option(
+            bot,
+            targetCity,
+            None,
+            allowGather=True,
+            targetKillArmy=targetArmy,
+            targetGatherArmy=targetGatherArmy,
+            killSearchDist=5,
+            gatherMaxDuration=9,
+            gatherMinDuration=0,
+            negativeTiles=negativeTiles)
+        if planOption is not None:
+            logbook.info(
+                f'RECAPTURE_OPTION city={targetCity} source=enemy-held move={move} '
+                f'econ={planOption.econValue:.1f} len={planOption.length}')
+        return planOption
+
+    @staticmethod
+    def get_doomed_and_contested_city_recapture_plan_options(
+            bot: EklipZBot,
+            negativeTiles: typing.Set[Tile],
+    ) -> typing.List[TilePlanInterface]:
+        """Evaluates city recapture uniformly across the ownership transition: cities with an
+        inbound capture threat normal defense may not save, plus cities the enemy took from us
+        within the recent contest window. The returned plans are ordinary valued options for
+        the expansion knapsack, not priority overrides."""
+        options: typing.List[TilePlanInterface] = []
+        handledCities: typing.Set[Tile] = set()
+        playerIndex = bot.general.player
+
+        threatLookup = bot.dangerAnalyzer.get_threats_grouped_by_tile(
+            bot.armyTracker.armies,
+            includePotentialThreat=False,
+            includeVisionThreat=False)
+        for threatList in threatLookup.values():
+            for threat in threatList:
+                if threat.path is None or threat.path.tail is None or threat.path.tail.tile is None:
+                    continue
+                # Tests/test_Defense.py::DefenseTests.test_should_not_crash_on_speculative_city_threat_without_analysis:
+                # get_threats_grouped_by_tile also expands speculative Army.expectedPaths into
+                # ThreatObjs with no ArmyAnalyzer. Those are possible movement forecasts, not
+                # certified active threats, and the doomed-city gather requires analyzer choke /
+                # distance data. Only certified analyzer-backed threats may seed recapture evaluation.
+                if threat.armyAnalysis is None:
+                    continue
+                targetCity = threat.path.tail.tile
+                if targetCity in handledCities or not targetCity.isCity or targetCity.isGeneral:
+                    continue
+                if not bot._map.is_tile_on_team_with(targetCity, playerIndex):
+                    continue
+                handledCities.add(targetCity)
+                option = BotCityOps.get_doomed_city_recapture_plan_option(bot, threat, negativeTiles)
+                if option is not None:
+                    options.append(option)
+
+        for city, history in bot.win_condition_analyzer.city_contestation_history.items():
+            if city in handledCities or len(history) == 0:
+                continue
+            if city.player < 0 or bot._map.is_tile_on_team_with(city, playerIndex):
+                continue
+            if not bot.win_condition_analyzer.was_city_recently_contested(city, capture_cutoff_ago_turns=25):
+                continue
+            if history[-1].player == playerIndex:
+                continue
+            everOurs = False
+            for entry in history[:-1]:
+                if entry.player == playerIndex:
+                    everOurs = True
+                    break
+            if not everOurs:
+                continue
+            option = BotCityOps.get_contested_city_recapture_plan_option(bot, city, negativeTiles)
+            if option is not None:
+                options.append(option)
+
+        return options
+
+    @staticmethod
     def get_city_contestation_plan_option(bot: EklipZBot) -> TilePlanInterface | None:
         if WinCondition.ContestEnemyCity not in bot.win_condition_analyzer.viable_win_conditions:
             return None
@@ -567,6 +755,13 @@ class BotCityOps:
                 inSafePocket = bot.territories.territoryDistances[bot.targetPlayer][city] > territoryDistCutoff
                 inSafePocket = inSafePocket and not SearchUtils.any_where(city.adjacents, lambda a: a in bot.armyTracker.tiles_ever_owned_by_player[bot.targetPlayer])
                 inSafePocket = inSafePocket or bot.territories.territoryDistances[bot.targetPlayer][city] > bot.shortest_path_to_target_player.length // 4
+                if score.loop_exploitability_factor >= 2.0:
+                    # Tests/test_CityAnalyzer.py::test_should_not_take_contested_neutral_city_on_enemy_frontline -
+                    # 'safe pocket' reasoning assumes the enemy needs nearby territory to contest the
+                    # city. A highly loop-exploitable city refutes exactly that: the enemy recaptures
+                    # it, then loops the separating wall at our general while our response is
+                    # committed the wrong way around. The pocket is not actually safe.
+                    inSafePocket = False
 
                 bonus = 4 + obstacleDict.get(city, 0)
                 baseScore = score.get_weighted_neutral_value()
@@ -673,9 +868,32 @@ class BotCityOps:
         # kill/contest plans are attacks and may only target cities of players we may attack.
         ffaUnattackablePlayers = BotStateQueries.get_ffa_unattackable_players(bot)
         if ffaUnattackablePlayers is not None:
-            prioTiles = [t for t in prioTiles if t.player not in ffaUnattackablePlayers]
+            # Tests/test_CityContestation.py::CityContestationTests.test_should_capture_and_contest_city_3_17_when_winning:
+            # pacifism governs pre-emptive aggression, not dominance of a neighbor. A city we can
+            # quick-kill - adjacent friendly army already exceeds city army + 1 + predicted reserve -
+            # is a necessary economic capture we can hold, not aggression, so it is exempt from the
+            # unattackable-player filter. Non-quick-killable cities of unattackable players remain
+            # filtered exactly as before.
+            prioTiles = [
+                t for t in prioTiles
+                if t.player not in ffaUnattackablePlayers
+                or BotCityOps._is_quick_kill_capturable_city(bot, t)]
 
         return prioTiles
+
+    @staticmethod
+    def _is_quick_kill_capturable_city(bot: EklipZBot, enemyCity: Tile) -> bool:
+        """True when a friendly tile adjacent to the enemy city can capture it in one move.
+
+        Mirrors the arithmetic capture check in get_quick_kill_on_enemy_cities_plan_option
+        (army strictly greater than city army + 1 + predicted reserve), without the
+        safe-approach/defense-critical constraints the actual firing decision applies.
+        """
+        predictedReserve = get_predicted_city_army_reserve(enemyCity)
+        for movable in enemyCity.movableNoObstacles:
+            if movable.player == bot.general.player and movable.army > enemyCity.army + 1 + predictedReserve:
+                return True
+        return False
 
     @staticmethod
     def get_quick_kill_on_enemy_cities(bot: EklipZBot, defenseCriticalTileSet: typing.Set[Tile]) -> Path | None:
@@ -699,7 +917,13 @@ class BotCityOps:
             predictedReserve = get_predicted_city_army_reserve(enemyCity)
             safeApproaches = get_safe_predicted_city_approaches(bot._map, enemyCity) if predictedReserve > 0 else set()
             for movable in enemyCity.movableNoObstacles:
-                if movable.player == enemyCity.player and movable.lastMovedTurn > bot._map.turn - 2 and movable.delta.toTile != enemyCity:
+                # Tests/test_CityContestation.py::CityContestationTests.test_should_capture_and_contest_city_3_17_when_winning:
+                # the enemy-moved-near veto exists to abort quick kills the enemy is actively
+                # reinforcing, but a tile holding at most 1 army cannot reinforce the city or
+                # retake it after capture; on a live front the owner shuffles 1-army stubs
+                # adjacent to their city every single turn, which otherwise permanently vetoes
+                # a trivially holdable capture.
+                if movable.player == enemyCity.player and movable.army > 1 and movable.lastMovedTurn > bot._map.turn - 2 and movable.delta.toTile != enemyCity:
                     enMovedNear = True
                     break
                 if movable.player == bot.general.player and movable.army > enemyCity.army + 1 + predictedReserve and movable not in defenseCriticalTileSet and (cap is None or cap.start.tile.army > movable.army):
@@ -1740,6 +1964,22 @@ class BotCityOps:
             hackToEnsureCity = 30 if bot.was_allowing_neutral_cities_last_turn and bot.targetPlayerObj.tileCount > 60 else 0
             defAfterCity = defValue + cityDefVal + armyBonusDefense
             if bot.opponent_tracker.even_or_up_on_cities(bot.targetPlayer):
+                # Tests/test_CityGather.py::CityGatherTests.test_should_not_take_city_with_incoming_threat:
+                # when defending the GENERAL, gate on requiredDefenseArmy (the army we would
+                # need to cover the incoming attack AND still pay cityCost for the city), not
+                # bare risk. The old gate only asked 'can the attack beat the defense we can
+                # gather' and never charged the ~46 army being spent on the neutral city, so it
+                # declared a 46-cost city take 'safe' while a known 28a/21t enemy attack path
+                # marched on the general and the defense gather was already short of the
+                # requirement (56 vs 93). When defTile is the target city itself the check is
+                # 'can we hold the city post-capture' - the spend converts into its garrison
+                # (already credited via cityDefVal), so the bare-risk gate stays correct there.
+                chargedGateApplies = defTile is bot.general or (targetCity is not None and defTile is not targetCity)
+                if chargedGateApplies and requiredDefenseArmy > defValue + armyBonusDefense + hackToEnsureCity and risk > 5:
+                    bot.is_blocking_neutral_city_captures = True
+                    bot.viewInfo.add_stats_line(f'bypassing neut cities, danger {risk} in {threatTurns} + cityCost {cityCost} -> required {requiredDefenseArmy} > {defValue + armyBonusDefense} ({defValue} + armyBonus {armyBonusDefense}, cityDefVal {cityDefVal}) and risk > 5 (defTurns {defTurns}, cycleLeft {cycleLeft}, distPenalty {distPenalty}, enDistPenalty {enDistPenalty}, rtOffs {roundTimingOffset})')
+                    return False
+
                 if risk > defAfterCity + hackToEnsureCity and risk > 5:
                     bot.is_blocking_neutral_city_captures = True
                     bot.viewInfo.add_stats_line(f'bypassing neut cities, danger {risk} in {threatTurns} > {defAfterCity} ({defValue} + cityDefVal {cityDefVal}) and risk > 5, armyBonusDef {armyBonusDefense} (defTurns {defTurns}, cycleLeft {cycleLeft}, distPenalty {distPenalty}, enDistPenalty {enDistPenalty}, rtOffs {roundTimingOffset})')

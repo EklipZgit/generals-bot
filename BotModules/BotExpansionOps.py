@@ -730,6 +730,12 @@ class BotExpansionOps:
             if contestCityPlanOption is not None:
                 addlOptions.append(contestCityPlanOption)
                 bot.info(f'opt enCity {contestCityPlanOption.econValue / max(contestCityPlanOption.length, 1):.2f} ({contestCityPlanOption.econValue:.1f}e/{contestCityPlanOption.length}t) {str(contestCityPlanOption)}')
+            # Tests/test_Defense.py::DefenseTests.test_should_commit_to_dead_city_recapture_gather_with_city_increment:
+            # doomed/recapture city gathers compete by the same econ-per-turn knapsack
+            # evaluation as every other city capture instead of winning through defense call order.
+            for recapturePlanOption in bot.contested_city_recapture_plan_options:
+                addlOptions.append(recapturePlanOption)
+                bot.info(f'opt recapCity {recapturePlanOption.econValue / max(recapturePlanOption.length, 1):.2f} ({recapturePlanOption.econValue:.1f}e/{recapturePlanOption.length}t) {str(recapturePlanOption)}')
             # only omit the quick-kill option when its actual target is also neutral
             if bot.quick_kill_city_plan_option is not None and (
                     includeNeutralCityCapture
@@ -903,7 +909,7 @@ class BotExpansionOps:
                             threatBlockingTiles=threatBlockingTiles,
                             enemyAttackPathTiles=enemyAttackPathTiles,
                             constrainedFlowPaths=constrainedFlowPaths,
-                            leafMoves=bot.leafMoves,  # not capture leafmoves, this is for gather plan extension
+                            leafMoves=bot.leafMoves,  # frontier edge moves used as gather-plan-extension inputs (not gather-tree leaf ordering)
                         )
                         cumulative = 0.0
                         cumulativeTurns = 0
@@ -1087,6 +1093,16 @@ class BotExpansionOps:
                                 lambda threatObj: threatObj.path.tail.tile.isGeneral,
                             )
                             if isOneMoveLargeIntercept or isGeneralDefenseIntercept or interceptOption.econValue / interceptOption.length > interceptVtCutoff:
+                                # Tests/test_CityContestation.py::test_should_not_route_around_enemy_army_when_recapturing_cities:
+                                # promote the queued intercept to selected_option only when it beats the current
+                                # selection on value-per-turn - a marginal intercept option sitting in all_paths
+                                # must not steal the now-execution slot from a better pending plan (e.g. a city
+                                # recapture that kills the threat source on the way through).
+                                incVt = 0.0
+                                if plan.selected_option is not None and plan.selected_option is not otherPath:
+                                    incVt = plan.selected_option.econValue / max(plan.selected_option.length, 1)
+                                if interceptOption.econValue / max(interceptOption.length, 1) <= incVt:
+                                    continue
                                 bot.viewInfo.add_info_line(f'EXP USED INT {interceptOption} ({interceptOption.path})')
                                 if interceptOption.requiredDelay > 0:
                                     logbook.info(f'    HAD DELAY {interceptOption}')
@@ -1123,6 +1139,14 @@ class BotExpansionOps:
                             )
                             if p.start.tile == otherPath.get_first_move().source and (isOneMoveLargeIntercept or isGeneralDefenseIntercept or econValue / turns > interceptVtCutoff):
                                 optionVt = option.econValue / max(option.length, 1)
+                                # Tests/test_CityContestation.py::test_should_be_able_to_recapture_painfully_fine_city:
+                                # mirrors the DEF-int 'intercept steals tiles from pending plan option' defer in
+                                # BotDefense.get_defense_moves. A qualifying-but-weaker intercept (e.g. a 1-move
+                                # staging hop auto-qualified by isOneMoveLargeIntercept) must not replace a
+                                # higher-vt plan option that sources the same army - the plan beats the intercept
+                                # in the normal option comparison anyway, so the swap just cannibalizes it.
+                                if optionVt <= otherPath.econValue / max(otherPath.length, 1):
+                                    continue
                                 if bestReplacementOption is None or optionVt > bestReplacementVt or (optionVt == bestReplacementVt and option.worst_case_intercept_moves < bestReplacementOption.worst_case_intercept_moves):
                                     bestReplacementOption = option
                                     bestReplacementVt = optionVt
@@ -1134,11 +1158,16 @@ class BotExpansionOps:
                                 plan.blocking_tiles.update(bestReplacementOption.tileSet)
                                 plan.intercept_waiting.append(bestReplacementOption)
                             else:
-                                plan.includes_intercept = True
                                 bot.viewInfo.add_info_line(f'   REPLACING WITH {bestReplacementOption} ({bestReplacementOption.path})')
-                                anyIntercept = True
-                                foundNonDelayedIntercept = True
-                                plan.selected_option = bestReplacementOption
+                                # Tests/test_CityContestation.py::test_should_not_route_around_enemy_army_when_recapturing_cities:
+                                # only let the swap take over the selection when the path being replaced IS the
+                                # selected option - upgrading an unselected all_paths alternative must not
+                                # clobber a higher-value selected path (e.g. a pending city recapture).
+                                if otherPath is plan.selected_option:
+                                    plan.includes_intercept = True
+                                    anyIntercept = True
+                                    foundNonDelayedIntercept = True
+                                    plan.selected_option = bestReplacementOption
                                 plan.all_paths[plan.all_paths.index(otherPath)] = bestReplacementOption
 
                         # Only set includes_intercept = True and break here if we actually found a non-delayed
@@ -1222,7 +1251,16 @@ class BotExpansionOps:
         candidate = project_round_outcome(
             bot._map, ourStats, enemyStats, plan, bot.enemy_expansion_plan, bot.timings.cycleTurns)
 
-        if candidate.friendly.army >= candidate.enemy.army * 0.90:
+        # Tests/test_BotBehavior.py::test_should_take_enemy_land_instead_of_end_of_round_city:
+        # even when the purchase is affordable, a neutral-city option that
+        # consumes (all but one of) the remaining cycle turns strands the
+        # committed stack until the round rolls over, so it must also survive
+        # the city-free comparison below.
+        remainingCycleTurns = bot.timings.cycleTurns - bot.timings.get_turn_in_cycle(bot._map.turn)
+        if overrideTurns > -1:
+            remainingCycleTurns = overrideTurns
+        cityEatsRound = selectedOption.length + 1 >= remainingCycleTurns
+        if candidate.friendly.army >= candidate.enemy.army * 0.90 and not cityEatsRound:
             return plan
 
         # the rebuild mutates caller-owned and published state: expansionNegatives
@@ -1266,13 +1304,26 @@ class BotExpansionOps:
         rejected = (alternativeOutcome.friendly.tile_count > candidate.friendly.tile_count
                     and alternativeOutcome.friendly.army > candidate.friendly.army
                     and not concededEconomy)
+        if not rejected and cityEatsRound:
+            # Tests/test_BotBehavior.py::test_should_take_enemy_land_instead_of_end_of_round_city:
+            # when the buy eats the rest of the round, a projected TIE on tiles
+            # and army is already a loss: the alternative's captures suppress
+            # the enemy's projection (enemy land taken from them) while the
+            # city's production only starts next cycle and the purchase spends
+            # the stack's standing army on the crack.
+            rejected = (alternativeOutcome.friendly.tile_count >= candidate.friendly.tile_count
+                        and alternativeOutcome.friendly.army >= candidate.friendly.army
+                        and alternativeOutcome.enemy.tile_count < candidate.enemy.tile_count
+                        and not concededEconomy)
         logbook.info(
             f'CITY_ROUND_OPPORTUNITY_COST turn={bot._map.turn} city={str(targetTile)} rejected={rejected} '
+            f'eatsRound={cityEatsRound} '
             f'incomeRaceConceded={incomeRaceConceded} cityRaceConceded={cityRaceConceded} armyCatastrophic={armyCatastrophic} '
             f'candTiles={candidate.friendly.tile_count} candCities={candidate.friendly.city_count} '
             f'candArmy={candidate.friendly.army:.1f} candIncome={candidate.friendly.next_cycle_income:.1f} '
             f'altTiles={alternativeOutcome.friendly.tile_count} altCities={alternativeOutcome.friendly.city_count} '
             f'altArmy={alternativeOutcome.friendly.army:.1f} altIncome={alternativeOutcome.friendly.next_cycle_income:.1f} '
+            f'altEnemyTiles={alternativeOutcome.enemy.tile_count} '
             f'enemyTiles={candidate.enemy.tile_count} enemyCities={candidate.enemy.city_count} '
             f'enemyArmy={candidate.enemy.army:.1f} enemyIncome={candidate.enemy.next_cycle_income:.1f}')
         if not rejected:
@@ -1289,6 +1340,8 @@ class BotExpansionOps:
         # the selected neutral-city capture is rejected: clear the city-plan state
         # so downstream logic doesn't keep honoring it, and drop curPath only when
         # its tail is the rejected city.
+        bot.viewInfo.add_info_line(
+            f'   REJECTING city option {selectedOption} for {alternative.selected_option} (eatsRound={cityEatsRound})')
         bot.city_capture_plan_option = None
         bot.city_capture_plan_tiles = set()
         if bot.curPath is not None and bot.curPath.tail is not None and bot.curPath.tail.tile == targetTile:

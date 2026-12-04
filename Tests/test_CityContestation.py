@@ -10,12 +10,46 @@ from base.client.map import MapBase
 from bot_ek0x45 import EklipZBot
 
 
+def _build_move_assertions(simMap: MapBase, specs: list) -> list:
+    """
+    Converts compact per-turn move specs into the tile list expected by
+    GameSimulatorHost.set_move_assertions, so a core proof line can be written
+    as coordinates instead of Tile lookups. Each spec entry is one of:
+
+    - None: skip asserting that turn entirely.
+    - (x, y): bare destination tile - the source is asserted to be the previous
+      entry's concrete destination when there is one (hop chains).
+    - ((x, y), (x, y)): assert both source and destination.
+    - (srcSpec, destSpec) where a side is a coord or a list/tuple of coords:
+      a multi-coord side accepts any of the listed tiles (for moves where more
+      than one source/dest is equally correct, or where two different stacks'
+      moves may fire in either order).
+    """
+    def _side(spec):
+        if spec is None:
+            return None
+        if isinstance(spec, tuple) and isinstance(spec[0], int):
+            return simMap.At(*spec)
+        return [simMap.At(*coord) for coord in spec]
+
+    out = []
+    for spec in specs:
+        if spec is None:
+            out.append(None)
+        elif isinstance(spec, tuple) and len(spec) == 2 and not isinstance(spec[0], int):
+            out.append((_side(spec[0]), _side(spec[1])))
+        else:
+            out.append(_side(spec))
+    return out
+
+
 class CityContestationTests(TestBase):
     def get_debug_render_bot(self, simHost: GameSimulatorHost, player: int = -2) -> EklipZBot:
         bot = super().get_debug_render_bot(simHost, player)
 
         bot.info_render_centrality_distances = True
         bot.info_render_city_priority_debug_info = True
+        bot.info_render_neutral_city_scores = True
         # bot.info_render_general_undiscovered_prediction_values = True
 
         return bot
@@ -1338,3 +1372,449 @@ class CityContestationTests(TestBase):
 
         defenseArmy = BotCombatOps.sum_player_standing_army_near_or_on_tiles(bot, [playerMap.GetTile(7, 4), playerMap.GetTile(8, 5)], distance=3, player=general.player)
         self.assertGreater(defenseArmy, 30, 'bot should have left enough army on the blocking tiles to defend against the inbound 6,6 threat')
+
+    def test_should_retake_lost_city_instead_of_idling(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_retake_lost_city_instead_of_idling___qIK4nU3c1---1--484.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_retake_lost_city_instead_of_idling___qIK4nU3c1---1--484.truemap.txtmap'
+
+        for enPath, expectedTail in [
+            (
+                # most city-aggressive form: the enemy takes 13,17 (~t491),
+                # sweeps east through our city 15,20, then dives at the general.
+                # Core proof: the ~100a corridor stack marches back down 13,x,
+                # retakes 13,17 en passant once the enemy abandons it, then keeps
+                # chasing east to retake 15,20 behind the stack.
+                '11,12->11,13->11,14->11,15->11,16->11,17->12,17->13,17->16,17->16,20->15,20->15,21->10,21',
+                [
+                    None,                                    # t490 filler is fine while the enemy is still on the city
+                    ((13, 21), (13, 20)),                   # t491 march back out
+                    ((13, 20), (13, 19)),                   # t492
+                    ((13, 19), (13, 18)),                   # t493
+                    ((13, 18), (13, 17)),                   # t494 retake the abandoned city
+                    # t495-t499: the chase converges east and retakes 15,20 behind the enemy. A
+                    # doomed-tail reinforcement (8,21->9,21->10,21) may interleave once - it is a
+                    # real defense move on the enemy's actual approach path, not a poke - but the
+                    # chase must still land the retake before the window closes.
+                    ([(13, 17), (8, 21)], [(14, 17), (13, 18), (9, 21)]),   # t495 chase east or reinforce
+                    ([(13, 17), (14, 17), (13, 18), (8, 21), (9, 21)], [(14, 17), (13, 18), (14, 18), (9, 21), (10, 21)]),  # t496
+                    ([(14, 17), (13, 18), (14, 18), (9, 21), (10, 21)], [(14, 18), (14, 19), (10, 21), (10, 20)]),  # t497 chase resumes
+                    ([(14, 18), (14, 19), (10, 21)], [(14, 19), (14, 20), (10, 20)]),   # t498 chase down the corridor
+                    ([(14, 19), (14, 20), (10, 20)], [(14, 20), (15, 20), (10, 19)]),   # t499 retake 15,20 behind it
+                ],
+            ),
+            (
+                # most general-aggressive: the corridor stack has to fall back
+                # and reinforce the general corridor before the enemy arrives.
+                '11,12->11,18->10,18->10,21',
+                [
+                    ((13, 21), (12, 21)),                   # t490 retreat toward the general
+                    ((12, 21), (11, 21)),                   # t491
+                    ((11, 21), (10, 21)),                   # t492
+                    ((10, 21), (10, 20)),                   # t493
+                ],
+            ),
+            (
+                # double-back form: reinforce the general, march back down while
+                # the garrison sidesteps the doubled-back stack, then finish.
+                '11,12->11,17->13,17->11,17->11,18->10,18->10,21',
+                [
+                    None,                                    # t490 filler is fine
+                    # t491-t496: the corridor march and the general reinforcement interleave in
+                    # either order - reinforce-first (8,21->9,21->10,21 then march) and march-first
+                    # (13,21->13,20->13,19... then sidestep) both complete the same proof. The enemy
+                    # reaches the general's corridor ~4 turns later either way, so the order is free.
+                    ([(8, 21), (13, 21)], [(9, 21), (13, 20)]),          # t491 reinforce OR start the march
+                    ([(8, 21), (9, 21), (13, 21), (13, 20)], [(9, 21), (10, 21), (13, 20), (13, 19)]),   # t492 the other half or march continues
+                    ([(9, 21), (13, 21), (13, 20), (13, 19), (10, 21)], [(10, 21), (13, 20), (13, 19), (13, 18), (10, 20)]),  # t493 march progress or garrison sidestep
+                    ([(13, 20), (13, 19), (10, 21), (13, 18), (9, 21)], [(13, 19), (13, 18), (10, 20), (13, 17), (10, 21)]),  # t494 march continues, sidestep, or reinforce continues
+                    ([(13, 19), (13, 18), (10, 21), (10, 20), (10, 22)], [(13, 18), (13, 17), (10, 20), (10, 19), (10, 21)]),  # t495 retake, sidestep, or another tile merges into the general
+                    ([(13, 18), (10, 20), (13, 19), (10, 21)], [(13, 17), (10, 19), (13, 18), (10, 20)]),  # t496 retake or sidestep finish
+                    ([(13, 18), (10, 20), (13, 19)], [(13, 17), (10, 19), (13, 18)]),  # t497 retake, sidestep finish, or march resumes
+                    # t498 left unasserted - in the march-first order the retake already landed and
+                    # the stack chases the doubled-back enemy instead; the end-state asserts still
+                    # require owning 13,17, so either order must complete the proof's outcome.
+                ],
+            ),
+        ]:
+            with self.subTest(enPath=enPath):
+                map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 484, fill_out_tiles=True)
+
+                rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=484)
+
+                self.enable_search_time_limits_and_disable_debug_asserts()
+                simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+                simHost.queue_player_moves_str(0, enPath)  # most aggressive form of this
+                # simHost.queue_player_moves_str(general.player, '8,12->8,11  12,21->13,21->13,20->13,21->13,20->13,21  none  13,21->12,21z')  # replay line for Human.exe
+                # proof: the ~100a stack on the 13,20/13,21 corridor marches straight up the
+                # 13,x column and retakes 13,17 four turns after the enemy abandons it east
+                # simHost.queue_player_moves_str(general.player, '13,20->13,19->13,18->13,17')
+                bot = self.get_debug_render_bot(simHost, general.player)
+                playerMap = simHost.get_player_map(general.player)
+
+                # core proof moves for this enemy route - the first deviation fails
+                # immediately instead of surfacing as an end-state ownership assert.
+                # Shared trunk through t489 (all three routes produce the same line):
+                # consolidate the corridor stack, gather up the general corridor,
+                # then pull the stack back up while the threat is still marching.
+                simHost.set_move_assertions(
+                    _build_move_assertions(
+                        map,
+                        [
+                            None,                            # t484 econ pick
+                            ((12, 21), (13, 21)),           # t485 consolidate the corridor stack
+                            ((13, 21), (13, 20)),           # t486
+                            ((6, 21), (7, 21)),             # t487 gather up the general corridor
+                            ((7, 21), (8, 21)),             # t488
+                            ((13, 20), (13, 21)),           # t489 pull up while the threat is live
+                        ]
+                        + expectedTail))
+
+                self.begin_capturing_logging()
+                winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=16)
+                self.assertNoFriendliesKilled(map, general)
+
+                # Repro of Human.exe-1v1-2026-11-17_05-23-54---qIK4nU3c1 turns 484-500.
+                # Live play oscillated 13,21<->13,20 while the enemy marched on city
+                # 13,17, the repetition-breaker suicided the city garrison into the 149a
+                # stack at t490, a BLOCK-SPLIT committed 13,21 as a garrison at t491 and
+                # then the post-selection funnel suppressed every subsequent pick with a
+                # bare `return None` - the bot PASSED 46 consecutive turns (t492-537)
+                # while the enemy walked an 80a stack up to the general at 10,21.
+                self.assertNoRepetition(simHost, minForRepetition=3, repetitionPlayer=general.player)
+
+                # not a single duplicate (source,dest) move inside the 4-turn repetition
+                # window the in-game BotRepetition detector uses - a repeat means a stack
+                # was sent somewhere, dragged back or split, and re-sent. Corridor pairs
+                # CAN legitimately re-fire once the context changes (13,21->13,20 at t491
+                # is the retake march, 5 turns after the t486 gather shuffle, and the only
+                # route south runs through 13,20).
+                seenMoves: dict[tuple[int, int, int, int], int] = {}
+                duplicates: list[str] = []
+                noneTurns: list[int] = []
+                for turnIdx, appliedMove in enumerate(simHost.sim.players[general.player].move_history):
+                    if appliedMove is None:
+                        noneTurns.append(484 + turnIdx)
+                        continue
+                    moveKey = (appliedMove.source.x, appliedMove.source.y, appliedMove.dest.x, appliedMove.dest.y)
+                    if moveKey in seenMoves and turnIdx - seenMoves[moveKey] <= 4:
+                        duplicates.append(
+                            f'{appliedMove.source}->{appliedMove.dest} played again on turn {484 + turnIdx} '
+                            f'({turnIdx - seenMoves[moveKey]} turns after turn {484 + seenMoves[moveKey]})')
+                    seenMoves[moveKey] = turnIdx
+                self.assertEqual(
+                    [],
+                    duplicates,
+                    'duplicate (source,dest) moves inside the 4-turn window indicate split/unsplit/rejoin thrash')
+                self.assertEqual(
+                    [],
+                    noneTurns,
+                    'bot passed turns in this window - the funnel must never suppress a pick into a bare None (live: 46 dead turns t492-537)')
+
+                # the enemy abandons 13,17 east around t491-494 leaving ~4a; a moving bot
+                # retakes it well inside the window instead of watching for 46 turns
+                self.assertOwnedXY(13, 17, 'bot should have retaken city 13,17 quickly once the enemy moved on')
+                self.assertOwnedXY(15, 20, 'bot should have intercepted')
+
+    def test_should_intercept_dual_city_and_general_threat_with_defensive_moves_and_good_intercept(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_retake_lost_city_instead_of_idling___qIK4nU3c1---1--484.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_retake_lost_city_instead_of_idling___qIK4nU3c1---1--484.truemap.txtmap'
+
+        for enPath, expectedTail in [
+            # replay moves
+            (
+                # loop first: the enemy sweeps west through 7,x, grabs 7,16 and
+                # loops back east through 11,16 toward our city+general. Core
+                # proof tail: the corridor stack chases 12,17->12,16->11,16 and
+                # meets it at 11,16 three turns before it returns to our city.
+                '13,10->13,11->11,11->11,14->7,14->7,16->11,16->11,17->12,17->13,17->13,21->10,21',
+                [
+                    ((12, 17), (12, 16)),                   # t492 keep chasing west
+                    ((12, 16), (11, 16)),                   # t493 intercept its return at 11,16
+                ],
+            ),
+            (
+                # attack general looping left around mountains: the enemy comes
+                # down the 8,x corridor. Core proof tail: the west stack must
+                # step onto the corridor at once (either stack's move may go
+                # first) and be advancing down it by t493.
+                '13,10->13,11->11,11->11,14->11,15->11,16->8,16->8,21->10,21',
+                [
+                    ([(12, 17), (7, 17)], [(11, 17), (8, 17)]),  # t492 chase west OR start the west-stack intercept
+                    (None, [(8, 17), (8, 16)]),                  # t493 the west intercept must be advancing either way
+                ],
+            ),
+            (
+                '13,10->13,11->11,11->11,14->11,15->11,18->8,18->8,21->10,21',  # attack general looping left around mountains AFTER down
+                [((12, 17), (11, 17))],
+            ),
+            (
+                '13,10->13,11->11,11->11,14->11,15->11,16->11,17->12,17->13,17->13,21->10,21',  # attack general looping around city
+                [((12, 17), (11, 17))],
+            ),
+            (
+                '13,10->13,11->11,11->11,14->11,15->11,16->11,17->12,17->13,17  10,15->10,14  8,7->9,7  4,12->4,13  8,6->9,6  11,6->10,6  13,17->14,17->15,17->15,18->14,18',  # replay moves: zzd_bot release
+                [((12, 17), (11, 17))],
+            ),
+            (
+                '13,10->13,11->11,11->11,21->10,21',  # attack general immediately
+                [((12, 17), (11, 17))],
+            ),
+            (
+                '13,10->13,11->11,11->11,14->11,15->11,16->11,17->12,17->16,17->16,20->15,20->15,21->10,21',  # attack other city and then general after looping around city
+                [((12, 17), (11, 17))],
+            ),
+            (
+                '13,10->13,11->11,11->11,14->11,15->11,16->11,17->12,17->13,17->11,17->11,21->10,21',  # attack general to left after city
+                [((12, 17), (11, 17))],
+            ),
+        ]:
+            with self.subTest(enPath=enPath):
+                map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 484, fill_out_tiles=True)
+
+                rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=484)
+
+                # give us 5 more moves to properly assert an intercept/defense.
+                map.At(11, 12).army = 2
+                map.At(13, 10).army = 152
+                rawMap.At(11, 12).army = 2
+                rawMap.At(13, 10).army = 152
+
+                self.enable_search_time_limits_and_disable_debug_asserts()
+                simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+                # replay moves for the 16 turns after turn 484
+                simHost.queue_player_moves_str(0, enPath)
+                # simHost.queue_player_moves_str(general.player, '8,12->8,11  12,21->13,21->13,20->13,21->13,20->13,21  none  13,21->12,21z')  # replay line for Human.exe
+                # proof: the ~100a stack on the 13,20/13,21 corridor marches straight up the
+                # 13,x column and retakes 13,17 four turns after the enemy abandons it east
+                # simHost.queue_player_moves_str(general.player, '12,21->13,21->13,20->13,17->12,17->12,16->11,16')
+                # if enPath == '13,10->13,11->11,11->11,14->7,14->7,16->11,16->11,17->12,17->13,17->13,21->10,21':
+                #     simHost.queue_player_moves_str(general.player, '11,16->8,16')  # EXTRA proof because the bot STILL misbehaves after proof line in the loop left case and plays retarded defensive moves instead of intercepting...
+
+                bot = self.get_debug_render_bot(simHost, general.player)
+                playerMap = simHost.get_player_map(general.player)
+
+                # core proof moves for this enemy route - the first deviation fails
+                # immediately instead of surfacing as an end-state ownership assert.
+                # Shared trunk through t491 (all eight routes produce the same line):
+                # march the corridor stack down, retake the city, gather the
+                # general corridor, then chase west off the city.
+                simHost.set_move_assertions(
+                    _build_move_assertions(
+                        map,
+                        [
+                            ((13, 20), (13, 19)),           # t484 march the corridor stack down
+                            ((13, 19), (13, 18)),           # t485
+                            ((8, 21), (9, 21)),             # t486 gather the general corridor
+                            ((9, 21), (10, 21)),            # t487
+                            ((13, 18), (13, 17)),           # t488 retake the city
+                            ((10, 21), (11, 21)),           # t489 garrison shuffles east
+                            ((11, 21), (11, 20)),           # t490
+                            ((13, 17), (12, 17)),           # t491 chase west off the city
+                        ]
+                        + expectedTail))
+
+                self.begin_capturing_logging()
+                winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=16)
+                self.assertNoFriendliesKilled(map, general)
+
+                # Repro of Human.exe-1v1-2026-11-17_05-23-54---qIK4nU3c1 turns 484-500.
+                # Live play oscillated 13,21<->13,20 while the enemy marched on city
+                # 13,17, the repetition-breaker suicided the city garrison into the 149a
+                # stack at t490, a BLOCK-SPLIT committed 13,21 as a garrison at t491 and
+                # then the post-selection funnel suppressed every subsequent pick with a
+                # bare `return None` - the bot PASSED 46 consecutive turns (t492-537)
+                # while the enemy walked an 80a stack up to the general at 10,21.
+                self.assertNoRepetition(simHost, minForRepetition=3, repetitionPlayer=general.player)
+
+                # not a single duplicate (source,dest) move inside the 4-turn repetition
+                # window the in-game BotRepetition detector uses - a repeat means a stack
+                # was sent somewhere, dragged back or split, and re-sent. Corridor pairs
+                # CAN legitimately re-fire once the context changes (13,21->13,20 at t491
+                # is the retake march, 5 turns after the t486 gather shuffle, and the only
+                # route south runs through 13,20).
+                seenMoves: dict[tuple[int, int, int, int], int] = {}
+                duplicates: list[str] = []
+                noneTurns: list[int] = []
+                for turnIdx, appliedMove in enumerate(simHost.sim.players[general.player].move_history):
+                    if appliedMove is None:
+                        noneTurns.append(484 + turnIdx)
+                        continue
+                    moveKey = (appliedMove.source.x, appliedMove.source.y, appliedMove.dest.x, appliedMove.dest.y)
+                    if moveKey in seenMoves and turnIdx - seenMoves[moveKey] <= 4:
+                        duplicates.append(
+                            f'{appliedMove.source}->{appliedMove.dest} played again on turn {484 + turnIdx} '
+                            f'({turnIdx - seenMoves[moveKey]} turns after turn {484 + seenMoves[moveKey]})')
+                    seenMoves[moveKey] = turnIdx
+                self.assertEqual(
+                    [],
+                    noneTurns,
+                    'bot passed turns in this window - the funnel must never suppress a pick into a bare None (live: 46 dead turns t492-537)')
+
+                # the enemy abandons 13,17 east around t491-494 leaving ~4a; a moving bot
+                # retakes it well inside the window instead of watching for 46 turns
+                self.assertOwnedXY(13, 17, 'bot should have retaken city 13,17 quickly once the enemy moved on')
+                self.assertOwnedXY(15, 20, 'bot should have intercepted and recaptured')
+                self.assertOwnedXY(7,17, 'bot should have intercepted early not let opp run around')
+                self.assertOwnedXY(7, 16, 'bot should have intercepted and recaptured')
+                self.assertOwnedXY(8, 19, 'bot should have intercepted and recaptured')
+
+    def test_should_split_recapture_both_contested_cities_off_common_tile(self):
+        # Repro of Human.exe-1v1-2026-11-18_07-33-56---1DYwJ6vgp turn 656.
+        # The enemy just contested our two cities 11,16 and 13,17 and parked a
+        # b19 stack on 13,16 - the tile on the shortest path to BOTH cities.
+        # Live, the bot moved the 137 stack one step (15,15->15,16) then dropped
+        # the recapture for 7 turns of "THREAT DEFENSE" shuffling
+        # (8,6->8,7->9,7->9,8->9,9 and 17,x intercepts) while the enemy stack
+        # walked 13,16->12,16->11,16->11,15->...->11,10 and even retook our
+        # freshly-recaptured city 11,10 on t663. Correct play: march the 137
+        # through 13,16 (killing the 19 en route so it cannot hang around to
+        # re-take the cities later), then split on that common tile - half to
+        # city 13,17, the rest through 12,16 to city 11,16. Six turns end to end.
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_split_recapture_both_contested_cities_off_common_tile___1DYwJ6vgp---0--656.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_split_recapture_both_contested_cities_off_common_tile___1DYwJ6vgp---0--656.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 656, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=656)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 10 turns after turn 656
+        # simHost.queue_player_moves_str(general.player, '15,15->15,16  8,6->8,7->9,7->9,8->9,9  18,11->17,11  17,10->17,11->17,12  15,16->14,16->13,16')  # replay line for Human.exe
+        simHost.queue_player_moves_str(1, '13,16->12,16->11,16->11,15->11,14->11,13->11,12->11,11->11,10  10,1->11,1  13,0->12,0')  # replay moves: zzd_bot release
+        # proof: the 137 marches 15,15->15,16->13,16 (the b19 has already walked
+        # to 12,16 by then), splits half onto city 13,17, and the rest goes
+        # 13,16->12,16->11,16 to retake the second city. 6 turns total.
+        # simHost.queue_player_moves_str(general.player, '15,15->15,16->13,16->13,17z  13,16->11,16')
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        simHost.set_move_assertions([
+            (map.At(15, 15), map.At(15, 16)),
+            map.At(14, 16),
+            map.At(13, 16),
+            map.At(13, 17),
+            (map.At(13, 16), map.At(12, 16)),
+            map.At(11, 16),
+        ])
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=6)
+        self.assertIsNone(winner)
+        self.assertNoFriendliesKilled(map, general)
+
+        self.assertOwnedXY(13, 17, 'bot should recapture contested city 13,17 with the split half')
+        self.assertOwnedXY(11, 16, 'bot should recapture contested city 11,16 with the remaining half')
+        self.assertOwnedXY(13, 16, 'bot should hold the common tile 13,16 - leaving it to the enemy lets the stack re-contest both cities')
+
+    def test_should_split_off_threatened_city_to_recapture_city(self):
+        # Repro of Human.exe-1v1-2026-11-18_07-33-56---1DYwJ6vgp turn 671.
+        # We just took enemy city 11,16 with a 115 stack while the enemy took
+        # our city 13,17 the same turn. The bot marched the WHOLE 115 off
+        # 11,16 to retake 13,17, leaving aC1 - the enemy b4 at 12,15 walked
+        # 12,15->11,15->11,16 and recaptured it (live replay shows exactly
+        # this). Correct play is a move_half off the city: ~57 still crushes
+        # bC4 three hops later while ~58 holds the city against the ~4-army
+        # enemy stacks adjacent to it.
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_split_off_threatened_city_to_recapture_city___1DYwJ6vgp---0--671.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_split_off_threatened_city_to_recapture_city___1DYwJ6vgp---0--671.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 671, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=671)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # proof
+        # simHost.queue_player_moves_str(general.player, '11,16->12,16z->13,16->13,17')
+        # simHost.queue_player_moves_str(general.player, '11,16->12,16->13,16->12,16->11,16->11,17->12,17')  # replay line for Human.exe
+        simHost.queue_player_moves_str(1, '8,0->8,1  12,15->11,15->11,16  10,1->11,1->11,2  13,17->12,17')  # replay moves: zzd_bot release
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        simHost.set_move_assertions([
+            (map.At(11, 16), map.At(12, 16)),  # half split off the threatened city, garrison holds
+            map.At(13, 16),
+            map.At(13, 17),
+        ])
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=3)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertIsNone(winner)
+
+        self.assertOwnedXY(11, 16, 'bot must keep city 11,16 - vacating it lets the enemy recapture it with 12,15->11,15->11,16')
+        self.assertOwnedXY(13, 17, 'bot should recapture city 13,17 with the half that split off 11,16')
+
+    def test_should_double_split_off_threatened_city_to_recapture_city(self):
+        # Variant of the t671 repro where the enemy garrison on 13,17 is too
+        # big for a single move_half (~57 sent) to take it. Correct play is to
+        # split a SECOND half off 11,16 on turn 2 (the two halves merge at
+        # 12,16, sending ~3/4 of the army = ~86) and capture on turn 4, still
+        # leaving ~29 on the city - more than enough vs the ~4-army enemy
+        # stacks threatening it.
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_split_off_threatened_city_to_recapture_city___1DYwJ6vgp---0--671.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_split_off_threatened_city_to_recapture_city___1DYwJ6vgp---0--671.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 671, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=671)
+
+        # 13,17 is visible from our a1 at 13,16 so bot vision reads the real
+        # garrison; 70 defeats the ~55 a single half delivers but falls to the
+        # ~84 a double split sends on turn 4.
+        map.GetTile(13, 17).army = 70
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # proof
+        # simHost.queue_player_moves_str(general.player, '11,16->12,16z  11,16->12,16z  12,16->13,16->13,17')
+        # simHost.queue_player_moves_str(general.player, '11,16->12,16->13,16->12,16->11,16->11,17->12,17')  # replay line for Human.exe
+        simHost.queue_player_moves_str(1, '8,0->8,1  12,15->11,15->11,16  10,1->11,1->11,2  13,17->12,17')  # replay moves: zzd_bot release
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        simHost.set_move_assertions([
+            (map.At(11, 16), map.At(12, 16)),  # first half - 13,17's 70 garrison is too big for one split
+            (map.At(11, 16), map.At(12, 16)),  # second half merges on 12,16 -> ~3/4 of the army goes
+            map.At(13, 16),
+            map.At(13, 17),
+        ])
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=4)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertIsNone(winner)
+
+        self.assertOwnedXY(11, 16, 'bot must keep city 11,16 - vacating it lets the enemy recapture it with 12,15->11,15->11,16')
+        self.assertOwnedXY(13, 17, 'bot should recapture city 13,17 by double-splitting 3/4 of the army off 11,16')
+
+    def test_should_capture_and_contest_city_3_17_when_winning(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_capture_and_contest_city_3_17_when_winning___X3Xn0OPgU---6--88.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_capture_and_contest_city_3_17_when_winning___X3Xn0OPgU---6--88.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 88, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=88)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 88
+        simHost.queue_player_moves_str(1, '4,6->5,6->6,6->6,5->6,4->7,4->7,3->8,3->8,4->8,5->8,6->9,6->9,5->10,5->11,5->12,5->13,5  none  8,6->9,6->9,7->10,7  none  6,5->7,5  6,6->7,6  none  6,7->6,8')  # replay moves: gumba da
+        simHost.queue_player_moves_str(2, 'none  8,24->7,24->7,23->7,22->7,21->7,20->6,20->6,19->6,18  none  none  3,17->4,17->5,17->6,17->7,17  12,24->12,23->11,23->11,22->10,22->9,22->9,23->9,24->8,24->8,23->7,23')  # replay moves: reetrre
+        simHost.queue_player_moves_str(4, '24,17->23,17->22,17  none  none  none  none  27,23->28,23->28,22->28,21->27,21->26,21->26,20->25,20->26,20->26,19->26,18->26,17->25,17->24,17->23,17->22,17->22,16->21,16->21,17->21,18')  # replay moves: vitusc
+        simHost.queue_player_moves_str(5, '20,1->19,1->18,1->17,1->16,1->15,1->14,1->13,1->12,1->11,1->10,1->9,1->8,1->8,2->8,3  none  19,1->19,2  17,1->17,2  16,1->16,2  15,1->15,2  14,1->14,2  13,1->13,2  12,1->12,2  11,1->11,2  10,1->10,2  9,1->9,0')  # replay moves: qvdb84
+        # simHost.queue_player_moves_str(general.player, '4,17->5,17->6,17->6,18->6,19  9,12->8,12->8,13  6,19->7,19->6,19  8,13->7,13->7,14->7,15->6,15  3,15->4,15->5,15  6,15->5,15->4,15->3,15->3,16->3,17  5,12->6,12  11,16->10,16  6,12->7,12  9,10->9,11  10,16->10,15->9,15')  # replay line for Human.exe
+        simHost.queue_player_moves_str(7, '18,8->19,8->20,8->21,8->22,8->23,8->24,8->25,8->25,7->25,6  none  none  none  none  none  none  none  none  none  none  13,7->13,8->13,9->14,9->15,9->16,9->17,9')  # replay moves: tinspin54321
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        # proof: 4,17->3,17 captures the 6-army green city with the adjacent 11-army tile in ONE turn.
+        # simHost.queue_player_moves_str(general.player, '4,17->3,17')
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=1)
+        self.assertNoFriendliesKilled(map, general)
+
+        self.assertOwnedXY(3, 17, 'bot must capture green city 3,17 (6 army) with the adjacent 11-army tile at 4,17 in a single turn - it is trivially capturable and contesting green cities is the 1v1-winning play')

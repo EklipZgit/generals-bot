@@ -1,0 +1,166 @@
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+M              M              M    M    C40            M         C50                                M    f1   f1   f1   fG4  f1   C49
+     M    M    b1   b1   b1   M         h1   h1   h1   h1   h1   h1   h1   h1   h1   h0   f1   f1   f23  f1   f1   f1   f1   f1   f1   C47  M
+     b1   b1   b1   M    b1   M    M    h1   M                                            h1        M    M    f1   M    f2   M    f1   f1   M
+C49  b1   b2   C47  b1   b1             h1        M         C43                           h1             f1   f1   f1   f1   f1   f1   f1   f1
+b1   b1   bG3  M    b1   M              h1   M         M    M    M    M         M         h1             M    f1   f1   f1   f1   f1   f1   f1
+b1   b1   b1   M    b1   b1   b1        h1   h1   h1   h1   h1   h1             M    C49  hG18                C47  f1   f1   M    f1   f1   f1
+M    b1   b1   b1   b24  b1   b1                  M              h1   M         M         M                   M         M    f1   f1   f1
+b1   b1   b1   b1   b1   b1   b1   M                             h1        M                   M         M    M                   C49       M
+M    b1   b1   b1   b1   b1                  M    M              h1        M    M         h12
+M    b1   b1   M    b1        M              M                   h1   h1   h1   h1   h1   h1   M         M                             M    M
+                                             g1   C47  M         M                                       M                   M
+     M    M         M                   g1   g1             C49            C46                           M                                  M
+     M         M         g2   g1   g1   g1   gG7       M                        M              M    M    M                   C44
+               M                        g1   g1                  M                                            M              M         C47
+                    M         M         g1   g1                       M    M                                  M         M              M
+               g2   g1   g1   g1   g1   g1   g1   g1   M                        M         M    C47  M                   M                   M
+     M    c1        C49  M    C47  M    g1   g1   g1   g1             M    M    M                                  C49  M         e1        e1
+          c1   cC6  g11  g1   g1   g1   g1        M    M         M              M                             C39       e37  e1   e1        e1
+          M    c1   c1   c1        c1        M                        M                                                 M         e1        e1
+M    M         c1   c1   c1        c1   M         M         M                                            M         M              e1        e1
+M    M         c1        c1        c1        M                        M                                                           e1        e1
+M    M    M    c1        c1   M    c1   C47  C49  M    M                        M    C42  M    M              e1   e1   e1   e1   e1   e1   e1
+M    M         c1   M    c1   M    c1   M    c1   c1   c1        M                        M                   e1   M                   C49  e1
+          M              c1   c1   c1   c2   c1   M    c1   c1                       M         M    M    M                   C47  M    eG7  e1
+     M    M    M         M         c1   cG11 c1        c1   c1   M                   M                             M    M    e1   e1   e1   M
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+turn=88
+player_index=6
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=2
+mode=ffa
+aUsername=Picasso
+aStars=26
+aScore=0
+aTiles=0
+aStandingArmy=0
+aCityCount=0
+aDead=True
+aLeftGame=False
+aLeftGameTurn=-1
+aAggressionFactor=0
+aDelta25Tiles=-1
+aDelta25Score=-9
+aCityGainedTurn=0
+aCityLostTurn=2
+aLastSeenMoveTurn=58
+aKnowsKingLocation=False
+bUsername=gumba da
+bStars=20
+bScore=68
+bTiles=42
+bStandingArmy=26
+bCityCount=1
+bGeneral=2,4
+bDead=False
+bLeftGame=True
+bLeftGameTurn=320
+bAggressionFactor=0
+bDelta25Tiles=26
+bDelta25Score=48
+bCityGainedTurn=0
+bCityLostTurn=2
+bLastSeenMoveTurn=0
+bKnowsKingLocation=False
+cUsername=reetrre
+cStars=9
+cScore=51
+cTiles=35
+cStandingArmy=16
+cCityCount=2
+cGeneral=8,24
+cDead=False
+cLeftGame=False
+cLeftGameTurn=-1
+cAggressionFactor=30
+cDelta25Tiles=29
+cDelta25Score=33
+cCityGainedTurn=67
+cCityLostTurn=64
+cLastSeenMoveTurn=84
+cKnowsKingLocation=False
+dUsername=asdfasdaa
+dStars=3
+dScore=0
+dTiles=0
+dStandingArmy=0
+dCityCount=0
+dDead=True
+dLeftGame=True
+dLeftGameTurn=25
+dAggressionFactor=0
+dDelta25Tiles=-1
+dDelta25Score=-14
+dCityGainedTurn=0
+dCityLostTurn=2
+dLastSeenMoveTurn=0
+dKnowsKingLocation=False
+eUsername=vitusc
+eStars=2
+eScore=68
+eTiles=26
+eStandingArmy=42
+eCityCount=1
+eGeneral=27,23
+eDead=False
+eLeftGame=False
+eLeftGameTurn=-1
+eAggressionFactor=0
+eDelta25Tiles=11
+eDelta25Score=48
+eCityGainedTurn=0
+eCityLostTurn=2
+eLastSeenMoveTurn=0
+eKnowsKingLocation=False
+fUsername=qvdb84
+fStars=2
+fScore=67
+fTiles=41
+fStandingArmy=26
+fCityCount=1
+fGeneral=24,0
+fDead=False
+fLeftGame=True
+fLeftGameTurn=480
+fAggressionFactor=0
+fDelta25Tiles=25
+fDelta25Score=47
+fCityGainedTurn=0
+fCityLostTurn=2
+fLastSeenMoveTurn=0
+fKnowsKingLocation=False
+gUsername=Human.exe
+gStars=21
+gScore=47
+gTiles=29
+gStandingArmy=18
+gCityCount=1
+gGeneral=9,12
+gDead=False
+gLeftGame=True
+gLeftGameTurn=411
+gAggressionFactor=0
+gDelta25Tiles=16
+gDelta25Score=27
+gCityGainedTurn=0
+gCityLostTurn=0
+gLastSeenMoveTurn=88
+gKnowsKingLocation=False
+hUsername=tinspin54321
+hStars=0
+hScore=60
+hTiles=33
+hStandingArmy=27
+hCityCount=1
+hGeneral=18,5
+hDead=False
+hLeftGame=False
+hLeftGameTurn=-1
+hAggressionFactor=0
+hDelta25Tiles=27
+hDelta25Score=40
+hCityGainedTurn=0
+hCityLostTurn=2
+hLastSeenMoveTurn=0
+hKnowsKingLocation=False

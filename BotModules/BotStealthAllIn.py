@@ -18,6 +18,7 @@ from BotModules.BotCombatOps import BotCombatOps
 from BotModules.BotDefense import BotDefense
 from BotModules.BotRepetition import BotRepetition
 from BotModules.BotStateQueries import BotStateQueries
+from BotModules import BotWrpHuntRoute
 from BotModules.BotTargeting import BotTargeting
 from BotModules.BotTimings import BotTimings
 from DangerAnalyzer import ThreatObj, ThreatType
@@ -444,9 +445,14 @@ class BotStealthAllIn:
         bot.stealth_hunt_render_path = None
         bot.curPath = None
         bot.curPathPrio = -1
-        logbook.info(
+        # Committing a ~routeLen-turn all-in is a fundamental decision (see the viewInfo
+        # rule in AGENTS.md): the sidebar must show the verdict AND the why - the
+        # projected reveal army beats every candidate's fog defense - not just logbook.
+        bot.viewInfo.add_info_line(
             f"STEALTH_ALLIN_COMMIT turn={turn} routeLen={wrp_path.length} "
-            f"headArmy={army_tile.army}")
+            f"headArmy={army_tile.army} hunt=True "
+            f"enemyDefense={route_safety.max_enemy_defense} "
+            f"minArmyAtReveal={route_safety.min_army_at_reveal}")
         return BotStealthAllIn.get_committed_route_move(
             bot,
             threat,
@@ -748,6 +754,11 @@ class BotStealthAllIn:
             pending_jobs.append(state.wrp_job)
 
         for result in worker.get_results_nowait():
+            # BotModules/BotWrpHuntRoute.py: the hunt-route cache shares this
+            # worker and this generation sequence - offer each result to it
+            # first; it claims only results for its own pending generation.
+            if BotWrpHuntRoute.apply_worker_result(bot, result.generation, result.tile_indexes, result.duration_sec):
+                continue
             for job in pending_jobs:
                 if job.generation != result.generation or job.done:
                     continue
@@ -1144,7 +1155,9 @@ class BotStealthAllIn:
                 state.flank_path = Path()
                 state.flank_path.add_next(dive_start_tile)
                 state.wrp_job = None
-            logbook.info(
+            # arming the desperation dive drops the safety requirement - a mode
+            # switch on the plan, so the verdict goes through viewInfo.
+            bot.viewInfo.add_info_line(
                 f"STEALTH_ALLIN_DESPERATE turn={bot._map.turn} "
                 f"projectedArmy={projected_launch_army} "
                 f"enemyDefense={route_safety.max_enemy_defense} "
@@ -1195,7 +1208,8 @@ class BotStealthAllIn:
         if route.length == 0:
             bot.stealth_all_in = None
             bot.curPath = None
-            logbook.info(
+            # releasing a committed plan is a fundamental decision -> viewInfo
+            bot.viewInfo.add_info_line(
                 f"STEALTH_ALLIN_ABORT turn={bot._map.turn} reason=route_complete")
             return None
         # Tests/test_AllIn.py::AllInTests.test_should_stop_allinning_and_city_after_failed_attack__long:
@@ -1285,7 +1299,10 @@ class BotStealthAllIn:
             BotStealthAllIn._snapshot_route_enemy_army(bot, route))
         bot.curPath = None
         bot.curPathPrio = -1
-        logbook.info(
+        # Committing the losing-all-in route is a fundamental decision (AGENTS.md
+        # viewInfo rule) - the verdict and its why (truncated front / desperation
+        # dive) belong in the sidebar, not only logbook.
+        bot.viewInfo.add_info_line(
             f"STEALTH_ALLIN_COMMIT turn={bot._map.turn} routeLen={route.length} "
             f"headArmy={route.start.tile.army} truncated={state.is_truncated_front} "
             f"desperate={state.is_desperation_dive}")
@@ -1322,7 +1339,9 @@ class BotStealthAllIn:
                 and direct_move.dest in direct_move.source.movable
             ):
                 BotStealthAllIn._abort_committed_route(bot, "general_known")
-                logbook.info(
+                # handing the revealed general to direct attack re-seats the committed
+                # plan - a fundamental decision, so the verdict goes through viewInfo.
+                bot.viewInfo.add_info_line(
                     f"STEALTH_ALLIN_GENERAL_KNOWN_HANDOFF turn={bot._map.turn} "
                     f"move={direct_move} sourceArmy={direct_move.source.army} "
                     f"generalArmy={direct_move.dest.army}")
@@ -1353,7 +1372,9 @@ class BotStealthAllIn:
                 state.generation = bot.stealth_all_in_generation
                 bot.curPath = None
                 bot.curPathPrio = -1
-                logbook.info(
+                # finishing a truncated front and dropping back to planning mode is a
+                # phase switch on a committed plan - fundamental decision -> viewInfo.
+                bot.viewInfo.add_info_line(
                     f"STEALTH_ALLIN_FRONT_REBASE turn={bot._map.turn} "
                     f"head={head_tile.x},{head_tile.y} army={head_tile.army}")
                 return None
@@ -1505,13 +1526,17 @@ class BotStealthAllIn:
                     BotStealthAllIn._snapshot_route_enemy_army(bot, new_route))
                 route = new_route
                 next_move = route.get_first_move()
-                logbook.info(
+                # splicing a detour into the committed route rewrites the plan
+                # mid-flight - fundamental decision -> viewInfo.
+                bot.viewInfo.add_info_line(
                     f"STEALTH_ALLIN_WALL_DETOUR turn={bot._map.turn} "
                     f"wall={wall_tile.x},{wall_tile.y} "
                     f"detour={'->'.join(f'{t.x},{t.y}' for t in detour)} "
                     f"headArmy={head_tile.army} routeLen={route.length}")
             else:
-                logbook.info(
+                # the wall is the reason for the abort that follows - the why belongs
+                # in the sidebar next to the ABORT verdict.
+                bot.viewInfo.add_info_line(
                     f"STEALTH_ALLIN_ARMY_WALL turn={bot._map.turn} "
                     f"tile={wall_tile.x},{wall_tile.y} army={wall_tile.army} "
                     f"baseline={state.committed_route_army_snapshot.get(wall_tile.tile_index, 0)} "
@@ -1884,6 +1909,23 @@ class BotStealthAllIn:
                 and threat.path.tail.tile.isGeneral):
             committed_to_attack_indexes = {
                 tile.tile_index for tile in threat.path.tileSet}
+        # Tests/test_FFA.py::FFATests.test_should_kill_charles_iii_open_general_t80:
+        # enemy stacks committed to attacking US cannot also be defending their own
+        # general. CharlesIII's (22,3)h15 stack was marching down our east border inside
+        # our own territory and still priced ~14 into the hunt defense (29), rejecting a
+        # clear kill as 32 < 36.8. Two signals mark committed attackers: a visible enemy
+        # stack standing inside our territory partition, and the intercept threat dict
+        # (last-turn-fresh - it refreshes during INTERCEPTIONS which runs after this eval
+        # within a turn). Excluding them keeps the strict margin but prices only real
+        # defenders.
+        if bot.threats_we_care_about_by_tile is not None:
+            for threatTile in bot.threats_we_care_about_by_tile:
+                committed_to_attack_indexes.add(threatTile.tile_index)
+        if bot.territories is not None:
+            for tile in bot._map.get_all_tiles():
+                if (tile.visible and tile.player == enemy_player and tile.army >= 3
+                        and bot.territories.is_tile_in_friendly_territory(tile)):
+                    committed_to_attack_indexes.add(tile.tile_index)
         visible_enemy_tiles = [
             tile for tile in bot._map.get_all_tiles()
             if tile.visible and tile.player == enemy_player and tile.army >= 3
@@ -2166,7 +2208,9 @@ class BotStealthAllIn:
     def _abort_committed_route(bot: EklipZBot, reason: str) -> None:
         """Log and clear a committed route after a permitted terminal condition."""
         state = bot.stealth_all_in
-        logbook.info(
+        # releasing a committed route is a fundamental decision (AGENTS.md viewInfo
+        # rule) - the sidebar must show the route ended and why.
+        bot.viewInfo.add_info_line(
             f"STEALTH_ALLIN_ABORT turn={bot._map.turn} reason={reason}")
         if state is not None and state.is_undefendable_hunt:
             bot.stealth_hunt_excluded_start_tile_indexes.add(

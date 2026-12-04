@@ -15,6 +15,8 @@ from ArmyTracker import (
     ArmyTracker,
     EMERGENCE_PATH_CONSISTENCY_FLOOR,
     EMERGENCE_PATH_CONSISTENCY_PRECONTACT_SCALE,
+    GENERAL_PREDICTION_FAIR_ED_FLOOR_FRACTION,
+    GENERAL_PREDICTION_GATE_FLOOR_FRACTION,
     spawn_fairness_prediction_value)
 from BotModules.BotStateQueries import BotStateQueries
 from BotModules.BotPathingUtils import BotPathingUtils
@@ -613,6 +615,9 @@ class BotTargeting:
         if bot.ffa_exclusive_target_lock != -1 and not bot._map.players[bot.ffa_exclusive_target_lock].dead:
             return bot.ffa_exclusive_target_lock
 
+        # NOTE: capturing an enemy's city charges their aggression_factor +150 at the capture
+        # event (BotEventHandlers.handle_tile_captures), so the natural attackability/lock/scoring
+        # machinery below already handles retaliation targeting - no special-case target override.
         ffaUnattackablePlayers = BotStateQueries.get_ffa_unattackable_players(bot)
 
         allAfk = len(BotTargeting.get_afk_players(bot)) >= bot._map.remainingPlayers - 1 - len(bot._map.teammates)
@@ -628,6 +633,35 @@ class BotTargeting:
         bot.playerTargetScores = [0 for i in range(len(bot._map.players))]
         generalPlayer = bot._map.players[bot.general.player]
 
+        # Tests/test_FFA.py::FFATests.test_TargetBorderingPlayerOverRemoteFogPlayer:
+        # territorial proximity must dominate target choice. An enemy whose land
+        # directly borders ours - or sits near our general/cities - is a live
+        # threat; an enemy separated from us by a screen of undiscovered tiles is
+        # not someone we should be attacking, even if they score slightly better
+        # on economy.
+        borderingEnemyIndexes: typing.Set[int] = set()
+        for ourTile in generalPlayer.tiles:
+            for adjTile in ourTile.movableNoObstacles:
+                adjOwner = adjTile.player
+                if adjOwner >= 0 and adjOwner != bot.general.player and adjOwner not in bot._map.teammates:
+                    borderingEnemyIndexes.add(adjOwner)
+
+        ourCities = generalPlayer.cities
+        nearestLandDistByPlayer: typing.Dict[int, float] = {}
+        for proxPlayer in bot._map.players:
+            if proxPlayer.dead or proxPlayer.index == bot._map.player_index or proxPlayer.index in bot._map.teammates or len(proxPlayer.tiles) == 0:
+                continue
+            minExpDist: float | None = None
+            for enemyTile in proxPlayer.tiles:
+                curExpDist = bot._map.euclidDistExp(enemyTile.x, enemyTile.y, bot.general.x, bot.general.y)
+                if minExpDist is None or curExpDist < minExpDist:
+                    minExpDist = curExpDist
+                for ourCity in ourCities:
+                    curExpDist = bot._map.euclidDistExp(enemyTile.x, enemyTile.y, ourCity.x, ourCity.y)
+                    if curExpDist < minExpDist:
+                        minExpDist = curExpDist
+            nearestLandDistByPlayer[proxPlayer.index] = math.sqrt(minExpDist)
+
         numVisibleEnemies = 0
 
         for player in bot._map.players:
@@ -642,8 +676,18 @@ class BotTargeting:
 
             # Tests/test_FFA.py::test_should_not_attack_unprovoked_enemies_in_early_ffa: revealed
             # enemies that are not attacking us (and not AFK/locked) cannot be selected as targets.
+            # Tests/test_CityContestation.py::CityContestationTests.test_should_capture_and_contest_city_3_17_when_winning:
+            # ...unless they own a city we can quick-kill right now: pacifism governs pre-emptive
+            # aggression, not necessary moves to dominate a neighbor, and a player whose city we
+            # can capture and hold is a dominance target, so they remain valid targets.
             if ffaUnattackablePlayers is not None and player.index in ffaUnattackablePlayers:
-                continue
+                ownsQuickKillableCity = False
+                for ownedCity in player.cities:
+                    if BM.BotCityOps.BotCityOps._is_quick_kill_capturable_city(bot, ownedCity):
+                        ownsQuickKillableCity = True
+                        break
+                if not ownsQuickKillableCity:
+                    continue
 
             curScore = 300
 
@@ -724,6 +768,15 @@ class BotTargeting:
             if player.index != bot.targetPlayer and not bot._map.is_2v2:
                 curScore = curScore * 0.9
 
+            # Tests/test_FFA.py::FFATests.test_TargetBorderingPlayerOverRemoteFogPlayer:
+            # a player pressing directly against our land - especially near our
+            # general or cities - must heavily outscore a distant player we would
+            # have to reach through undiscovered land.
+            nearestLandDist = nearestLandDistByPlayer.get(player.index, 999.0)
+            curScore += max(0.0, 170.0 - 17.0 * nearestLandDist)
+            if player.index in borderingEnemyIndexes:
+                curScore += 150
+
             if player.standingArmy <= 0 or (player.tileCount < 4 and player.general is None) or (player.general is not None and player.general.army > player.standingArmy ** 0.95 and player.general.army > 75):
                 curScore = -100
 
@@ -741,6 +794,31 @@ class BotTargeting:
                 targetPlayer = player.index
             bot.playerTargetScores[player.index] = curScore
 
+        # Tests/test_FFA.py::FFATests.test_TargetBorderingPlayerOverRemoteFogPlayer:
+        # while a viable enemy presses directly against our land, a candidate
+        # whose nearest territory is remote - reachable only across a large band
+        # of undiscovered tiles - must never be selected over the near threat.
+        if targetPlayer != -1 and len(nearestLandDistByPlayer) > 0:
+            bestNearDist = 999.0
+            for candidateIndex, candidateDist in nearestLandDistByPlayer.items():
+                if bot.playerTargetScores[candidateIndex] > 0 and candidateDist < bestNearDist:
+                    bestNearDist = candidateDist
+            remoteVetoDist = max(16.0, bestNearDist * 2.5)
+            if bestNearDist <= 9.0 and nearestLandDistByPlayer.get(targetPlayer, 999.0) > remoteVetoDist:
+                vetoedTarget = targetPlayer
+                vetoedDist = nearestLandDistByPlayer[vetoedTarget]
+                targetPlayer = -1
+                playerScore = 0
+                for candidateIndex, candidateScore in enumerate(bot.playerTargetScores):
+                    candidateDist = nearestLandDistByPlayer.get(candidateIndex, 999.0)
+                    if candidateScore > playerScore and candidateDist <= remoteVetoDist:
+                        playerScore = candidateScore
+                        targetPlayer = candidateIndex
+                bot.viewInfo.add_info_line(
+                    f'FFA target veto p{vetoedTarget} ({bot._map.usernames[vetoedTarget]}): nearest land '
+                    f'{vetoedDist:.0f}t remote/fog vs near threat @{bestNearDist:.0f}t -> p{targetPlayer} '
+                    f'({bot._map.usernames[targetPlayer] if targetPlayer != -1 else "none"})')
+
         if bot._map.remainingPlayers > 2 and playerScore < -100 and not bot._map.is_2v2:
             return -1
 
@@ -750,7 +828,9 @@ class BotTargeting:
                     return player.index
 
         if targetPlayer != -1:
-            logbook.info(f"target player: {bot._map.usernames[targetPlayer]} ({int(playerScore)})")
+            proxDist = nearestLandDistByPlayer.get(targetPlayer, 999.0)
+            proxTag = 'borders-us' if targetPlayer in borderingEnemyIndexes else f'land {proxDist:.0f}t away'
+            bot.viewInfo.add_info_line(f"target player: {bot._map.usernames[targetPlayer]} ({int(playerScore)}) [{proxTag}]")
 
         return targetPlayer
 
@@ -843,6 +923,13 @@ class BotTargeting:
         emergencePathPenalty = BotTargeting.build_emergence_path_consistency_penalty(
             bot,
             minSpawnDistance * 2)
+        # Inactive fairness is a neutral all-1.0 matrix: the per-tile weight
+        # read stays unconditional, and this hoisted factor zeroes the
+        # additive contribution in one multiply (a constant +20-per-tile
+        # offset would be argmax-neutral but would corrupt any downstream
+        # absolute-threshold consumer of this grid).
+        sfPredictionFactor = (
+            1.0 if bot.armyTracker.spawn_fairness_active else 0.0)
 
         def tile_meets_criteria_for_value_around_general(t: Tile) -> bool:
             return (
@@ -856,13 +943,13 @@ class BotTargeting:
 
         for tile in bot._map.pathable_tiles:
             tileIndex = tile.tile_index
-            spawnFairnessWeight: float = 0.0
             spawnFairnessPlayer = bot.targetPlayer
             if spawnFairnessPlayer == -1:
                 spawnFairnessPlayer = 1 - bot._map.player_index
-            if bot.armyTracker.spawn_fairness_active:
-                spawnFairnessWeight = bot.armyTracker.spawn_fairness_weights_by_player[
-                    spawnFairnessPlayer].raw[tileIndex]
+            # Inactive fairness is a neutral all-1.0 matrix, so the weight
+            # read needs no spawn_fairness_active branch.
+            spawnFairnessWeight: float = bot.armyTracker.spawn_fairness_weights_by_player[
+                spawnFairnessPlayer].raw[tileIndex]
 
             if tile_meets_criteria_for_general(tile):
                 genDist = genDists.raw[tile.tile_index] / 2
@@ -888,9 +975,9 @@ class BotTargeting:
 
                 grid.raw[tile.tile_index] = counter.value + initScore
                 # UnitTests/test_SpawnFairness.py::SpawnFairnessTests.test_prediction_contribution_clamps_negative_weights - add only positive fairness evidence to pre-contact values.
-                if bot.armyTracker.spawn_fairness_active:
-                    grid.raw[tile.tile_index] += spawn_fairness_prediction_value(
-                        spawnFairnessWeight)
+                grid.raw[tile.tile_index] += (
+                    spawn_fairness_prediction_value(spawnFairnessWeight)
+                    * sfPredictionFactor)
                 # Tests/test_GeneralPrediction.py::GeneralPredictionTests.test_should_infer_bottom_right_spawn_from_emergence_direction - soft-penalize candidates that cannot explain the observed emergence directions.
                 if emergencePathPenalty is not None:
                     grid.raw[tile.tile_index] -= (
@@ -1012,6 +1099,33 @@ class BotTargeting:
 
         maxAmount = 0
 
+        # Thresholded fairEd x gate pick (300-replay corpus winner): the
+        # additive composite still fills `values` for undiscovered_priorities
+        # consumers, but the argmax below is overridden by
+        # clip(fairEd - FAIR_ED_FLOOR*max, 0) * clip(gate - GATE_FLOOR*max, 0)
+        # whenever fairness + emergence bonus + path penalty all exist. The
+        # per-candidate fairEd/gate fields are collected during the composite
+        # loop because the turn maxima are unknown until every candidate scores.
+        # Tests/test_GeneralPrediction.py::GeneralPredictionTests.test_should_immediately_re_evaluate_target_path
+        # - spawn_fairness_active is a formula prerequisite, not a per-tile
+        # weight branch: the clip thresholds were calibrated on 1v1 corpus
+        # data where fairEd carried real weight^3 variance. Inactive fairness
+        # is a neutral all-1.0 matrix, which would degenerate fairEd to plain
+        # edBonus and silently activate a different, unvalidated pick formula
+        # on FFA/custom maps.
+        gatedPickReady = (
+            bot.armyTracker.spawn_fairness_active
+            and emergenceDistanceBonus is not None
+            and emergencePathPenalty is not None)
+        # Same neutral-1.0 handling as the pre-contact grid: unconditional
+        # weight read, but the additive contribution zeroes out when inactive
+        # so a uniform +20-per-tile offset can't leak into `values` consumers.
+        sfPredictionFactor = (
+            1.0 if bot.armyTracker.spawn_fairness_active else 0.0)
+        fairEdGateByTile: typing.List[typing.Tuple[Tile, float, float]] = []
+        maxFairEd = 0.0
+        maxGate = 0.0
+
         for tile in bot._map.pathable_tiles:
             if tile.discovered or tile.isMountain or tile.isNotPathable or tile.isCity:
                 continue
@@ -1025,8 +1139,9 @@ class BotTargeting:
                 continue
 
             # UnitTests/test_SpawnFairness.py::SpawnFairnessTests.test_prediction_contribution_clamps_negative_weights - add the scaled positive fairness signal only after validity filtering.
-            if bot.armyTracker.spawn_fairness_active:
-                foundValue += spawn_fairness_prediction_value(spawnFairnessWeight)
+            foundValue += (
+                spawn_fairness_prediction_value(spawnFairnessWeight)
+                * sfPredictionFactor)
 
             # Tests/test_GeneralPrediction.py::GeneralPredictionTests.test_should_infer_bottom_right_spawn_from_emergence_direction - emergence locality evidence only counts to the degree the candidate's route to us explains the observed emergences.
             emergenceLocality = bot.armyTracker.emergenceLocationMap[bot.targetPlayer][tile] * 10
@@ -1045,6 +1160,34 @@ class BotTargeting:
                 maxAmount = values.raw[tile.tile_index]
             if foundValue > 0 and bot.info_render_general_undiscovered_prediction_values:
                 bot.viewInfo.midRightGridText[tile] = f'we{int(foundValue)}'
+
+            if gatedPickReady:
+                fairEd = emergenceDistanceBonus.raw[tile.tile_index] * (spawnFairnessWeight ** 3)
+                gateValue = max(
+                    EMERGENCE_PATH_CONSISTENCY_FLOOR,
+                    1.0 - emergencePathPenalty.raw[tile.tile_index])
+                fairEdGateByTile.append((tile, fairEd, gateValue))
+                if fairEd > maxFairEd:
+                    maxFairEd = fairEd
+                if gateValue > maxGate:
+                    maxGate = gateValue
+
+        if gatedPickReady and maxFairEd > 0:
+            fairEdFloor = GENERAL_PREDICTION_FAIR_ED_FLOOR_FRACTION * maxFairEd
+            gateFloor = GENERAL_PREDICTION_GATE_FLOOR_FRACTION * maxGate
+            productAmount = 0.0
+            compositeTile = maxTile
+            for tile, fairEd, gateValue in fairEdGateByTile:
+                product = max(0.0, fairEd - fairEdFloor) * max(0.0, gateValue - gateFloor)
+                if product > productAmount:
+                    productAmount = product
+                    maxTile = tile
+            if productAmount > 0:
+                maxAmount = productAmount
+                if maxTile != compositeTile:
+                    logbook.info(
+                        f'fairEd x gate pick {maxTile} (v={productAmount:.1f})'
+                        f' overrode composite pick {compositeTile}')
 
         bot.viewInfo.add_targeted_tile(maxTile, TargetStyle.BLUE, radiusReduction=11)
 

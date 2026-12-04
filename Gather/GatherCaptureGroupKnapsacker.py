@@ -105,6 +105,18 @@ class TilePlanOptionProtocol(typing.Protocol):
     econValue: float
     """Converted to integer at value_multiple and used as the value to maximize."""
 
+    army_source_key: int | None
+    """Identity of the friendly army pool this option draws from (e.g. the deepest
+    upstream gather island id). Options sharing a key are alternatives for the same
+    army and can serve as each other's shortest-plan baseline for freed-turn
+    pricing. None means the option has no comparable source and pays no price."""
+
+    army_spent: float
+    """How much of the keyed army pool this option deploys. A shorter alternative
+    only qualifies as the baseline if it spends nearly as much (within
+    FREED_TURN_LEFT_OVER_ARMY_TOLERANCE), so a cheap option that leaves the bulk
+    of the pool unused cannot excuse a long plan that actually deploys the army."""
+
 
 @dataclass(slots=True)
 class GenericTilePlanOption:
@@ -119,6 +131,12 @@ class GenericTilePlanOption:
 
     econValue: float
     """Converted to integer at value_multiple and used as the value to maximize."""
+
+    army_source_key: int | None = None
+    """See TilePlanOptionProtocol.army_source_key."""
+
+    army_spent: float = 0.0
+    """See TilePlanOptionProtocol.army_spent."""
 
 
 @dataclass(slots=True)
@@ -178,19 +196,21 @@ def solve_tile_plan_options(
         value_multiple: int = 10000,
         perf_timer: PerformanceTimer | None = None,
         cp_sat_config: CpSatConfig | None = None,
+        freed_turn_price: float = 0.0,
 ) -> TilePlanOptionKnapsackResult:
     """
     Dispatch protocol-based tile-plan option solving to a selected backend.
 
     Args:
         cp_sat_config: Optional CpSatConfig for CP-SAT solver parameters.
+        freed_turn_price: econ units charged per turn of plan length (0 = pure econ objective).
     """
     if solver == PlanSolver.CpSat:
-        return solve_tile_plan_options_with_cp_sat(options, turn_budget, value_multiple, perf_timer, cp_sat_config)
+        return solve_tile_plan_options_with_cp_sat(options, turn_budget, value_multiple, perf_timer, cp_sat_config, freed_turn_price)
     if solver == PlanSolver.MpCbc:
-        return solve_tile_plan_options_with_mp_cbc(options, turn_budget, value_multiple, perf_timer)
+        return solve_tile_plan_options_with_mp_cbc(options, turn_budget, value_multiple, perf_timer, freed_turn_price)
     if solver == PlanSolver.MpScip:
-        return solve_tile_plan_options_with_mp_scip(options, turn_budget, value_multiple, perf_timer)
+        return solve_tile_plan_options_with_mp_scip(options, turn_budget, value_multiple, perf_timer, freed_turn_price)
     if solver == PlanSolver.MkcpPlusGreedyConflictResolution:
         raise NotImplementedError('PlanSolver.MkcpPlusGreedyConflictResolution will be wired after grouped MKCP input is abstracted.')
     raise ValueError(f'Unsupported plan solver {solver!r}')
@@ -202,6 +222,7 @@ def solve_tile_plan_options_with_cp_sat(
         value_multiple: int = 10000,
         perf_timer: PerformanceTimer | None = None,
         cp_sat_config: CpSatConfig | None = None,
+        freed_turn_price: float = 0.0,
 ) -> TilePlanOptionKnapsackResult:
     """
     Solve an exact 0/1 knapsack with tile-conflict constraints using OR-Tools CP-SAT.
@@ -222,26 +243,30 @@ def solve_tile_plan_options_with_cp_sat(
             evt.__exit__()
     
     values = _get_tile_plan_option_integer_values(options, value_multiple)
-    
+    objective_values = _get_tile_plan_option_objective_values(options, value_multiple, freed_turn_price)
+
     evt = None
     try:
         if perf_timer is not None:
             evt = perf_timer.begin_move_event('_solve_tile_plan_option_arrays_with_cp_sat')
-        chosen_indices, max_value, solver_status = _solve_tile_plan_option_arrays_with_cp_sat(
+        chosen_indices, _, solver_status = _solve_tile_plan_option_arrays_with_cp_sat(
             turn_budget=turn_budget,
             weights=[option.length for option in options],
-            values=values,
+            values=objective_values,
             mutually_exclusive_option_indices_by_tile=constraints.mutually_exclusive_option_indices_by_tile,
             cp_sat_config=cp_sat_config,
         )
     finally:
         if evt is not None:
             evt.__exit__()
-    
+
     evt = None
     try:
         if perf_timer is not None:
             evt = perf_timer.begin_move_event('_build_tile_plan_option_result')
+        # max_value reports the rounded-econ sum of the chosen plan, not the
+        # length-tiebroken objective coefficients the solver optimized over.
+        max_value = sum(values[option_index] for option_index in chosen_indices)
         return _build_tile_plan_option_result(options, values, chosen_indices, max_value, solver_status)
     finally:
         if evt is not None:
@@ -252,6 +277,7 @@ def solve_tile_plan_options_with_existing_knapsack_solver(
         options: list[TilePlanOptionProtocol],
         turn_budget: int,
         value_multiple: int = 10000,
+        freed_turn_price: float = 0.0,
 ) -> TilePlanOptionKnapsackResult:
     """
     Solve the protocol-based tile-plan option knapsack through the current KnapsackUtils solver.
@@ -261,11 +287,15 @@ def solve_tile_plan_options_with_existing_knapsack_solver(
     supports capacity and value arrays.
     """
     values = _get_tile_plan_option_integer_values(options, value_multiple)
-    max_value, chosen_indices = KnapsackUtils.solve_knapsack(
+    objective_values = _get_tile_plan_option_objective_values(options, value_multiple, freed_turn_price)
+    _, chosen_indices = KnapsackUtils.solve_knapsack(
         items=list(range(len(options))),
         capacity=turn_budget,
         weights=[option.length for option in options],
-        values=values)
+        values=objective_values)
+    # max_value reports the rounded-econ sum of the chosen plan, not the
+    # length-tiebroken objective coefficients the solver optimized over.
+    max_value = sum(values[option_index] for option_index in chosen_indices)
     return _build_tile_plan_option_result(options, values, chosen_indices, max_value, cp_model.OPTIMAL)
 
 
@@ -274,6 +304,7 @@ def solve_tile_plan_options_with_mp_cbc(
         turn_budget: int,
         value_multiple: int = 10000,
         perf_timer: PerformanceTimer | None = None,
+        freed_turn_price: float = 0.0,
 ) -> TilePlanOptionKnapsackResult:
     """
     Solve an exact 0/1 tile-plan knapsack with OR-Tools MPSolver using CBC.
@@ -283,7 +314,8 @@ def solve_tile_plan_options_with_mp_cbc(
         turn_budget=turn_budget,
         value_multiple=value_multiple,
         backend_name='CBC',
-        perf_timer=perf_timer)
+        perf_timer=perf_timer,
+        freed_turn_price=freed_turn_price)
 
 
 def solve_tile_plan_options_with_mp_scip(
@@ -291,6 +323,7 @@ def solve_tile_plan_options_with_mp_scip(
         turn_budget: int,
         value_multiple: int = 10000,
         perf_timer: PerformanceTimer | None = None,
+        freed_turn_price: float = 0.0,
 ) -> TilePlanOptionKnapsackResult:
     """
     Solve an exact 0/1 tile-plan knapsack with OR-Tools MPSolver using SCIP.
@@ -300,7 +333,8 @@ def solve_tile_plan_options_with_mp_scip(
         turn_budget=turn_budget,
         value_multiple=value_multiple,
         backend_name='SCIP',
-        perf_timer=perf_timer)
+        perf_timer=perf_timer,
+        freed_turn_price=freed_turn_price)
 
 def _solve_tile_plan_options_with_mp_solver_backend(
         options: list[TilePlanOptionProtocol],
@@ -308,6 +342,7 @@ def _solve_tile_plan_options_with_mp_solver_backend(
         value_multiple: int,
         backend_name: str,
         perf_timer: PerformanceTimer | None = None,
+        freed_turn_price: float = 0.0,
 ) -> TilePlanOptionKnapsackResult:
     """
     Convert protocol options to integer arrays and solve with the requested MPSolver backend.
@@ -322,15 +357,16 @@ def _solve_tile_plan_options_with_mp_solver_backend(
             evt.__exit__()
 
     values = _get_tile_plan_option_integer_values(options, value_multiple)
+    objective_values = _get_tile_plan_option_objective_values(options, value_multiple, freed_turn_price)
 
     evt = None
     try:
         if perf_timer is not None:
             evt = perf_timer.begin_move_event(f'_solve_tile_plan_option_arrays_with_mp_solver {backend_name}')
-        chosen_indices, max_value, solver_status = _solve_tile_plan_option_arrays_with_mp_solver(
+        chosen_indices, _, solver_status = _solve_tile_plan_option_arrays_with_mp_solver(
             turn_budget=turn_budget,
             weights=[option.length for option in options],
-            values=values,
+            values=objective_values,
             mutually_exclusive_option_indices_by_tile=constraints.mutually_exclusive_option_indices_by_tile,
             backend_name=backend_name)
     finally:
@@ -341,6 +377,9 @@ def _solve_tile_plan_options_with_mp_solver_backend(
     try:
         if perf_timer is not None:
             evt = perf_timer.begin_move_event('_build_tile_plan_option_result')
+        # max_value reports the rounded-econ sum of the chosen plan, not the
+        # length-tiebroken objective coefficients the solver optimized over.
+        max_value = sum(values[option_index] for option_index in chosen_indices)
         return _build_tile_plan_option_result(options, values, chosen_indices, max_value, solver_status)
     finally:
         if evt is not None:
@@ -438,12 +477,80 @@ def _get_tile_plan_option_integer_values(
         value_multiple: int
 ) -> list[int]:
     """
-    Convert protocol econ values to integer objective coefficients for integer-only solvers.
+    Convert protocol econ values to integer value coefficients for integer-only solvers.
     """
     return [
         int(round(option.econValue * value_multiple))
         for option in options
     ]
+
+
+FREED_TURN_LEFT_OVER_ARMY_TOLERANCE: float = 2.0
+"""Tests/test_Expansion.py::ExpansionTests.test_should_flow_edge_2_to_close_neutral_not_march_8_tiles_to_8_2:
+same-army-source tolerance for the freed-turn shortest-alternative baseline: a
+shorter option only counts as the baseline for a longer one when it deploys at
+least `longer.army_spent - tolerance` of the shared army pool, i.e. it ends its
+plan with at most ~2 extra army left over. A cheap short option that leaves most
+of the pool unused must not excuse a long plan that actually deploys the army."""
+
+
+def _get_tile_plan_option_objective_values(
+        options: list[TilePlanOptionProtocol],
+        value_multiple: int,
+        freed_turn_price: float = 0.0,
+) -> list[int]:
+    """
+    Convert protocol econ values to integer objective coefficients for integer-only solvers.
+
+    Tests/test_Expansion.py::ExpansionTests.test_should_flow_edge_2_to_close_neutral_not_march_8_tiles_to_8_2:
+    each coefficient is `round((econ - excess_turns * freed_turn_price) * value_multiple)`
+    where excess_turns is how many turns longer than the shortest same-army-source
+    alternative this option takes. The queue turns a plan occupies beyond what the
+    army's best alternative needs are waste: those freed turns fund fresh general
+    production and earlier enemy-land army sinking. Previously a 1.07-econ option
+    marching a 2-army eight turns to a distant neutral beat a 2-turn 1.0-econ
+    capture of an adjacent neutral over the same army; under excess-length pricing
+    the march pays ~6 turns of price and dies while the adjacent capture pays 0.
+
+    The baseline is restricted to alternatives sharing option.army_source_key that
+    spend nearly as much of the pool (see FREED_TURN_LEFT_OVER_ARMY_TOLERANCE), so
+    a shorter option that leaves the bulk of the pool unused cannot excuse a long
+    plan deploying the full army. Options with army_source_key None (no identified
+    source) or with no qualifying shorter alternative pay no price - an absolute
+    per-turn charge was tried first and also penalized *necessary* travel to
+    valuable faraway plans (see
+    test_should_gather_general_into_column_pocket_at_turn_94).
+
+    freed_turn_price is in econ units per excess turn, >= 0: FlowExpansion
+    derives it from the 85th-percentile owned tile army (0.45 on an early-game
+    board of 1s where freed queue turns immediately fund fresh general
+    production, phased out to 0 once pct85 reaches 3 where large stacks make the
+    queue turn itself the resource being spent).
+    """
+    options_by_army_source: dict[int, list[TilePlanOptionProtocol]] = {}
+    for option in options:
+        if option.army_source_key is not None:
+            options_by_army_source.setdefault(option.army_source_key, []).append(option)
+    objective_values: list[int] = []
+    for option in options:
+        excess_turns = 0
+        if option.army_source_key is not None:
+            baseline_turns = min(
+                other.length
+                for other in options_by_army_source[option.army_source_key]
+                if other.army_spent >= option.army_spent - FREED_TURN_LEFT_OVER_ARMY_TOLERANCE)
+            excess_turns = option.length - baseline_turns
+        net_value = option.econValue - excess_turns * freed_turn_price
+        coefficient = int(round(net_value * value_multiple))
+        # Tests/test_Expansion.py::ExpansionTests.test_should_leave_only_1s_off_general_path_by_turn_78:
+        # an option whose net value is still positive must keep a coefficient of
+        # at least 1 - the knapsack drops zero-coefficient items entirely, which
+        # strands marginal expansion armies idle even when the queue has slack
+        # turns that would otherwise go unused (a used slack turn is free).
+        if net_value > 0 and coefficient < 1:
+            coefficient = 1
+        objective_values.append(coefficient)
+    return objective_values
 
 
 def _build_tile_plan_option_result(

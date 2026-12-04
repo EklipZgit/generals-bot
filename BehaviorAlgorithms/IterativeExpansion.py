@@ -265,7 +265,7 @@ class ArmyFlowExpander(object):
         return finalPlans
 
     def filter_plans_by_common_supersets_and_sort(self, plans: typing.List[FlowExpansionPlanOption]) -> FlowExpansionPlanOptionCollection:
-        # this forces us to not eliminate longer larger gathers with tiny little leaf-move style captures.
+        # this forces us to not eliminate longer larger gathers with tiny little frontier-leaf-move style captures.
         # Prio first by longer lengths, then by whether they had any captures, and THEN by econ value.
         start = time.perf_counter()
         plans.sort(key=lambda p: (p.length > 8, len(p.approximate_capture_tiles) > 2, p.econValue / p.length), reverse=True)

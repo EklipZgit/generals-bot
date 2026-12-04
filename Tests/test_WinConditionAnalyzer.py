@@ -257,4 +257,36 @@ class WinConditionAnalyzerTests(TestBase):
 
         self.assertEqual(90, playerMap.players[general.player].tileCount)
 
+    def test_should_not_take_new_neutral_city_when_defending_economic_lead(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        # same fixture as test_CityAnalyzer.test_should_not_take_contested_neutral_city_on_enemy_frontline:
+        # resume at t614 with bot_defend_economy=True (up 2 cities / winning), when the bot chose to march
+        # on the 11,10 neutral city anyway. Fix the CityAnalyzer safety veto first; this test covers the
+        # broader rule that DefendEconomicLead should suppress NEW neutral city captures entirely.
+        mapFile = 'GameContinuationEntries/should_not_take_contested_neutral_city_on_enemy_frontline___1DYwJ6vgp---0--614.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_take_contested_neutral_city_on_enemy_frontline___1DYwJ6vgp---0--614.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 614, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=614)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 614
+        simHost.queue_player_moves_str(1, '7,2->8,2->9,2  7,5->8,5->9,5->9,4->9,3->9,2  8,0->8,1->8,2->9,2->10,2->11,2->12,2->13,2->13,3->13,4->13,5->13,6->13,7->12,7->12,8->12,9->11,9->11,10->11,11')  # replay moves: zzd_bot release
+        # proof: correct behavior is to consolidate on the economic lead and never take a new neutral
+        # city while DefendEconomicLead is active.
+        # simHost.queue_player_moves_str(general.player, 'none  none  none  none  none  none  none  none  none  none')
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=10)
+        self.assertIsNone(winner)
+        self.assertNoFriendliesKilled(map, general)
+
+        self.assertTrue(bot.defend_economy, 'fixture must reproduce the live-game DefendEconomicLead state (bot_defend_economy=True at t614)')
+        self.assertIn(WinCondition.DefendEconomicLead, bot.win_condition_analyzer.viable_win_conditions)
+        contestedCity = self.get_player_tile(11, 10, simHost.sim, general.player)
+        self.assertTrue(contestedCity.isNeutral, 'bot must not take new neutral cities while defending an economic lead - consolidate instead')
+
 # 3f, 8p, 0s

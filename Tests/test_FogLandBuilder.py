@@ -756,3 +756,270 @@ class FogLandBuilderTests(TestBase):
         self.assertLessEqual(
             playerMap.manhattan_dist(greenSeed, playerMap.At(23, 15)), 6,
             f'green seed {greenSeed} left the region of its own emergence evidence (23,15)')
+
+    def test_should_flow_fog_land_out_from_predicted_general_location(self):
+        """
+        Regression: replay 1v_B408Lz turn 72-74. A discovery flood rebuilt the
+        enemy fog land while 42 general candidates remained and the enemy only
+        had 39 tiles. get_fog_connected_based_on_emergences flooded the genDist
+        map from EVERY remaining valid spawn, so maxGenReach - the distance at
+        which the flood covers tileCount tiles - collapsed to 0 (42 dist-0
+        sources outnumber the 39-tile land) and the only convertible fog tiles
+        were the candidates themselves: 39 scattered single-tile 'a1' marks on
+        nearly every valid general position across three disconnected clusters.
+        The bot's pick is (13,10) - speculative fog land must flow OUT from that
+        prediction, not smear a tile onto every still-legal spawn. Assert the
+        fill grows the blob around (13,10) (non-candidate undiscovered neighbors
+        get converted) and that the distant bottom-left / bottom-right candidate
+        clusters stay neutral.
+        """
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_flow_fog_land_out_from_predicted_general_location___1v_B408Lz---1--74.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_flow_fog_land_out_from_predicted_general_location___1v_B408Lz---1--74.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 74, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=74)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 74 (the enemy really did own the
+        # bottom-left cluster and walked (4,18)->(16,12) into view - kept for
+        # reference; left AFK here so the fog state stays purely prediction-driven)
+        # simHost.queue_player_moves_str(0, '5,17->6,17  4,18->4,19->5,19->6,19->6,18->6,17->7,17->8,17->9,17->9,16->10,16->10,15->10,14->10,13->11,13->11,12->12,12->13,12->13,11->13,10->14,10->15,10->16,10->16,11->16,12')  # replay moves: imp25
+        # simHost.queue_player_moves_str(general.player, '0,1->1,1  3,1->4,1->4,2->4,3->5,3->6,3->7,3->8,3->8,2  1,0->1,1->1,2->1,3->1,4->2,4->2,5->2,6->2,7->2,8->2,9->2,10->2,11->2,12->2,13->3,13->3,14')  # replay line for Human.exe
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.assertEqual((13, 10), (bot.targetPlayerExpectedGeneralLocation.x, bot.targetPlayerExpectedGeneralLocation.y))
+
+        self.begin_capturing_logging()
+        # the first sim turn triggers the full fog-land rebuild (len(tiles)==0 on
+        # the imported enemy) - the same path that produced the t72 scatter live.
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=2)
+        self.assertIsNone(winner)
+        self.assertNoFriendliesKilled(map, general)
+
+        # undiscovered NON-candidate tiles beside the predicted general (13,10):
+        # the outward flow must convert these, not just the candidates.
+        for x, y in [(13, 12), (12, 12), (11, 12), (14, 13), (13, 14), (16, 11), (17, 10), (10, 13)]:
+            self.assertOwned(
+                enemyGeneral.player, playerMap.GetTile(x, y),
+                f'({x},{y}) is undiscovered land beside predicted gen (13,10) - the fog blob must flow through it')
+
+        # valid-spawn candidates in the distant clusters: they cannot ALL be the
+        # enemy spawn, so smearing land over each of them is incoherent. None may
+        # be painted when the fill flows out from (13,10). ((3,16)/(4,18) and the
+        # (3,13)/(6,12)/(7,13)/(7,14) candidates survive separately: they are
+        # army-tracked emergence tiles exempt from the temp reset, not flow-fill.)
+        farClusterCandidates = [
+            (0, 17), (1, 17), (2, 17), (0, 18), (1, 18), (0, 19),
+            (1, 21), (2, 22),
+            (15, 21), (16, 20), (17, 21), (18, 20), (18, 21),
+            (15, 22), (16, 22), (17, 22),
+            (18, 15), (18, 17), (1, 16),
+        ]
+        for x, y in farClusterCandidates:
+            self.assertOwned(
+                -1, playerMap.GetTile(x, y),
+                f'valid-spawn candidate ({x},{y}) far from predicted gen (13,10) must not be painted enemy land')
+
+    def test_should_flood_wallbroken_agds_land_bottom_left_not_paint_top_left(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_flood_wallbroken_agds_land_bottom_left_not_paint_top_left___kJ8A40DYd---5--345.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_flood_wallbroken_agds_land_bottom_left_not_paint_top_left___kJ8A40DYd---5--345.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 345, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=345)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 4 turns after turn 345
+        simHost.queue_player_moves_str(3, '3,7->4,7->4,6->5,6->5,5')  # replay moves: agds
+        # simHost.queue_player_moves_str(general.player, '11,20->11,19  10,2->10,3  8,5->8,6  10,3->10,4')  # replay line for Human.exe
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        # This fixture predates serialization of the tracker's initial-expansion
+        # observations. In the live game teal (agds, p3) first reached cityCount=2
+        # (one real city plus the general) on turn 133 while owning 43 tiles.
+        bot.armyTracker.initial_expansion_tile_counts[3] = 43
+        bot.armyTracker.initial_expansion_tile_count_turns[3] = 133
+
+        tealFogTileCounts: list[tuple[int, int, int]] = []
+
+        def record_teal_fog_tile_count() -> None:
+            turn = simHost.sim.turn
+            if len(tealFogTileCounts) > 0 and tealFogTileCounts[-1][0] == turn:
+                return
+            tealFogTileCounts.append((
+                turn,
+                len(playerMap.players[enemyGeneral.player].tiles),
+                len(map.players[enemyGeneral.player].tiles)))
+
+        simHost.run_between_turns(record_teal_fog_tile_count)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=2)
+        self.assertIsNone(winner)
+        self.assertNoFriendliesKilled(map, general)
+
+        self.assertGreaterEqual(len(tealFogTileCounts), 2, 'should have recorded the predicted teal tile count after both replayed turns')
+        for turn, predictedCount, actualCount in tealFogTileCounts[-2:]:
+            self.assertEqual(
+                actualCount,
+                predictedCount,
+                f'turn {turn}: teal fog prediction vanished or drifted; predicted tiles must be repopulated to match the true scoreboard tile count')
+
+        # The upper-left fog tiles are cut off from agds's observed emergence by
+        # known mountains/visible neutral territory; they cannot explain a
+        # 107-tile player and must stay neutral instead of being painted as a
+        # convenient local smear.
+        for x, y in [(4, 1), (3, 4)]:
+            self.assertOwned(
+                -1, playerMap.GetTile(x, y),
+                f'({x},{y}) cannot be agds land from the visible upper-left emergence')
+
+        # agds has 107 tiles but only roughly 25 tiles fit in the visible
+        # upper-left pocket. The wall break is therefore certain, and the fog
+        # fill must flood the large bottom-left land mass rather than stopping
+        # at the pocket boundary.
+        for x, y in [(4, 15), (4, 17), (6, 16)]:
+            self.assertOwned(
+                enemyGeneral.player, playerMap.GetTile(x, y),
+                f'({x},{y}) should be predicted agds land beyond the wall break')
+
+    def test_should_unconvert_excess_fog_city_when_visible_city_accounts_for_city_count(self):
+        # Same green (reetrre, p2) position as
+        # Tests/test_CityContestation.py::CityContestationTests.test_should_capture_and_contest_city_3_17_when_winning.
+        # Green's scoreboard cityCount is 2: their general plus ONE real city.
+        # The real city at (3,17) is visible, so the hidden converted city at
+        # (8,19) is an impossible second real city and must be un-converted.
+        mapFile = 'GameContinuationEntries/should_capture_and_contest_city_3_17_when_winning___X3Xn0OPgU---6--88.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_capture_and_contest_city_3_17_when_winning___X3Xn0OPgU---6--88.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 88, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=88)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        greenPlayer = 2
+        greenPlayerObj = playerMap.players[greenPlayer]
+        visibleCity = playerMap.GetTile(3, 17)
+        excessFogCity = playerMap.GetTile(8, 19)
+
+        self.assertEqual(2, greenPlayerObj.cityCount)
+        self.assertEqual(greenPlayer, visibleCity.player)
+        self.assertTrue(visibleCity.visible)
+        self.assertTrue(visibleCity.discovered)
+        self.assertTrue(visibleCity.isCity)
+        # The continuation file serializes this exact stale conversion, but the simulator
+        # vision importer does not rebuild player.cities for hidden tiles. Re-apply the
+        # same conversion deterministically after import so this exercises the live
+        # production bookkeeping state (one visible real city plus one hidden conversion).
+        if excessFogCity in greenPlayerObj.cities:
+            greenPlayerObj.cities.remove(excessFogCity)
+        bot.armyTracker.convert_fog_city_to_player_owned(excessFogCity, greenPlayer)
+
+        self.assertEqual(greenPlayer, excessFogCity.player)
+        self.assertTrue(excessFogCity.isCity)
+        self.assertFalse(excessFogCity.discovered)
+        self.assertEqual(2, len(greenPlayerObj.cities))
+
+        bot.armyTracker.rescan_city_information()
+
+        self.assertEqual(-1, excessFogCity.player, 'the impossible extra fog city must be un-converted back to unknown terrain')
+        self.assertFalse(excessFogCity.isCity, 'the impossible extra fog city must not remain marked as a city')
+        self.assertFalse(excessFogCity.isTempFogPrediction, 'the impossible extra fog city must not remain a temp fog prediction')
+        self.assertNotIn(excessFogCity, greenPlayerObj.cities)
+        self.assertEqual(greenPlayer, visibleCity.player, 'the visible real city must remain owned by green')
+        self.assertTrue(visibleCity.isCity, 'the visible real city must remain a city')
+
+    def test_should_not_bleed_fog_land_through_mountains_or_churn(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_bleed_fog_land_through_mountains_or_churn___6MUtL8Xax---5--250.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_bleed_fog_land_through_mountains_or_churn___6MUtL8Xax---5--250.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 250, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=250)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 6 turns after turn 250
+        simHost.queue_player_moves_str(0, '17,9->18,9->19,9->20,9->20,10->20,11->21,11')  # replay moves: even ledges
+        simHost.queue_player_moves_str(1, 'none  none  8,28->9,28->9,29->9,30->10,30')  # replay moves: Moonlase
+        simHost.queue_player_moves_str(2, 'none  11,28->11,29->11,30->12,30->12,29->13,29')  # replay moves: Concubinary
+        simHost.queue_player_moves_str(3, '16,3->15,3->14,3->14,2  none  14,2->13,2->12,2')  # replay moves: cmdtu
+        simHost.queue_player_moves_str(4, '4,27->4,26->5,26->6,26->7,26->8,26->9,26')  # replay moves: Aleph2033
+        # simHost.queue_player_moves_str(general.player, '10,2->11,2  16,6->17,6->18,6->18,7->18,8  16,2->17,2')  # replay line for Human.exe
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        # the simulator vision importer copies hidden tile ownership onto the grid but does not
+        # rebuild player.tiles/player.cities the way live MapBase.update does every turn, which
+        # leaves grid-owned temp fog predictions orphaned outside the collections that fog-land
+        # maintenance iterates (making them immune to rebuild keep-filters and branching the
+        # prediction update into full-rebuild instead of the live incremental path). Rebuild the
+        # collections here so this test exercises the exact live bookkeeping state.
+        for rebuildPlayer in playerMap.players:
+            if rebuildPlayer is not None:
+                rebuildPlayer.cities = []
+                rebuildPlayer.tiles = []
+        for rebuildTile in playerMap.get_all_tiles():
+            if rebuildTile.player == -1:
+                continue
+            rebuildOwner = playerMap.players[rebuildTile.player]
+            rebuildOwner.tiles.append(rebuildTile)
+            if rebuildTile.isCity:
+                rebuildOwner.cities.append(rebuildTile)
+
+        tealPlayer = 1
+        pocketA = playerMap.GetTile(12, 6)
+        pocketB = playerMap.GetTile(13, 6)
+
+        # the fixture reproduces the bleed: both tiles sit inside a mountain pocket sealed off
+        # from every possible teal anchor by undiscovered obstacles and visible neutral land,
+        # yet they start the continuation as teal temp fog predictions.
+        self.assertEqual(tealPlayer, pocketA.player, 'fixture should reproduce the bled prediction at 12,6')
+        self.assertEqual(tealPlayer, pocketB.player, 'fixture should reproduce the bled prediction at 13,6')
+        self.assertTrue(pocketA.isTempFogPrediction)
+        self.assertTrue(pocketB.isTempFogPrediction)
+
+        fogTilesByTurn: typing.List[typing.Set[typing.Tuple[int, int]]] = []
+
+        def capture_turn_state():
+            tiles = set()
+            for t in playerMap.get_all_tiles():
+                if t.player == tealPlayer and not t.visible and t.isTempFogPrediction:
+                    tiles.add((t.x, t.y))
+            fogTilesByTurn.append(tiles)
+
+        simHost.run_between_turns(capture_turn_state)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=5)
+        self.assertNoFriendliesKilled(map, general)
+
+        self.assertGreaterEqual(len(fogTilesByTurn), 2, 'per-turn capture should have run')
+
+        # the pocket tiles must be un-predicted on the first maintenance pass and must never
+        # come back: no wall-break emergence evidence exists for teal anywhere near this pocket.
+        for turnIdx, fogTiles in enumerate(fogTilesByTurn):
+            self.assertNotIn((12, 6), fogTiles, f'12,6 re-bled into the mountain pocket on capture index {turnIdx}')
+            self.assertNotIn((13, 6), fogTiles, f'13,6 re-bled into the mountain pocket on capture index {turnIdx}')
+
+        self.assertEqual(-1, pocketA.player, 'the walled-off pocket tile must be un-predicted back to unknown terrain')
+        self.assertEqual(-1, pocketB.player, 'the walled-off pocket tile must be un-predicted back to unknown terrain')
+        self.assertFalse(pocketA.isTempFogPrediction)
+        self.assertFalse(pocketB.isTempFogPrediction)
+
+        # stability: once the stale predictions are pruned and the fill tops up at reachable
+        # borders, teal's fog land must stop relocating wholesale. Nothing about teal is ever
+        # discovered in these turns, so no more than a couple border tiles may change per turn.
+        for turnIdx in range(1, len(fogTilesByTurn)):
+            removed = fogTilesByTurn[turnIdx - 1] - fogTilesByTurn[turnIdx]
+            added = fogTilesByTurn[turnIdx] - fogTilesByTurn[turnIdx - 1]
+            self.assertLessEqual(len(removed), 2, f'teal fog land churned off {sorted(removed)} between capture {turnIdx - 1} and {turnIdx} with no new information')
+            self.assertLessEqual(len(added), 3, f'teal fog land teleported in {sorted(added)} between capture {turnIdx - 1} and {turnIdx} with no new information')

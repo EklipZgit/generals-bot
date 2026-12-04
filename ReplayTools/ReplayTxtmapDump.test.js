@@ -37,7 +37,7 @@ let checks = 0;
 for (const [w, h] of DIMS) {
   for (const orientation of ORIENTATIONS) {
     const [dispW, dispH] = displayDims(w, h, orientation);
-    const swapsDims = orientation === 'rot90cw' || orientation === 'rot90ccw' || orientation === 'antiTranspose';
+    const swapsDims = orientation === 'rot90cw' || orientation === 'rot90ccw' || orientation === 'antiTranspose' || orientation === 'transpose';
     assert.strictEqual(dispW, swapsDims ? h : w, `displayDims width ${orientation} ${w}x${h}`);
     assert.strictEqual(dispH, swapsDims ? w : h, `displayDims height ${orientation} ${w}x${h}`);
 
@@ -278,6 +278,104 @@ try {
   checks += 18;
 } finally {
   fs.rmSync(raggedDir, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------------------
+// orientationFromTransformBits: replicate the game server's exact client-view
+// pipeline (shared/GameMatrixTranslator.js + MatrixUtils.js in the game repo)
+// and require that the orientation mapped from each replay transform-bits
+// value produces the identical canonical->player-view coordinate transform.
+// The server pipeline: matrix[col][row] = row*width+col; rotate first (swapXY
+// with the vertical-flip bit inverted), then horizontal flip, then vertical
+// flip; the player view iterates row-major over the transformed matrix.
+// ---------------------------------------------------------------------------
+
+const { orientationFromTransformBits } = require('./ReplayTxtmapDump');
+
+function serverPipelinePlayerXY(bits, width, height) {
+  const VERT_FLIP_BIT = 1;
+  const HORIZ_FLIP_BIT = 2;
+  const ROTATE_90_BIT = 4;
+  // matrix[x][y] = canonical index (row-major: y*width+x)
+  let matrix = new Array(width);
+  for (let x = 0; x < width; x++) {
+    const col = new Array(height);
+    for (let y = 0; y < height; y++) {
+      col[y] = y * width + x;
+    }
+    matrix[x] = col;
+  }
+  let flipVert = !!(bits & VERT_FLIP_BIT);
+  const flipHoriz = !!(bits & HORIZ_FLIP_BIT);
+  const rotate = !!(bits & ROTATE_90_BIT);
+  // MatrixUtils.getTransformedMatrix, verbatim semantics:
+  if (rotate) {
+    flipVert = !flipVert;
+    // getMatrixCopySwappingXY: result[x][y] = input[y][x]
+    const swapped = new Array(height);
+    for (let sx = 0; sx < height; sx++) {
+      const scol = new Array(width);
+      for (let sy = 0; sy < width; sy++) {
+        scol[sy] = matrix[sy][sx];
+      }
+      swapped[sx] = scol;
+    }
+    matrix = swapped;
+  }
+  if (flipHoriz) {
+    const w = matrix.length;
+    const h = matrix[0].length;
+    for (let x = 0; x < Math.floor(w / 2); x++) {
+      for (let y = 0; y < h; y++) {
+        const swap = matrix[x][y];
+        matrix[x][y] = matrix[w - 1 - x][y];
+        matrix[w - 1 - x][y] = swap;
+      }
+    }
+  }
+  if (flipVert) {
+    const h = matrix[0].length;
+    for (let x = 0; x < matrix.length; x++) {
+      for (let y = 0; y < Math.floor(h / 2); y++) {
+        const swap = matrix[x][y];
+        matrix[x][y] = matrix[x][h - 1 - y];
+        matrix[x][h - 1 - y] = swap;
+      }
+    }
+  }
+  // invert the row-major player->game remap: canonical index -> player (x,y)
+  const result = {};
+  const pw = matrix.length;
+  const ph = matrix[0].length;
+  let playerIndex = 0;
+  for (let row = 0; row < ph; row++) {
+    for (let col = 0; col < pw; col++) {
+      result[matrix[col][row]] = { x: col, y: row, playerIndex };
+      playerIndex++;
+    }
+  }
+  return result;
+}
+
+for (const [w, h] of [[5, 3], [4, 7], [26, 25], [1, 1]]) {
+  for (let bits = 0; bits < 8; bits++) {
+    const orientation = orientationFromTransformBits(bits);
+    const serverXY = serverPipelinePlayerXY(bits, w, h);
+    const [dispW] = displayDims(w, h, orientation);
+    for (let index = 0; index < w * h; index++) {
+      const dispIndex = canonToDisplayIndex(index, w, h, orientation);
+      const dx = dispIndex % dispW;
+      const dy = Math.floor(dispIndex / dispW);
+      const expected = serverXY[index];
+      assert.strictEqual(
+        dx, expected.x,
+        `bits ${bits} (${orientation}) ${w}x${h} index ${index}: display x ${dx} != server x ${expected.x}`);
+      assert.strictEqual(
+        dy, expected.y,
+        `bits ${bits} (${orientation}) ${w}x${h} index ${index}: display y ${dy} != server y ${expected.y}`);
+      checks += 2;
+    }
+  }
 }
 
 console.log(`ReplayTxtmapDump orientation tests: ${checks} checks passed`);

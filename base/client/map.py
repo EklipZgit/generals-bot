@@ -287,6 +287,10 @@ class GeneralTradeNotification(object):
 
 
 class DistanceMapper:
+    resets_total: int = 0
+    """Generation counter bumped by recalculate() - consumers keying caches on
+    pathability/distance-map generations compare against this."""
+
     def get_distance_between_or_none(self, tileA: Tile, tileB: Tile) -> int | None:
         raise NotImplementedError()
 
@@ -413,6 +417,15 @@ class MapBase(object):
 
         self.pathable_tiles: typing.Set[Tile] = set()
         """Tiles PATHABLE from the general spawn on the map, including neutral cities but not including mountains/undiscovered obstacles"""
+
+        self._passability_fingerprint: typing.Tuple[int, ...] = ()
+        """Tile indexes of every isObstacle tile, snapshotted at the end of each
+        update_reachable. The distance-matrix BFS consumes exactly movable+isObstacle,
+        so any flip anywhere invalidates the cached matrices - unlike the old
+        len(pathable_tiles) proxy, which was blind to flips outside the generals'
+        reachable flood (live ffa 6MUtL8Xax t409-420: fog-converted TILE_OBSTACLE
+        predictions deep in fog never changed the count, stale matrices crashed
+        LoopDetector._walk_downhill every turn)."""
 
         self.reachable_tiles: typing.Set[Tile] = set()
         """
@@ -546,6 +559,7 @@ class MapBase(object):
             state.pop('reachable_tiles', None)
             state.pop('visible_tiles', None)
         state.pop('grid', None)
+        state.pop('_passability_fingerprint', None)
         state.pop('unexplained_deltas', None)
         state.pop('moved_here_set', None)
         state.pop('army_moved_grid', None)
@@ -574,6 +588,9 @@ class MapBase(object):
         self.__dict__.setdefault('resume_data_is_txtmap', False)
         # UnitTests/test_SpawnFairness.py::SpawnFairnessTests.test_spawn_fairness_option_txtmap_round_trip - legacy pickled maps predate the typed spawn option.
         self.__dict__.setdefault('spawn_fairness_option', 0.5)
+        # legacy pickled maps predate the passability fingerprint; empty tuple forces
+        # one benign recalculate on the first post-resume update_reachable.
+        self.__dict__.setdefault('_passability_fingerprint', ())
         self.notify_tile_captures = []
         self.notify_tile_deltas = []
         self.notify_city_found = []
@@ -1999,11 +2016,18 @@ AttributeError: 'Map' object has no attribute 'grid'
             logbook.info(f'Setting low cost city game...? is cityState {self.has_city_state}, modifiers {[i for i, m in enumerate(self.modifiers_by_id) if m]}')
             self.is_low_cost_city_game = True
 
-        if len(pathableTiles) != len(self.pathable_tiles):
+        # UnitTests/test_LoopDetector.py::LoopDetectorUnitTests.test_passability_flip_outside_reachable_flood__invalidates_distance_matrices -
+        # the len(pathableTiles) count proxy this replaces was blind to passability
+        # flips outside the reachable flood (and to compensating flips): the distance
+        # matrices must invalidate on ANY isObstacle flip anywhere, since the matrix
+        # BFS covers the whole map regardless of generals' reachability.
+        passabilityFingerprint = tuple(t.tile_index for t in self.tiles_by_index if t.isObstacle)
+        if passabilityFingerprint != self._passability_fingerprint:
             try:
                 self.distance_mapper.recalculate()
             except:
                 pass
+        self._passability_fingerprint = passabilityFingerprint
 
         self.pathable_tiles = pathableTiles
         self.reachable_tiles = reachableTiles
@@ -2196,13 +2220,41 @@ AttributeError: 'Map' object has no attribute 'grid'
         # if not fromTile.visible and not fromTile.was_visible_last_turn(): # 8129 failed
         # if not fromTile.visible and fromTile.delta.oldOwner != self.player_index: # 5135 failed
         if not fromTile.visible:  #5095 failed (with other current changes), this is what it originally was
-            if expectedDelta != toTile.delta.unexplainedDelta and toTile.visible and fromTile.delta.oldOwner != self.player_index:
+            # Tests/test_ArmyTracker.py::ArmyTrackerTests.test_should_not_duplicate_army_collision_backwards_into_fog:
+            # when the fog deposit lands on OUR submitted move's destination, the
+            # dest's residual unexplained is mutual-collision death, not evidence the
+            # enemy deposited less - the enemy stack moved whatever it moved (full).
+            # Picking the closer half-move fit here commits the bookkeeping to a fake
+            # residual stack on the vacated source (13,9: b162 -> b81 -> tracker F v80).
+            ownMoveDestCollision = (
+                    self.last_player_index_submitted_move is not None
+                    and self.last_player_index_submitted_move[1] is toTile
+            )
+            # Tests/test_Map.py::MapTests.test_generate_all_fog_island_border_capture_army_scenarios:
+            # the sameOwnerMove/attackedFlippedTile/fogSourceOwnerMovedOut branches return the
+            # delta in DEPOSIT sign (positive = armies sent). Comparing a deposit-signed
+            # expectedDelta/halfDelta against a negative (combat-loss) unexplained is
+            # apples-to-oranges and the half always "fits better" (e.g. |−9 − +5| < |−9 − +9|),
+            # mass-selecting half-moves on any enemy capture from a lost-sight source
+            # (pMap1: real 2,1 -> 3,1 became 2,1 -z> 3,1, source a10 -> a5D).
+            # Only run the half-fit when both deltas carry the same sign.
+            signsMatch = (expectedDelta > 0) == (toTile.delta.unexplainedDelta > 0)
+            if expectedDelta != toTile.delta.unexplainedDelta and toTile.visible and fromTile.delta.oldOwner != self.player_index and not ownMoveDestCollision and signsMatch:
                 halfDelta = self._get_expected_delta_amount_toward(fromTile, toTile, moveHalf=True)
                 if abs(toTile.delta.unexplainedDelta - expectedDelta) > abs(toTile.delta.unexplainedDelta - halfDelta):
                     expectedDelta = halfDelta
                     isMoveHalf = True
 
             fromDelta = expectedDelta
+
+            # Tests/test_ArmyTracker.py::ArmyTrackerTests.test_should_not_duplicate_army_collision_backwards_into_fog:
+            # the sameOwnerMove/attackedFlippedTile/fogSourceOwnerMovedOut branches of
+            # _get_expected_delta_amount_toward return the DEST-side delta (positive deposit);
+            # on an invisible source a positive value means its armies LEFT toward the dest,
+            # so the source-side delta is the negation. Crediting it forward inflated the
+            # vacated tile (13,9: b162 -> b243) and ArmyTracker minted a phantom tracker on it.
+            if fromDelta > 0:
+                fromDelta = -fromDelta
 
             fromTile.army += fromDelta
             if byPlayer != fromTile.delta.oldOwner and self.is_player_on_team_with(fromTile.delta.oldOwner, byPlayer) and fromDelta > 0:
@@ -2243,7 +2295,7 @@ AttributeError: 'Map' object has no attribute 'grid'
                     # if self.is_city_bonus_turn:
                     #     fromTile.army += 1
             if not isByPlayerFriendly:
-                self.set_fog_moved_from_army_incremented(fromTile, byPlayer, expectedDelta)
+                self.set_fog_moved_from_army_incremented(fromTile, byPlayer, fromDelta)
         # else:
         #     halfDiff = fromTile.delta.oldArmy // 2
         #     if (expectedDelta == 0 - halfDiff or expectedDelta == halfDiff) and expectedDelta == 0 - fromTile.delta.unexplainedDelta and expectedDelta != 0:
@@ -2474,7 +2526,20 @@ AttributeError: 'Map' object has no attribute 'grid'
             sameOwnerMove = (sameOwnerMove or (sourceNeut and not source.delta.lostSight)) and dest.delta.oldOwner != -1
         elif moveHalf:
             raise AssertionError(f'cannot provide moveHalf directive for visible tile {str(source)}, visible tiles exclusively use tile deltas.')
-        if sameOwnerMove or (attackedFlippedTile and not bypassNeutFogSource):
+
+        # Tests/test_ArmyTracker.py::ArmyTrackerTests.test_should_not_duplicate_collided_armies_into_fog
+        # When a fog source's remembered owner IS the destination's new owner, the source's own
+        # player made the capture: the army left the source tile, so the source delta must debit
+        # it (a28 -> a1). Without this, an enemy stack capturing a neutral tile from fog fell
+        # through to the unsigned return and credited the sent amount back onto the source
+        # (a28 -> a55), after which ArmyTracker re-minted a phantom tracker on the vacated tile.
+        fogSourceOwnerMovedOut = (
+                not source.visible
+                and source.delta.oldOwner >= 0
+                and source.delta.oldOwner == dest.player
+        )
+
+        if sameOwnerMove or (attackedFlippedTile and not bypassNeutFogSource) or fogSourceOwnerMovedOut:
             return 0 - expectedDelta
         if teamMateMove:
             if not dest.isGeneral:
@@ -2720,6 +2785,7 @@ AttributeError: 'Map' object has no attribute 'grid'
             # nothing happened, we moved the expected army off of source. Not unexplained.
             self._update_unexplained_delta(source, 0)
 
+        consumedDeadAttacker = False
         if hasDestDeltaMismatch:
             if dest.delta.lostSight:
                 # then we got attacked, possibly BY the dest tile.
@@ -2740,6 +2806,39 @@ AttributeError: 'Map' object has no attribute 'grid'
                     logbook.info(
                         f'MOVE {str(last_player_index_submitted_move)} with expectedDestDelta {expectedDestDelta} likely collided with destUnexpectedDelta {destUnexpectedDelta} at DEST based on actualDestDelta {actualDestDelta}.')
 
+                # Tests/test_ArmyTracker.py::ArmyTrackerTests::test_should_not_recreate_annihilated_attacker_in_fog_on_move_collision
+                # Our stack arrived short: an enemy army died colliding with the
+                # move. The attacker's own -delta then stays unexplained and the
+                # fog source scan reinterprets it as a retreat into fog (live
+                # repro QUj_32tby t144: dead a43 pushed to 13,12 and tracked on).
+                # An enemy tile adjacent to the move's source/dest whose
+                # departure exactly equals the shortfall IS the dead attacker.
+                # Record it as a REAL move into the endpoint it attacked (the move
+                # happened; the armies just died in transit) so toTile/fromTile
+                # attribution stays intact for tests and later scans -
+                # Tests/test_Map.py::MapTests.test_generate_all_adjacent_army_scenarios
+                # covers the pMap-mirror case (our 1,1->2,1 attack dying on the
+                # enemy's departure edge must still attribute toTile=2,1).
+                if destUnexpectedDelta < 0:
+                    for hitTile in source.movable + dest.movable:
+                        if (hitTile is not source and hitTile is not dest
+                                and hitTile.delta.unexplainedDelta == destUnexpectedDelta
+                                and hitTile.delta.oldOwner >= 0
+                                and not self.is_player_on_team_with(hitTile.delta.oldOwner, self.player_index)):
+                            # prefer the source endpoint: attackers hit our vacated tile far
+                            # more often than they collide with the arriving stack at dest.
+                            attackedTile = source if source in hitTile.movable else dest
+                            logbook.info(
+                                f'   enemy source {repr(hitTile)} matches collision delta {destUnexpectedDelta}: attacker died in the collision, recording move {hitTile}->{attackedTile}')
+                            self.set_tile_moved(
+                                attackedTile,
+                                hitTile,
+                                fullFromDiffCovered=True,
+                                fullToDiffCovered=False,
+                                byPlayer=hitTile.delta.oldOwner)
+                            consumedDeadAttacker = True
+                            break
+
                 # TODO this might need to also happen when lost sight, but idk how to get the right delta...? Repro...?
                 if sourceHasEnPriorityDeltasNearby:
                     # the source tile could have been attacked for non-lethal damage BEFORE the move was made to target.
@@ -2758,7 +2857,14 @@ AttributeError: 'Map' object has no attribute 'grid'
             self._update_unexplained_delta(dest, 0)
             # skip.add(dest)  # might not need this at alll.....? TODO ??
 
-        if actualDestDelta == 0 and dest.delta.unexplainedDelta == 0:
+        # Tests/test_Map.py::MapTests.test_generate_all_out_of_fog_collision_army_scenarios:
+        # when we consumed a dead attacker's departure above, the enemy move's
+        # bookkeeping correctly zeroed the dest's residual unexplained - but that
+        # also makes the "nothing happened" check below see unexplained==0 with
+        # actualDestDelta==0 and nuke OUR move, even though the consumed attack
+        # itself is proof our stack collided at dest (9v9 mutual annihilation
+        # left our real 0,1->1,1 with toTile=None).
+        if actualDestDelta == 0 and dest.delta.unexplainedDelta == 0 and not consumedDeadAttacker:
             # then the move DEFINITELY didn't happen / was captured
             self.last_player_index_submitted_move = None
             return None
@@ -3791,6 +3897,13 @@ AttributeError: 'Map' object has no attribute 'grid'
                         continue
                     if potentialSource.was_visible_last_turn() and potentialSource.delta.oldOwner == -1:
                         continue
+                    # Tests/test_ArmyTracker.py::ArmyTrackerTests.test_should_not_duplicate_army_collision_backwards_into_fog:
+                    # a tile's stack can only move once per turn; if its departure was already
+                    # attributed (delta.toTile set by an earlier scan pass) it cannot also be the
+                    # source of THIS dest's unexplained delta - re-attributing it double-charges
+                    # the unexplained (12,9: -161u -> -242u -> -323u across passes).
+                    if potentialSource.delta.toTile is not None:
+                        continue
                     if potentialSource.delta.armyDelta > 0 and not potentialSource.delta.gainedSight:
                         logbook.info(
                             f'ATTK DELTA SCAN{fogFlag} DEST {repr(destTile)}: SRC {repr(potentialSource)} SKIPPED BECAUSE GATHERED TO, NOT ATTACKED. potentialSource.delta.armyDelta > 0')
@@ -4073,7 +4186,17 @@ AttributeError: 'Map' object has no attribute 'grid'
             if curTile.isCity and (self.is_low_cost_city_game or self.is_walled_city_game):
                 resetAsCity = True
 
+        # Tests/test_CityContestation.py::CityContestationTests.test_should_capture_and_contest_city_3_17_when_winning:
+        # a fog-guessed player-owned city is PASSABLE (owned land); resetting it to
+        # TILE_OBSTACLE flips passability. Cached distance matrices must invalidate or
+        # downhill path reconstruction (LoopDetector._walk_downhill) walks a stale field
+        # whose only access neighbor silently became impassable and crashes the turn.
+        wasObstacle = curTile.isObstacle
+
         curTile.reset_wrong_undiscovered_fog_guess()
+
+        if curTile.isObstacle != wasObstacle:
+            self.distance_mapper.recalculate()
 
         # Tests/test_ArmyTracker.py::ArmyTrackerTests.test_reset_wrong_undiscovered_fog_guess_clears_general_refs -
         # live ffa bVK2OP478 t137: when the reset clears a fog-pinned general's

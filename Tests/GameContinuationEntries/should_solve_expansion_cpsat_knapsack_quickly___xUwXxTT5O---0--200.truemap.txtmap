@@ -1,0 +1,63 @@
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+                                        M                        M    M
+          M                                            M    M
+          C43                                     C41
+M    M              M         M              M                                  M
+                              M    M                                  M
+                    M              M         b4        M
+          b2   M                             b4             M    M
+          b2        M    b2   b2   b2   b2   a2   a2   a2   M    a2   a2        C50  M
+          bG3  b2   b9   b2   b2   b2   b2   b2   a2   a2   a3   a2   a2        M    M
+          M                             b2   b2   a2   M    C43  a3   a3        M    M
+          M         M    C48       a2   a2   b2   M    M    C48  a3   a3        M
+          M                        a2   M    a2   a2        M    a4   a3
+M                   M         a2   a2   a3   a2   a2   a2   a2   a2   a4   a4
+                    C43  M         M    a3   a2   a2   a2   a2   a2   a2   a2
+     M                                  a3   a2   a2   M    M    aG13 a2   a3   M
+M                   M              a2   a2   a2   a2   M    a2   a2   a2   M
+M                   C50            a3        M    M         a2   a2   M              M
+                                   a2                       a2   M                   M
+M                                  a2                       a2   a2   a2        M
+M    M         M                        M
+          M         M    C41                 M         M    C43                      M
+                              M         M
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+turn=200
+player_index=0
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=1
+mode=1v1
+aUsername=Human.exe
+aStars=28
+aScore=152
+aTiles=62
+aStandingArmy=90
+aCityCount=1
+aGeneral=13,14
+aDead=False
+aLeftGame=False
+aLeftGameTurn=-1
+aAggressionFactor=0
+aDelta25Tiles=11
+aDelta25Score=30
+aCityGainedTurn=0
+aCityLostTurn=0
+aLastSeenMoveTurn=200
+aKnowsKingLocation=False
+bUsername=Tusia
+bStars=0
+bScore=50
+bTiles=19
+bStandingArmy=31
+bCityCount=1
+bGeneral=2,8
+bDead=False
+bLeftGame=False
+bLeftGameTurn=-1
+bAggressionFactor=251
+bDelta25Tiles=0
+bDelta25Score=-13
+bCityGainedTurn=0
+bCityLostTurn=0
+bLastSeenMoveTurn=194
+bKnowsKingLocation=True

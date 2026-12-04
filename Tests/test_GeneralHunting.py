@@ -1,3 +1,4 @@
+import random
 import time
 import typing
 
@@ -355,3 +356,49 @@ class GeneralPredictionTests(TestBase):
         self.assertNoFriendliesKilled(map, general)
 
         self.skipTest("TODO add asserts for should_not_dive_something_that_definitely_cant_kill_while_behind_on_cities")
+
+    def test_should_wrp_sweep_efficiently_when_hunting_general(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        # pin the shuffled adjacency order: WRP/distmap tie-breaks follow
+        # tile.adjacents order, randomized at map load unless seeded.
+        previousRandomState = random.getstate()
+        self.addCleanup(random.setstate, previousRandomState)
+        random.seed(0)
+        mapFile = 'GameContinuationEntries/should_wrp_sweep_efficiently_when_hunting_general___6iKGcE7Ti---2--292.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_wrp_sweep_efficiently_when_hunting_general___6iKGcE7Ti---2--292.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 292, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=292)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 292
+        simHost.queue_player_moves_str(0, '0,5->0,6->0,7->1,7->2,7->3,7->4,7->4,8->3,8->4,8->4,9->3,9  none  0,11->0,12  1,11->1,10->2,10->3,10->3,9  0,9->0,8->1,8->2,8->3,8->3,9->4,9->5,9  4,7->5,7')  # replay moves: kickapp
+        # simHost.queue_player_moves_str(general.player, '5,9->4,9->5,9->5,8->5,9->4,9->3,9->4,9  14,12->14,11  4,9->4,8  19,12->18,12->17,12->16,12->15,12->14,12->14,11->14,10')  # replay line for Human.exe
+        simHost.queue_player_moves_str(7, '22,20->21,20->20,20->19,20->18,20->18,19->19,19->20,19->20,18->21,18->21,19->21,20->21,21->21,22->21,23->21,24->21,25->21,26->22,26->23,26->24,26->25,26->25,27->24,27->23,27->22,27')  # replay moves: ??_??
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        # The core regression proof: before the fix the 27 oscillated
+        # 5,9<->4,9<->5,8 forever (the live replay line). With the cached WRP
+        # hunt route consumed, it sweeps monotonically - every move advances,
+        # zero reversals - fighting into the enemy crust as it clears candidates.
+        # After t296 the enemy's scripted replay consolidation (their real moves
+        # stack 20+ onto the sweep row) consumes what is left of the 27 in
+        # combat; evasive combat-aware sweeping that would survive it is future
+        # work overlapping the OffenseAnalyzer evasion project, so those turns
+        # stay unasserted.
+        simHost.set_move_assertions([
+            (map.At(5, 9), map.At(5, 8)),
+            map.At(4, 8),
+            map.At(4, 7),
+            map.At(3, 7),
+            # t296+: the enemy's scripted replay consolidation consumes the 27 in
+            # combat (their real moves stack 20+ onto the sweep row). Evasive
+            # combat-aware sweeping is future work overlapping the OffenseAnalyzer
+            # evasion project.
+            None, None, None, None, None, None, None, None,
+        ])
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=12)
+        self.assertNoFriendliesKilled(map, general)

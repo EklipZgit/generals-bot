@@ -350,8 +350,10 @@ class SpawnFairnessTests(TestBase):
         self.assertTrue(
             ffaTracker.valid_general_positions_by_player[1].raw[
                 ffaCandidate.tile_index])
+        # Inactive fairness is neutral: every tile carries weight 1.0 so the
+        # uniform calculation path needs no spawn_fairness_active branches.
         self.assertTrue(all(
-            weight == 0.0
+            weight == 1.0
             for matrix in ffaTracker.spawn_fairness_weights_by_player
             for weight in matrix.raw))
 
@@ -360,7 +362,7 @@ class SpawnFairnessTests(TestBase):
         customTracker = ArmyTracker(customMap)
         self.assertFalse(customTracker.spawn_fairness_active)
         self.assertTrue(all(
-            weight == 0.0
+            weight == 1.0
             for matrix in customTracker.spawn_fairness_weights_by_player
             for weight in matrix.raw))
 
@@ -498,11 +500,11 @@ class SpawnFairnessTests(TestBase):
         self.assertFalse(tracker.spawn_fairness_active)
         self.assertTrue(validPositions.raw[target.tile_index])
         self.assertTrue(all(
-            weight == 0.0
+            weight == 1.0
             for matrix in tracker.spawn_fairness_weights_by_player
             for weight in matrix.raw))
         self.assertEqual(
-            0.0,
+            ArmyTrackerModule.spawn_fairness_prediction_value(1.0),
             ArmyTrackerModule.spawn_fairness_prediction_value(
                 tracker.spawn_fairness_weights_by_player[1].raw[
                     target.tile_index]))
@@ -547,3 +549,127 @@ class SpawnFairnessTests(TestBase):
                 f'elapsedMs={elapsedSeconds * 1000:.3f}')
             self.assertTrue(analysis.active)
             self.assertLess(elapsedSeconds, 0.15)
+
+    def test_soft_fair3_floor_soft_eliminates_low_weight_candidates(self) -> None:
+        """weight^3 below the calibrated 0.45 floor removes the candidate into
+        the restorable soft set instead of losing it as a hard elimination."""
+        rows = self._build_large_rows(20, 21)
+        gameMap, tracker = self._load_tracker(rows)
+        self.assertTrue(tracker.spawn_fairness_active)
+        # The eliminator only runs while the enemy general is unknown; tracker
+        # init already collapsed player 1's candidate set onto the known
+        # general, so repopulate the undiscovered land tiles as candidates.
+        gameMap.generals[1] = None
+        gameMap.players[1].general = None
+        validPositions = tracker.valid_general_positions_by_player[1]
+        for tile in gameMap.pathable_tiles:
+            if not tile.discovered and not tile.isCity:
+                validPositions.raw[tile.tile_index] = True
+        weights = tracker.spawn_fairness_weights_by_player[1]
+        rejectedTile = gameMap.At(9, 10)
+        survivingTile = gameMap.At(10, 11)
+        self.assertFalse(rejectedTile.isMountain)
+        self.assertFalse(survivingTile.isMountain)
+        self.assertFalse(rejectedTile.discovered)
+        self.assertFalse(survivingTile.discovered)
+        validPositions.raw[rejectedTile.tile_index] = True
+        validPositions.raw[survivingTile.tile_index] = True
+        weights.raw[rejectedTile.tile_index] = 0.5   # w^3 = 0.125 < 0.45
+        weights.raw[survivingTile.tile_index] = 0.9  # w^3 = 0.729 > 0.45
+        self.assertGreater(
+            sum(
+                1 for t in gameMap.pathable_tiles
+                if validPositions[t]),
+            ArmyTrackerModule.SOFT_GEN_ELIM_MIN_CANDIDATES)
+
+        tracker.eliminate_low_confidence_general_positions(1)
+
+        self.assertFalse(validPositions.raw[rejectedTile.tile_index])
+        self.assertIn(
+            rejectedTile,
+            tracker.soft_eliminated_general_tiles_by_player[1])
+        self.assertTrue(validPositions.raw[survivingTile.tile_index])
+        self.assertNotIn(
+            survivingTile,
+            tracker.soft_eliminated_general_tiles_by_player[1])
+
+    def test_soft_eliminator_no_op_without_fairness(self) -> None:
+        """FFA/inactive maps never receive 1v1-calibrated soft elimination."""
+        threePlayerRows = (
+            'A......',
+            '.......',
+            '.......',
+            '.......',
+            '.......',
+            '.......',
+            '......C')
+        ffaMap = self._load_map(threePlayerRows)
+        ffaMap.resume_data = {}
+        ffaTracker = ArmyTracker(ffaMap)
+        self.assertFalse(ffaTracker.spawn_fairness_active)
+        ffaMap.generals[1] = None
+        ffaMap.players[1].general = None
+        candidate = ffaMap.At(1, 0)
+        ffaTracker.valid_general_positions_by_player[1].raw[
+            candidate.tile_index] = True
+
+        ffaTracker.eliminate_low_confidence_general_positions(1)
+
+        self.assertTrue(
+            ffaTracker.valid_general_positions_by_player[1].raw[
+                candidate.tile_index])
+        self.assertEqual(
+            0,
+            len(ffaTracker.soft_eliminated_general_tiles_by_player[1]))
+
+    def test_over_elimination_reset_restores_soft_tiles_and_disables_eliminator(
+            self) -> None:
+        """The reset is proof the floors misfired: soft tiles come back once
+        and the soft eliminator is permanently disabled for that player."""
+        gameMap, tracker = self._load_tracker(SERVER_REFERENCE_CASES[0].rows)
+        gameMap.generals[1] = None
+        gameMap.players[1].general = None
+        softTile = gameMap.At(5, 5)
+        softTile.discovered = False
+        softTile.visible = False
+        softTile.isCity = False
+        softTile.isGeneral = False
+        softTile.player = -1
+        validPositions = tracker.valid_general_positions_by_player[1]
+        for tile in gameMap.get_all_tiles():
+            validPositions.raw[tile.tile_index] = False
+        tracker.soft_eliminated_general_tiles_by_player[1].add(softTile)
+
+        tracker._check_over_elimination(1)
+
+        self.assertTrue(validPositions.raw[softTile.tile_index])
+        self.assertIn(1, tracker.general_soft_elimination_disabled)
+        self.assertEqual(
+            0,
+            len(tracker.soft_eliminated_general_tiles_by_player[1]))
+        # Disabled eliminator must never re-eliminate the restored tile.
+        tracker.eliminate_low_confidence_general_positions(1)
+        self.assertTrue(validPositions.raw[softTile.tile_index])
+
+    def test_soft_elim_state_serialization_round_trip(self) -> None:
+        """Soft set + disabled flag must persist through the resume dump so a
+        mid-game resume cannot re-enable a proven-bad eliminator."""
+        gameMap, tracker = self._load_tracker(SERVER_REFERENCE_CASES[0].rows)
+        simHost = GameSimulatorHost(
+            gameMap,
+            player_with_viewer=gameMap.player_index,
+            playerMapVision=gameMap,
+            botInitOnly=True)
+        bot = self.get_debug_render_bot(simHost, gameMap.player_index)
+        softTile = gameMap.At(5, 5)
+        bot.armyTracker.soft_eliminated_general_tiles_by_player[1].add(softTile)
+        bot.armyTracker.general_soft_elimination_disabled.add(1)
+
+        botData = BotRendering.dump_turn_data_to_string(bot)
+        botResumeData = TextMapLoader.load_data_from_string(botData)
+
+        self.assertIn('bSoftGenElim', botResumeData)
+        self.assertEqual('1', botResumeData['bSoftGenElimDisabled'])
+        loadedSet = BotSerialization.convert_string_to_tile_set(
+            bot, botResumeData['bSoftGenElim'])
+        self.assertIn(softTile, loadedSet)

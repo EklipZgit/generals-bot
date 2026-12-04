@@ -1317,7 +1317,7 @@ aG5  a4   a1   a1   a1   a4   bC3  b1   bC1  b1   bG1
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and False
         mapData = """
 |    |    |    |    |    |    |    |    |    |    |
-aG7  a4   a1   a1   a1   a4   bC3  b1   bC1  b1   bG1
+aG8  a4   a1   a1   a1   a4   bC3  b1   bC1  b1   bG1
 |    |    |    |    |    |    |    |    |    |    |
         """
 
@@ -1331,18 +1331,18 @@ aG7  a4   a1   a1   a1   a4   bC3  b1   bC1  b1   bG1
             entry for entry in lookup_table.enriched_capture_entries
             if entry.capture_entry.turns == 3 and entry.gather_entry.turns == 5
         ]
-        self.assertEqual(1, len(capture_turn_three_entries), 'The aG7 fixture should produce exactly one delayed plan that reaches the second enemy city.')
+        self.assertEqual(1, len(capture_turn_three_entries), 'The aG8 fixture should produce exactly one delayed plan that reaches the second enemy city.')
 
         enriched = capture_turn_three_entries[0]
-        self.assertEqual(8, enriched.turns, 'The feasible aG7 delayed plan should take five gather turns plus three capture turns.')
-        self.assertEqual(8, enriched.capture_entry.required_army, 'Capturing bC3, b1, and bC1 should require eight arriving army in the raw capture table.')
-        self.assertAlmostEqual(22.15, enriched.capture_entry.econ_value, places=3, msg='The aG7 delayed multi-city enriched entry should include both +6 city bonuses and the scaled post-capture city-army bonus.')
+        self.assertEqual(8, enriched.turns, 'The feasible aG8 delayed plan should take five gather turns plus three capture turns.')
+        self.assertEqual(9, enriched.capture_entry.required_army, 'Capturing bC3, b1, and bC1 should require nine arriving army in the raw capture table (eight armies plus one turn-3 city growth charge).')
+        self.assertAlmostEqual(23.15, enriched.capture_entry.econ_value, places=3, msg='The aG8 delayed multi-city enriched entry should include both +6 city bonuses and the scaled post-capture city-army bonus.')
 
     def test_lookup_generation__multi_city_growth_should_allow_tile_after_second_city_when_delayed_support_is_very_high(self):
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and False
         mapData = """
 |    |    |    |    |    |    |    |    |    |    |
-aG9  a4   a1   a1   a1   a4   bC3  b1   bC1  b1   bG1
+aG10 a4   a1   a1   a1   a4   bC3  b1   bC1  b1   bG1
 |    |    |    |    |    |    |    |    |    |    |
         """
 
@@ -1356,12 +1356,51 @@ aG9  a4   a1   a1   a1   a4   bC3  b1   bC1  b1   bG1
             entry for entry in lookup_table.enriched_capture_entries
             if entry.capture_entry.turns == 4 and entry.gather_entry.turns == 5
         ]
-        self.assertEqual(1, len(capture_turn_four_entries), 'The aG9 fixture should produce exactly one delayed plan that reaches the b1 after the second enemy city.')
+        self.assertEqual(1, len(capture_turn_four_entries), 'The aG10 fixture should produce exactly one delayed plan that reaches the b1 after the second enemy city.')
 
         enriched = capture_turn_four_entries[0]
-        self.assertEqual(9, enriched.turns, 'The feasible aG9 delayed plan should take five gather turns plus four capture turns.')
-        self.assertEqual(10, enriched.capture_entry.required_army, 'Capturing bC3, b1, bC1, and the following b1 should require ten arriving army in the raw capture table.')
-        self.assertAlmostEqual(24.2, enriched.capture_entry.econ_value, places=3, msg='The aG9 delayed multi-city enriched entry should include both +6 city bonuses and the scaled post-capture city-army bonus through the tile after bC1.')
+        self.assertEqual(9, enriched.turns, 'The feasible aG10 delayed plan should take five gather turns plus four capture turns.')
+        self.assertEqual(11, enriched.capture_entry.required_army, 'Capturing bC3, b1, bC1, and the following b1 should require eleven arriving army in the raw capture table (ten armies plus one turn-3 city growth charge).')
+        self.assertAlmostEqual(24.2, enriched.capture_entry.econ_value, places=3, msg='The aG10 delayed multi-city enriched entry should include both +6 city bonuses and the scaled post-capture city-army bonus through the tile after bC1.')
+
+    def test_lookup_generation__enemy_city_required_army_includes_half_moves_growth_charge(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and False
+        mapData = """
+|    |    |    |    |    |
+aG5  a5   b1   bC3  bG1
+|    |    |    |    |    |
+        """
+
+        map, general, enemyGeneral, flowExpanderV2, lookup_table = self._get_single_lookup_table(
+            mapData,
+            log_debug=debugMode,
+            fill_out_tiles=False,
+        )
+
+        # UnitTests/test_FlowExpansion.py::FlowExpansionUnitTests.test_shouldnt_flow_through_unconfirmed_wall_break_into_predicted_enemy_city
+        # An enemy city keeps growing while the route walks to it, so the raw
+        # capture entry must charge half the moves used to reach the city on
+        # top of its displayed army. Turn 1 (b1) has no city; the bC3 lands on
+        # turn 2 and so charges 2 // 2 = 1 extra army.
+        turn_one = lookup_table.capture_entries_by_turn[1]
+        self.assertIsNotNone(turn_one, 'The single b1 capture entry should exist.')
+        self.assertEqual(2, turn_one.required_army, 'Capturing b1 in one move should require two arriving army (1 defender + 1).')
+
+        turn_two = lookup_table.capture_entries_by_turn[2]
+        self.assertIsNotNone(turn_two, 'The b1 + bC3 capture entry should exist.')
+        self.assertEqual(
+            7,
+            turn_two.required_army,
+            'Capturing b1 and bC3 in two moves should require seven arriving army: 1+3 defenders, +2 traversal, +1 half-moves city growth charge.'
+        )
+
+        turn_three = lookup_table.capture_entries_by_turn[3]
+        self.assertIsNotNone(turn_three, 'The b1 + bC3 + bG1 capture entry should exist.')
+        self.assertEqual(
+            9,
+            turn_three.required_army,
+            'The enemy general is not a city, so only the turn-2 bC3 growth charge applies: 1+3+1 defenders, +3 traversal, +1 growth.'
+        )
 
     def test_capture_lookup_generation__neutral_capture(self):
         """Test capture lookup generation with neutral islands"""
@@ -1822,8 +1861,15 @@ aG1  a2   a5   b1   bG1
         # Should be 5 army - 1
         self.assertEqual(first_gather.gathered_army, 4, f'First gather should be from either island, got {first_gather.gathered_army}')
 
-        # Should have cumulative gathering
-        self.assertEqual(1, len(non_zero_entries))
+        # Tests/test_Expansion.py::test_should_expand_into_enemy_land_down_attack_line_not_east_neutrals
+        # The upstream stream now walks physical friendly adjacency when a node has no
+        # usable routed friendly inflow, so the a2 island (physically adjacent to the
+        # border island) contributes a cumulative gather entry at turn 1 (4 + 1) —
+        # previously the solver routing a2's army into the general's fake sink starved
+        # it out of the stream entirely.
+        self.assertEqual(2, len(non_zero_entries))
+        self.assertEqual(1, non_zero_entries[1].turns)
+        self.assertEqual(5, non_zero_entries[1].gathered_army)
         # Should be 5 army - 1
         if debugMode:
             self._render_gather_lookup_debug(gather_lookup, border_pair, friendly_contribs)
@@ -2768,12 +2814,15 @@ a2   a3   a2   a2   a2   a2   M    M    M    b2   b2   b2   b2   b2   b2   b1   
         mapData: str,
         speculative_city_coords: typing.List[typing.Tuple[int, int]] | None = None,
         discovered: bool = False,
+        undiscovered_coords: typing.List[typing.Tuple[int, int]] | None = None,
     ) -> typing.Tuple[MapBase, ArmyFlowExpanderV2, list, object, object, list]:
         """Build the real flow graph for mapData and generate the first border pair's capture lookup.
 
         @param mapData: txtmap string.
         @param speculative_city_coords: optional (x, y) tiles to mark as fog-prediction cities.
         @param discovered: when True the marked cities stay discovered (known fog memory); when False they are speculative.
+        @param undiscovered_coords: optional (x, y) non-city tiles to mark as unobserved fog (the string
+        loader marks every tile discovered, which would otherwise count as observed proof of a wall break).
         @return: (map, flowExpanderV2, target_contribs, stream_data, border_pair, capture_lookup)
         """
         map, general, enemyGeneral = self.load_map_and_generals_from_string(mapData, 250, fill_out_tiles=False)
@@ -2803,6 +2852,12 @@ a2   a3   a2   a2   a2   a2   M    M    M    b2   b2   b2   b2   b2   b2   b1   
                 city.isTempFogPrediction = True
                 city.discovered = discovered
                 city.visible = False
+        if undiscovered_coords is not None:
+            for x, y in undiscovered_coords:
+                tile = map.At(x, y)
+                tile.discovered = False
+                tile.visible = False
+                tile.lastSeen = -1
         capture_lookup = flowExpanderV2._generate_capture_lookup_table(border_pair, target_contribs, stream_data, 50)
         return map, flowExpanderV2, target_contribs, stream_data, border_pair, capture_lookup
 
@@ -2868,7 +2923,9 @@ aG2  a8   b1   b1   b1   b3   bC1  b1   bG2
         # The only enemy-side approach already inside the capture prefix is a
         # dead-end pocket with no alternate targets; the speculative city must
         # be rejected so no lookup entry reaches it, while earlier scouting /
-        # prefix captures remain.
+        # prefix captures remain. Approach tile (2,0) is marked undiscovered
+        # so the region holds no observed enemy land - no proof of a real
+        # wall break, so the approach stays unsafe.
         mapData = """
 |    |    |    |    |    |    |    |    |
 aG2  a8   b3   bC1  b1   b1   b1   bG2
@@ -2880,12 +2937,37 @@ aG2  a8   b3   bC1  b1   b1   b1   bG2
         cityPosition = self._city_stream_position(contribs, knownCity)
 
         mapSpec, flowExpanderSpec, contribsSpec, streamDataSpec, borderPairSpec, lookupSpec = self._build_capture_lookup_for_first_border_pair(
-            mapData, speculative_city_coords=[cityXY], discovered=False
+            mapData, speculative_city_coords=[cityXY], discovered=False, undiscovered_coords=[(2, 0)]
         )
         lastSpecTurn = max(entry.turns for entry in lookupSpec if entry is not None)
         self.assertLess(lastSpecTurn, cityPosition,
                         f'speculative lookup must stop before the unsafe predicted city at stream position {cityPosition}, got last turn {lastSpecTurn}')
         self.assertGreater(lastSpecTurn, 0, 'earlier scouting/prefix captures must be preserved')
+
+    def test_lookup_generation__observed_enemy_land_proves_predicted_city_approach(self):
+        # Same dead-end pocket as the rejected case, but discovered enemy
+        # land (1,1) sits in the our-side approach's connected region while
+        # the approach (2,0) itself is unobserved fog. Observed enemy land on
+        # this side of the wall is real proof of a wall break (e.g. an enemy
+        # tile seen emerging past the wall), so the lookup is allowed to
+        # reach the predicted city through it.
+        mapData = """
+|    |    |    |    |    |    |    |    |
+aG2  a8   b3   bC1  b1   b1   b1   bG2
+a1   b1
+|    |    |    |    |    |    |    |    |
+        """
+        cityXY = (3, 0)
+
+        mapSpec, flowExpanderSpec, contribsSpec, streamDataSpec, borderPairSpec, lookupSpec = self._build_capture_lookup_for_first_border_pair(
+            mapData, speculative_city_coords=[cityXY], discovered=False, undiscovered_coords=[(2, 0)]
+        )
+        specCity = mapSpec.At(*cityXY)
+        self.assertFalse(specCity.discovered)
+        cityPosition = self._city_stream_position(contribsSpec, specCity)
+        lastSpecTurn = max(entry.turns for entry in lookupSpec if entry is not None)
+        self.assertGreaterEqual(lastSpecTurn, cityPosition,
+                                f'observed enemy land proves the wall break; lookup must reach the predicted city at stream position {cityPosition}, got last turn {lastSpecTurn}')
 
     def test_lookup_generation__discovered_fog_city_capture_unchanged(self):
         # A city marked isTempFogPrediction but discovered (known fog memory)

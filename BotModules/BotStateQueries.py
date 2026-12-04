@@ -257,8 +257,11 @@ class BotStateQueries:
             else:
                 return
 
+        # Tests/test_FFA.py::FFATests.test_should_target_brutongaster_adjacent_to_general_t50:
+        # the argmax seed must match the turn-scaled is_player_aggressive bar, not the old
+        # flat 120 - a 45-factor early-game nibbler is aggressive but must still be selectable.
         bestAggro = -1
-        bestAggroFactor = 120
+        bestAggroFactor = BM.BotTimings.BotTimings.get_aggression_threshold(bot._map.turn)
         for player in bot._map.players:
             if player.dead or player.index == bot._map.player_index or player.index in bot._map.teammates or len(player.tiles) == 0:
                 continue
@@ -268,6 +271,27 @@ class BotStateQueries:
         if bestAggro != -1:
             bot.ffa_exclusive_target_lock = bestAggro
             logbook.info(f'FFA_EXCL locked p{bestAggro} ({bot._map.usernames[bestAggro]}): attacking us, aggro {bestAggroFactor}')
+            return
+
+        # Tests/test_FFA.py::FFATests.test_should_target_brutongaster_adjacent_to_general_t50 and
+        # Tests/test_FFA.py::FFATests.test_should_target_brutongaster_adjacent_to_general_t84:
+        # an enemy whose land already reaches our general is an imminent kill threat even before
+        # their aggression_factor crosses the attack threshold - expansion right up to the general
+        # IS serious aggression. Lock the closest such enemy so we fight the player actually
+        # pressing on our general instead of treating them as unattackable.
+        closestGeneralThreat = -1
+        closestGeneralThreatDistExp = 9.01
+        for player in bot._map.players:
+            if player.dead or player.index == bot._map.player_index or player.index in bot._map.teammates or len(player.tiles) == 0:
+                continue
+            for tile in player.tiles:
+                threatDistExp = bot._map.euclidDistExp(tile.x, tile.y, bot.general.x, bot.general.y)
+                if threatDistExp < closestGeneralThreatDistExp:
+                    closestGeneralThreatDistExp = threatDistExp
+                    closestGeneralThreat = player.index
+        if closestGeneralThreat != -1:
+            bot.ffa_exclusive_target_lock = closestGeneralThreat
+            bot.viewInfo.add_info_line(f'FFA_EXCL locked p{closestGeneralThreat} ({bot._map.usernames[closestGeneralThreat]}): land {closestGeneralThreatDistExp ** 0.5:.1f}t from our general')
             return
 
         clearKill = BotStateQueries.get_ffa_clear_kill_enemy_player(bot)

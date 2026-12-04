@@ -191,6 +191,132 @@ class RoundPlan(object):
         self.cumulative_econ_value: float = cumulativeValue
 
 
+# Tests/test_Expansion.py::ExpansionTests.test_should_capture_enemy_threat_adjacent_to_vacated_tile:
+# A plan that leaves one of its tiles (a vacated source or a thinly-held new
+# capture) sitting next to an enemy stack that can recapture it in a single
+# efficient move is worth less than its raw econ: the opponent gains ~2 econ
+# for 1 move, a tempo loss we spent 2+ moves to create. These helpers price
+# that exposure at -1 per efficiently-recapturable plan tile, with the plan's
+# final tile compared against its end-of-plan army instead of the flat
+# threshold so a big finishing stack is not falsely flagged vulnerable.
+def get_enemy_recapture_penalty(
+        map: MapBase,
+        planTiles: typing.AbstractSet[Tile],
+        finalTile: Tile | None,
+        finalArmyRemaining: int,
+        searchingPlayer: int) -> float:
+    """
+    Counts the enemy-recapture exposure of a round-plan option's tile set.
+
+    For each plan tile bordered by an enemy tile that is NOT itself in the
+    plan, an enemy stack of army >= 3 can recapture it in one efficient move.
+    Each affected plan tile is penalized at most once no matter how many
+    qualifying enemies border it, and each enemy stack can penalize at most
+    (army - 1) // 2 distinct plan tiles: every recapture costs the enemy ~2
+    army (one left behind on the recaptured tile plus the defender killed),
+    so a stack stops being an efficient recapturer once it would drop below 3.
+
+    finalTile/finalArmyRemaining implement the end-of-plan relaxation: the
+    plan's last tile holds the leftover army instead of ~1, so it is only
+    vulnerable when enemyArmy > finalArmyRemaining + 1. A stack that can pay
+    that defenders' price keeps chaining through the rest of the vacated
+    plan: taking the final tile leaves enemyArmy - remaining - 1 on it, which
+    supports (enemyArmy - remaining - 2) // 2 further captures, so the final
+    branch's total exposure is 1 + (enemyArmy - remaining - 2) // 2 plan
+    tiles, capped at the plan size. Each enemy stack commits to whichever
+    branch loses us more tiles - it cannot recapture the same tiles twice.
+    Pass finalTile=None to apply the uniform rule to every tile.
+    """
+    enemyThreats: typing.Dict[Tile, typing.List[Tile]] = {}
+    for planTile in planTiles:
+        for adj in planTile.movable:
+            if adj.player < 0 or adj in planTiles:
+                continue
+            if map.is_tile_on_team_with(adj, searchingPlayer):
+                continue
+            enemyThreats.setdefault(adj, []).append(planTile)
+    if not enemyThreats:
+        return 0.0
+
+    penalty = 0.0
+    penalizedTiles: typing.Set[Tile] = set()
+    finalTileConsumed = False
+    for enemy in sorted(enemyThreats.keys(), key=lambda t: t.tile_index):
+        recaptureBudget = (enemy.army - 1) // 2
+        if recaptureBudget <= 0:
+            continue
+        adjacentPlanTiles = enemyThreats[enemy]
+        nonFinalTiles = [
+            planTile
+            for planTile in sorted(adjacentPlanTiles, key=lambda t: t.tile_index)
+            if planTile is not finalTile and planTile not in penalizedTiles]
+        # Branch 1: the stack ignores the plan-final tile and recaptures
+        # adjacent ~1-army plan tiles directly, one per ~2 army spent.
+        unitsWithoutFinal = min(recaptureBudget, len(nonFinalTiles))
+        # Branch 2: the stack first pays the final tile's real defenders
+        # (remaining + 1), then its leftover chain-recaptures through the rest
+        # of the vacated plan. The final tile can only be lost once, so only
+        # the first threatening stack may take this branch.
+        unitsWithFinal = 0
+        if (finalTile is not None and finalTile in adjacentPlanTiles
+                and not finalTileConsumed
+                and enemy.army > finalArmyRemaining + 1):
+            chainTotal = 1 + (enemy.army - finalArmyRemaining - 2) // 2
+            unitsWithFinal = min(chainTotal, len(planTiles))
+        if unitsWithFinal > unitsWithoutFinal:
+            units = unitsWithFinal
+            finalTileConsumed = True
+            # One of the chain's units is the final tile itself.
+            consumedNonFinal = units - 1
+        else:
+            units = unitsWithoutFinal
+            consumedNonFinal = units
+        if units <= 0:
+            continue
+        penalty += units
+        for planTile in nonFinalTiles[:consumedNonFinal]:
+            penalizedTiles.add(planTile)
+    return penalty
+
+
+def get_tile_plan_recapture_penalty(
+        map: MapBase,
+        plan: TilePlanInterface,
+        searchingPlayer: int) -> float:
+    """
+    Convenience wrapper of get_enemy_recapture_penalty for TilePlanInterface
+    plans. Path exposes its exact end-of-plan army via Path.value.
+    GatherCapturePlan's final tile is its last move's destination and its
+    remaining army is estimated as gathered minus capture costs (the +1
+    refunds the final capture's win-by-1 margin, which stays on the tile
+    rather than being spent). Other plan types only get the uniform
+    per-tile rule.
+    """
+    finalTile: Tile | None = None
+    finalArmyRemaining = 0
+    if isinstance(plan, Path):
+        tileList = plan.tileList
+        # value <= 0 means armyRemaining was never computed (eg MoveListPath
+        # leaves it unset) - a real path cannot end with 0 army, so treat it
+        # as unknown and apply the uniform per-tile rule rather than flagging
+        # the final tile vulnerable to any enemy 2+.
+        if len(tileList) > 0 and plan.value > 0:
+            finalTile = tileList[-1]
+            finalArmyRemaining = int(plan.value)
+    elif isinstance(plan, GatherCapturePlan):
+        if plan.value_func is not None:
+            for move in reversed(plan.get_move_list()):
+                if move is not None:
+                    finalTile = move.dest
+                    break
+        if plan.approximate_capture_tiles:
+            captureCost = sum(t.army + 1 for t in plan.approximate_capture_tiles)
+            finalArmyRemaining = max(0, plan.gathered_army - captureCost + 1)
+        else:
+            finalArmyRemaining = max(0, plan.gathered_army)
+    return get_enemy_recapture_penalty(map, plan.tileSet, finalTile, finalArmyRemaining, searchingPlayer)
+
+
 def get_round_plan_with_expansion(
         map: MapBase,
         searchingPlayer: int,
@@ -319,9 +445,14 @@ def get_round_plan_with_expansion(
                         nextNode = nextNode.next
 
                     path.econValue = value
-                    return value
-                else:
-                    return path.econValue
+                # Tests/test_Expansion.py::ExpansionTests.test_should_capture_enemy_threat_adjacent_to_vacated_tile:
+                # Every round-plan option's selection value pays the
+                # enemy-recapture exposure penalty so a plan that hands the
+                # opponent an efficient 1-move recapture loses to an
+                # equally-priced safe option. path.econValue itself stays raw
+                # (options are shared/reused) - the penalty is computed fresh
+                # here on every evaluation.
+                return path.econValue - get_tile_plan_recapture_penalty(map, path, searchingPlayer)
 
             pathsCrossingTiles: typing.Dict[Tile, typing.List[Path]] = {}
 
@@ -1700,6 +1831,8 @@ def _include_leaf_moves_in_exp_plan(
         bypassLeafValueSkip: bool = False,
         logEntries: typing.List[str] | None = None
 ):
+    # These are frontier expansion leaf moves. includeForGath inputs can affect expansion/gather
+    # plan construction; this is separate from gather-tree leaf-ordering value funcs, which cannot.
     for leafMove in leafMoves:
         if (leafMove.source not in negativeTiles
                 and leafMove.dest not in negativeTiles

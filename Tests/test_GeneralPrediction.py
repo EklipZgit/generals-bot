@@ -1749,3 +1749,68 @@ class GeneralPredictionTests(TestBase):
             len(validTiles),
             60,
             f'red general candidates should be tightly bounded after the reveal, got {len(validTiles)}: {validTiles}')
+
+    def test_should_sweep_nearby_candidates_while_hunting_predicted_general(self):
+        """
+        Live FFA turn 435 (replay LlIE91n-v, bot p0 Human.exe): the a252 spear at
+        (2,4) is hunting p7's PREDICTED general @1,8 while the real general sits at
+        (0,3) - an unchecked fog candidate two moves from the spear. The
+        prediction-first hunt walked the spear right past that edge pocket live
+        (and then back up to @1,16) without spending the one extra move it would
+        take to flip (1,3)/(0,3). With only ~14 valid candidates and no death
+        clock running, the hunt must sweep nearby unchecked candidates first -
+        the spear should step 2,4->2,3->1,3 and capture the real general at (0,3).
+        """
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_sweep_nearby_candidates_while_hunting_predicted_general___LlIE91n-v---0--435.txtmap'
+        # Replay ground truth aligned to bot-view coordinates (28x33 main-diagonal
+        # transpose view); verified against all bot-visible cells in the fog snapshot.
+        trueMapFile = 'GameContinuationEntries/should_sweep_nearby_candidates_while_hunting_predicted_general___LlIE91n-v---0--435.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 435, fill_out_tiles=True)
+        # entzug is player 7 (h); her real general hG202 sits at fog tile (0,3).
+        hGeneral = map.generals[7]
+        self.assertIsNotNone(hGeneral)
+        self.assertTrue(hGeneral.isGeneral)
+        self.assertEqual(7, enemyGeneral.player)
+        self.assertEqual((0, 3), (hGeneral.x, hGeneral.y))
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=435)
+        # serialized island_ids orphan fog tiles and crash island rebuild; the standard
+        # fresh island build from map init reproduces them fine (see sibling tests).
+        rawMap.resume_data.pop('island_ids', None)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 435
+        # simHost.queue_player_moves_str(general.player, '2,4->2,3->2,4->2,5->2,6->2,7->1,7->1,8->1,7->2,7->2,6->2,5->2,4->3,4->4,4->5,4->6,4->7,4->8,4->9,4->9,5->9,6->9,7->8,7->8,8->7,8')  # replay line for Human.exe
+        simHost.queue_player_moves_str(6, '26,21->27,21->28,21  30,27->29,27->29,26->29,25->29,24->29,23->29,22->29,21->28,21->28,20->28,19->28,18  none  28,18->28,17->27,17->27,16->26,16->26,15->26,14->27,14->28,14->28,15->28,14->28,13')  # replay moves: al.Ghazali
+        simHost.queue_player_moves_str(7, '4,5->4,6->3,6z  none  none  3,6->2,6  none  none  none  4,6->3,6->2,6  none  none  none  0,8->0,7->0,6->0,5->0,4->0,3  none  5,1->5,2->5,3->5,4  6,0->6,1->6,2->5,2')  # replay moves: entzug
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        placedMoves: list[typing.Tuple[int, int, int, int]] = []
+        botHost = simHost.bot_hosts[general.player]
+        originalPlaceMoveFunc = botHost.place_move_func
+
+        def recordPlacedMove(source, dest, move_half=False):
+            placedMoves.append((source.x, source.y, dest.x, dest.y))
+            originalPlaceMoveFunc(source, dest, move_half)
+
+        botHost.place_move_func = recordPlacedMove
+
+        # proof: the spear checks the left-edge pocket before chasing @1,8 -
+        # 2,4->1,4->1,3 reveals hG at (0,3) and the capture lands ~t437, while
+        # live play ran 2,4->2,5->2,6->...->1,8 and found nothing for 7+ turns.
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=8)
+
+        self.assertGreater(len(placedMoves), 2, 'bot must keep producing hunt moves')
+        first = placedMoves[0]
+        # the first move of the resumed turn must push INTO the left-edge pocket,
+        # not retreat toward (2,5)+ the way the prediction-only hunt did live
+        self.assertIn(
+            (first[2], first[3]), {(2, 3), (1, 4), (1, 3)},
+            f'first hunt move {first} must probe the adjacent unchecked edge candidates, not chase distant @1,8')
+        # the real general must be found and taken - the whole point of the sweep
+        self.assertOwned(general.player, hGeneral)
+        self.assertNoFriendliesKilled(map, general)

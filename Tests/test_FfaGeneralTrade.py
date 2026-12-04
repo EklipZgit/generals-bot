@@ -641,6 +641,10 @@ class FfaGeneralTradeTests(TestBase):
         tracker.emergenceLocationMap[2].raw[tB.tile_index] = 7.0
         tracker.initial_expansion_tile_counts[1] = 11
         tracker.initial_expansion_tile_counts[2] = 22
+        tracker.initial_expansion_tile_count_turns[1] = 101
+        tracker.initial_expansion_tile_count_turns[2] = 202
+        tracker.large_first_emergence_weighted_players.add(1)
+        tracker.large_first_emergence_weighted_turns[1] = 144
         liveMap.players[1].aggression_factor = 11.5
         liveMap.players[2].aggression_factor = 22.5
         tracker.player_launch_timings[1] = 33
@@ -671,6 +675,12 @@ class FfaGeneralTradeTests(TestBase):
         self.assertEqual(4.0, tracker.emergenceLocationMap[2].raw[tA.tile_index])
         self.assertEqual(22, tracker.initial_expansion_tile_counts[1])
         self.assertEqual(11, tracker.initial_expansion_tile_counts[2])
+        self.assertEqual(202, tracker.initial_expansion_tile_count_turns[1])
+        self.assertEqual(101, tracker.initial_expansion_tile_count_turns[2])
+        self.assertNotIn(1, tracker.large_first_emergence_weighted_players)
+        self.assertIn(2, tracker.large_first_emergence_weighted_players)
+        self.assertNotIn(1, tracker.large_first_emergence_weighted_turns)
+        self.assertEqual(144, tracker.large_first_emergence_weighted_turns[2])
 
         # behavioral identity stays with the real player
         self.assertEqual(11.5, liveMap.players[1].aggression_factor)

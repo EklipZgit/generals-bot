@@ -6,8 +6,13 @@ import logbook
 
 import DebugHelper
 import Utils
-from ArmyTracker import EMERGENCE_PATH_CONSISTENCY_FLOOR
-from MapMatrix import MapMatrixSet
+from Algorithms.LoopDetector import LoopDetector, LoopScoreResult
+from ArmyTracker import (
+    EMERGENCE_PATH_CONSISTENCY_FLOOR,
+    GENERAL_PREDICTION_FAIR_ED_FLOOR_FRACTION,
+    GENERAL_PREDICTION_GATE_FLOOR_FRACTION,
+    spawn_fairness_prediction_value)
+from MapMatrix import MapMatrixSet, MapMatrixInterface
 from Path import Path
 from Sim.TextMapLoader import TextMapLoader
 from FfaGeneralPlacement import FfaGeneralPlacement
@@ -74,8 +79,21 @@ class BotRendering:
     @staticmethod
     def render_general_prediction_weights_in_view_info(bot: EklipZBot) -> None:
         """
-        Render the spawn-fairness weight (bottom left, 'sf') and emergence locality bonus (top right, 'ed') of every
-        undiscovered candidate tile for the enemy general prediction, gated by their info_render flags.
+        Render the enemy general prediction evidence on the enemy's remaining
+        candidate tiles only (nothing renders for tiles that are not valid
+        general positions):
+
+        - bottom left 'sfN.N': spawn fairness weight, gated by
+          info_render_general_prediction_spawn_fairness_weights
+        - top right 'edBNN': emergence distance bonus (the distance-sum
+          component of the emergence locality contribution), gated by
+          info_render_general_prediction_emergence_locality_weights
+        - above bottom right 'sNN': the score the prediction actually selects
+          on - clip(fairEd - 0.85*maxFairEd) * clip(gate - 0.2*maxGate), the
+          same product as get_predicted_target_player_general_location's
+          gated pick, when its prerequisites hold; otherwise the additive
+          composite (fairness contribution + gated emergence locality - the
+          pick's connected-spread BFS term is not replicated here).
 
         @param bot: the bot whose viewInfo receives the text.
         """
@@ -85,13 +103,35 @@ class BotRendering:
         if enemyPlayer == -1:
             return
 
+        validRaw = bot.armyTracker.valid_general_positions_by_player[enemyPlayer].raw
+        weightsRaw = bot.armyTracker.spawn_fairness_weights_by_player[enemyPlayer].raw
+
+        # prep_view_info_for_render can run twice per turn (bot make_move and
+        # the sim viewer frame) with no clear_for_next_turn between them, and
+        # tiles can leave the candidate set (or even pathable_tiles, e.g. a
+        # fog tile resolving to a mountain) between populates - strip our own
+        # labels anywhere they exist so eliminated candidates never keep
+        # showing stale prediction text.
+        for tile in bot._map.tiles_by_index:
+            tileIndex = tile.tile_index
+            staleText = bot.viewInfo.bottomLeftGridText.raw[tileIndex]
+            if staleText is not None and staleText.startswith('sf'):
+                bot.viewInfo.bottomLeftGridText.raw[tileIndex] = None
+            staleText = bot.viewInfo.topRightGridText.raw[tileIndex]
+            if staleText is not None and staleText.startswith('ed'):
+                bot.viewInfo.topRightGridText.raw[tileIndex] = None
+            staleText = bot.viewInfo.bottomMidRightGridText.raw[tileIndex]
+            if staleText is not None and staleText.startswith('s'):
+                bot.viewInfo.bottomMidRightGridText.raw[tileIndex] = None
+
         if bot.info_render_general_prediction_spawn_fairness_weights and bot.armyTracker.spawn_fairness_active:
-            weightsRaw = bot.armyTracker.spawn_fairness_weights_by_player[enemyPlayer].raw
             for tile in bot._map.pathable_tiles:
-                if tile.discovered or tile.isCity:
+                if tile.discovered or tile.isCity or not validRaw[tile.tile_index]:
                     continue
                 bot.viewInfo.bottomLeftGridText.raw[tile.tile_index] = f'sf{weightsRaw[tile.tile_index]:.1f}'
 
+        bonusMatrix: MapMatrixInterface[float] | None = None
+        penaltyMatrix: MapMatrixInterface[float] | None = None
         if (
                 bot.info_render_general_prediction_emergence_locality_weights
                 and bot.targetPlayer != -1
@@ -101,11 +141,10 @@ class BotRendering:
             bonusMatrix = bot.armyTracker.build_emergence_distance_bonus_matrix(
                 bot.targetPlayer,
                 expectedGeneralDistance)
-            # Tests/test_GeneralPrediction.py::GeneralPredictionTests.test_should_infer_bottom_right_spawn_from_emergence_direction - render the gated net emergence-locality contribution (locality x path-consistency gate), matching get_predicted_target_player_general_location.
+            # Tests/test_GeneralPrediction.py::GeneralPredictionTests.test_should_infer_bottom_right_spawn_from_emergence_direction - path-consistency source weights gate emergence locality, matching get_predicted_target_player_general_location.
             sourceWeights = bot.armyTracker.build_emergence_path_source_weights(
                 bot.targetPlayer,
                 bot.win_condition_analyzer.city_contestation_history)
-            penaltyMatrix = None
             if len(sourceWeights) > 0:
                 distanceToOurGeneral = bot._map.get_distance_matrix_including_obstacles(bot.general)
                 penaltyMatrix = bot.armyTracker.build_emergence_path_consistency_penalty_matrix(
@@ -114,18 +153,53 @@ class BotRendering:
                     distanceToOurGeneral,
                     expectedGeneralDistance)
             for tile in bot._map.pathable_tiles:
-                if tile.discovered or tile.isCity:
+                if tile.discovered or tile.isCity or not validRaw[tile.tile_index]:
                     continue
-                tileIndex = tile.tile_index
-                netValue = (
-                    bot.armyTracker.emergenceLocationMap[bot.targetPlayer][tile] * 10
-                    + bonusMatrix.raw[tileIndex])
-                if penaltyMatrix is not None:
-                    netValue *= max(
-                        EMERGENCE_PATH_CONSISTENCY_FLOOR,
-                        1.0 - penaltyMatrix.raw[tileIndex])
-                if netValue > 0.5:
-                    bot.viewInfo.topRightGridText.raw[tileIndex] = f'ed{netValue:.0f}'
+                bot.viewInfo.topRightGridText.raw[tile.tile_index] = f'edB{bonusMatrix.raw[tile.tile_index]:.0f}'
+
+        # Collect the pick inputs per valid candidate in one pass (turn maxima
+        # are unknown until every candidate is scored), then render the score
+        # the pick selects on - the fairEd x gate product when the gated
+        # formula's prerequisites hold, else the additive composite.
+        tileScores: typing.List[typing.Tuple[Tile, float, float, float]] = []
+        maxFairEd = 0.0
+        maxGate = 0.0
+        # Same neutral-1.0 handling as the pick: weights are always 1.0 when
+        # inactive, so the contribution would be a uniform +20 per tile -
+        # scaled to zero here to match the pick's additive composite.
+        sfPredictionFactor = 1.0 if bot.armyTracker.spawn_fairness_active else 0.0
+        for tile in bot._map.pathable_tiles:
+            if tile.discovered or tile.isCity or not validRaw[tile.tile_index]:
+                continue
+            tileIndex = tile.tile_index
+            bonus = bonusMatrix.raw[tileIndex] if bonusMatrix is not None else 0.0
+            penalty = penaltyMatrix.raw[tileIndex] if penaltyMatrix is not None else 0.0
+            fairEd = bonus * (weightsRaw[tileIndex] ** 3)
+            gateValue = max(EMERGENCE_PATH_CONSISTENCY_FLOOR, 1.0 - penalty)
+            netValue = bot.armyTracker.emergenceLocationMap[enemyPlayer][tile] * 10 + bonus
+            if netValue != 0 and penaltyMatrix is not None:
+                netValue *= gateValue
+            composite = (
+                spawn_fairness_prediction_value(weightsRaw[tileIndex])
+                * sfPredictionFactor
+                + netValue)
+            tileScores.append((tile, fairEd, gateValue, composite))
+            maxFairEd = max(maxFairEd, fairEd)
+            maxGate = max(maxGate, gateValue)
+
+        gatedReady = (
+            bot.armyTracker.spawn_fairness_active
+            and bonusMatrix is not None
+            and penaltyMatrix is not None
+            and maxFairEd > 0)
+        for tile, fairEd, gateValue, composite in tileScores:
+            if gatedReady:
+                score = (
+                    max(0.0, fairEd - GENERAL_PREDICTION_FAIR_ED_FLOOR_FRACTION * maxFairEd)
+                    * max(0.0, gateValue - GENERAL_PREDICTION_GATE_FLOOR_FRACTION * maxGate))
+            else:
+                score = composite
+            bot.viewInfo.bottomMidRightGridText.raw[tile.tile_index] = f's{score:.0f}'
 
     @staticmethod
     def populate_predicted_general_targets(viewInfo: ViewInfo, map: MapBase, placement: FfaGeneralPlacement) -> None:
@@ -256,7 +330,13 @@ class BotRendering:
 
         if bot.info_render_centrality_distances:
             for tile in map.get_all_tiles():
-                viewInfo.bottomLeftGridText[tile] = f'cen{bot.board_analysis.defense_centrality_sums[tile]}'
+                # 1000000 is the MapMatrix sentinel stamped on every tile that was never scored
+                # as a central-defense candidate, and 250 is the pre-calc initVal (see
+                # BotCentralDefense.calculate_central_defense_point / BoardAnalyzer init) - anything
+                # over 200 is noise on a board this size, so don't print it at all.
+                centralityScore = bot.board_analysis.defense_centrality_sums[tile]
+                if centralityScore <= 200:
+                    viewInfo.bottomLeftGridText[tile] = f'cen{centralityScore:.0f}'
 
         if bot.info_render_pathway_distances:
             for tile in map.get_all_tiles():
@@ -335,6 +415,36 @@ class BotRendering:
             seenRaw = bot.armyTracker.seen_tiles_by_player[bot.targetPlayer].raw
             for tile in map.tiles_by_index:
                 viewInfo.midRightGridText.raw[tile.tile_index] = f'+' if seenRaw[tile.tile_index] else '-'
+
+        # Tests/test_CityAnalyzer.py: the existing add_city_score_to_view_info render only fires inside the
+        # city-capture flow while info_render_city_priority_debug_info is on, so neutral cities normally show
+        # nothing. Under the always-on city-stats flag, every scored neutral city gets its main score
+        # ('n{weighted value}', bottom left, same position the priority render uses) plus the loop
+        # exploitability analysis ('l{score}x{distFactor}', bottom mid left) written per turn.
+        if bot.info_render_neutral_city_scores:
+            for cityTile, cityScore in bot.cityAnalyzer.city_scores.items():
+                neutValue = cityScore.get_weighted_neutral_value(log=False)
+                viewInfo.bottomLeftGridText[cityTile] = f'n{neutValue:.2f}'.rstrip('0').rstrip('.') if neutValue < 10 else f'n{neutValue:.0f}'
+                viewInfo.bottomMidRightGridText[cityTile] = f'l{cityScore.loop_exploitability}'
+                viewInfo.bottomMidLeftGridText[cityTile] = f'x{cityScore.loop_exploitability_factor:.1f}'
+            for cityTile, cityScore in bot.cityAnalyzer.enemy_city_scores.items():
+                enemyValue = cityScore.get_weighted_enemy_capture_value(log=False)
+                viewInfo.bottomLeftGridText[cityTile] = f'e{enemyValue:.2f}'.rstrip('0').rstrip('.') if enemyValue < 10 else f'e{enemyValue:.0f}'
+                viewInfo.bottomMidRightGridText[cityTile] = f'l{cityScore.loop_exploitability}'
+                viewInfo.bottomMidLeftGridText[cityTile] = f'x{cityScore.loop_exploitability_factor:.1f}'
+
+        # Tests/test_FlowAnalyzer.py: FlowAnalyzer min/max overlay. Rendered
+        # last so it wins any slot contention while explicitly enabled.
+        if bot.info_render_flow_analysis and bot.flow_analyzer is not None:
+            flowMatrix = bot.flow_analyzer.tile_analysis_matrix
+            for tile in map.tiles_by_index:
+                entry = flowMatrix.raw[tile.tile_index]
+                if entry is None:
+                    continue
+                viewInfo.topRightGridText.raw[tile.tile_index] = f'm{entry.min_extra_gather_moves_needed}-{entry.max_extra_gather_moves}'
+                viewInfo.midRightGridText.raw[tile.tile_index] = f'a{entry.min_extra_gather_army}-{entry.max_extra_gather_army}'
+                viewInfo.bottomRightGridText.raw[tile.tile_index] = f'c{entry.min_extra_capture_points}-{entry.max_extra_capture_points}'
+                viewInfo.bottomMidLeftGridText.raw[tile.tile_index] = f'd{entry.depth_reached}'
 
     @staticmethod
     def render_flow_expand_in_view_info(bot: EklipZBot, dontLogOpts: bool = False):
@@ -421,7 +531,11 @@ class BotRendering:
                             for tile in island.tile_set:
                                 vi.add_targeted_tile(tile, TargetStyle.RED, radiusReduction=-5)
         if not bot.info_render_tile_islands:
-            expander.island_builder.add_tile_islands_to_view_info(vi, printIslandInfoLines=False, renderIslandNames=True, renderIslandColors=False)
+            # renderIslandNames=False in main game logs: island ids/names are
+            # superseded by the general-prediction overlay. Flow-expand debug
+            # viewInfos and tile-island test classes call
+            # add_tile_islands_to_view_info directly with names enabled.
+            expander.island_builder.add_tile_islands_to_view_info(vi, printIslandInfoLines=False, renderIslandNames=False, renderIslandColors=False)
 
     @staticmethod
     def mark_tile(bot: EklipZBot, tile, alpha=100):
@@ -517,6 +631,119 @@ class BotRendering:
             scoreVal = score.get_weighted_neutral_value()
             viewInfo.bottomLeftGridText[tile] = f'n{f"{scoreVal:.2f}".strip("0")}'
 
+    # Crossing loop paths (contiguous crossing tile sets) each get their own target color so
+    # the two sides of an abusable loop read as distinct fronts in the debug render.
+    LOOP_PATH_TARGET_STYLES: typing.List[TargetStyle] = [
+        TargetStyle.GOLD,
+        TargetStyle.TEAL,
+        TargetStyle.ORANGE,
+        TargetStyle.PURPLE,
+        TargetStyle.YELLOW,
+        TargetStyle.BLUE,
+        TargetStyle.WHITE,
+        TargetStyle.GREEN,
+    ]
+
+    LOOP_BAND_COLOR_SHIFTS: typing.Tuple[typing.Tuple[int, int, int], ...] = (
+        (0, 0, 0),
+        (30, -30, 30),
+        (-30, 30, -30),
+        (30, 30, -30),
+        (-30, -30, 30),
+        (30, -30, -30),
+        (-30, 30, 30),
+    )
+    """Per-analysis pink offsets applied to P_PINK so each city's loop band draws as a
+    noticeably different color when several analyses land on the same turn."""
+
+    @staticmethod
+    def render_city_loop_analysis(bot: EklipZBot, city: Tile | None = None):
+        """
+        Drains CityAnalyzer.new_loop_analyses - the positive loop-exploitability analyses that were
+        freshly computed this turn (cache misses since the last pathability invalidation).
+
+        Renders, per contributing band:
+        - pink-family target circles over every tile in the rubber-band cycle - each successive
+          analysis gets a +-30 RGB-shifted variant of P_PINK and a 2px smaller radius so multiple
+          cities' bands on the same turn are distinguishable
+        - each contiguous crossing tile set targeted in its own TargetStyle color
+        - CD## (crossing depth) text on each crossing tile, top-right position
+
+        By default only two analyses get tile marks per turn: the fresh analysis for the neutral
+        city closest to our general, and the fresh analysis for the enemy city closest to our
+        general (whose exploitability is measured against the predicted enemy general). Every
+        fresh analysis still emits its info line (it is the decision record). Pass `city` to
+        render that specific city's cached analysis instead (debug use: the bands are pulled
+        from the loop caches so an older analysis can be drawn on demand).
+
+        The tile marks are gated on bot.info_render_neutral_city_scores (the always-on city stat
+        flag). Enemy-city analyses get their own info line variant.
+        Tests: Tests/test_CityAnalyzer.py::test_should_not_take_contested_neutral_city_on_enemy_frontline.
+        """
+        freshAnalyses = bot.cityAnalyzer.new_loop_analyses
+        bot.cityAnalyzer.new_loop_analyses = []
+
+        for analysisCity, result in freshAnalyses:
+            factor = LoopDetector.compute_exploitability_factor(result.score)
+            if analysisCity in bot.cityAnalyzer.enemy_city_scores:
+                bot.viewInfo.add_info_line(
+                    f'loop exploitability {result.score} (x{factor:.2f}) on ENEMY {str(analysisCity)} - city is loop-abusable for whoever holds it')
+            else:
+                bot.viewInfo.add_info_line(
+                    f'loop exploitability {result.score} (x{factor:.2f} dist factor) on {str(analysisCity)} - treating city as further from our general')
+
+        renderAnalyses: typing.List[typing.Tuple[Tile, LoopScoreResult]] = []
+        if city is not None:
+            result = bot.cityAnalyzer._loop_analysis_cache.get(city)
+            if result is None:
+                result = bot.cityAnalyzer._enemy_loop_analysis_cache.get(city)
+            if result is not None:
+                renderAnalyses.append((city, result))
+                if all(analysisCity is not city for analysisCity, _ in freshAnalyses):
+                    factor = LoopDetector.compute_exploitability_factor(result.score)
+                    bot.viewInfo.add_info_line(
+                        f'loop exploitability {result.score} (x{factor:.2f}) on {str(city)} - explicit debug render')
+        elif len(freshAnalyses) > 0:
+            # by default only the closest fresh analyses draw marks: the neutral city nearest our
+            # general (loop risk to us) AND the enemy city nearest our general (its loop info is
+            # computed against the predicted enemy general - how abusable it is for them to hold).
+            neutralAnalyses = [
+                entry for entry in freshAnalyses
+                if entry[0] not in bot.cityAnalyzer.enemy_city_scores]
+            if len(neutralAnalyses) > 0:
+                renderAnalyses.append(
+                    min(neutralAnalyses, key=lambda entry: bot._map.get_distance_between(entry[0], bot.general)))
+            enemyAnalyses = [
+                entry for entry in freshAnalyses
+                if entry[0] in bot.cityAnalyzer.enemy_city_scores]
+            if len(enemyAnalyses) > 0:
+                renderAnalyses.append(
+                    min(enemyAnalyses, key=lambda entry: bot._map.get_distance_between(entry[0], bot.general)))
+
+        if not bot.info_render_neutral_city_scores or len(renderAnalyses) == 0:
+            return
+
+        styleIndex = 0
+        bandSetIndex = 0
+        for analysisCity, result in renderAnalyses:
+            shift = BotRendering.LOOP_BAND_COLOR_SHIFTS[bandSetIndex % len(BotRendering.LOOP_BAND_COLOR_SHIFTS)]
+            bandColor = (
+                min(255, max(0, Colors.P_PINK[0] + shift[0])),
+                min(255, max(0, Colors.P_PINK[1] + shift[1])),
+                min(255, max(0, Colors.P_PINK[2] + shift[2])))
+            bandRadiusReduction = 4 + bandSetIndex * 2
+            bandSetIndex += 1
+
+            for bandAnalysis in result.bands:
+                for bandTile in bandAnalysis.band.tiles:
+                    bot.viewInfo.add_targeted_tile(bandTile, bandColor, radiusReduction=bandRadiusReduction)
+                for crossingPath in (bandAnalysis.path_a, bandAnalysis.path_b):
+                    targetStyle = BotRendering.LOOP_PATH_TARGET_STYLES[styleIndex % len(BotRendering.LOOP_PATH_TARGET_STYLES)]
+                    styleIndex += 1
+                    for crossingTile, crossingDepth in crossingPath:
+                        bot.viewInfo.add_targeted_tile(crossingTile, targetStyle, radiusReduction=2)
+                        bot.viewInfo.topRightGridText[crossingTile] = f'CD{crossingDepth:02d}'
+
     @staticmethod
     def render_intercept_plan(bot: EklipZBot, plan, colorIndex: int = 0):
         targetStyle = TargetStyle(((colorIndex + 1) % 9) + 1)
@@ -564,6 +791,7 @@ class BotRendering:
         data.append(f'bot_count_failed_quick_attacks={bot.countFailedQuickAttacks}')
         data.append(f'bot_count_failed_high_depth_attacks={bot.countFailedHighDepthAttacks}')
         data.append(f'bot_last_target_attack_turn={bot.lastTargetAttackTurn}')
+
         data.append(f'bot_force_far_gathers={bot.force_far_gathers}')
         data.append(f'bot_force_far_gathers_turns={bot.force_far_gathers_turns}')
         data.append(f'bot_force_far_gathers_sleep_turns={bot.force_far_gathers_sleep_turns}')
@@ -587,6 +815,10 @@ class BotRendering:
         data.append(f'bot_cur_path={str(bot.curPath)}')
         if bot.last_move is not None:
             data.append(f'bot_last_move={BotSerialization.convert_move_to_string(bot.last_move)}')
+        # UnitTests/test_GatherLeafMoveTracking.py::test_last_leaf_gather_move_survives_txtmap_round_trip:
+        # branch continuation is behavior-affecting cross-turn state, so it must round-trip through txtmap.
+        if bot.last_leaf_gather_move is not None:
+            data.append(f'bot_last_leaf_gather_move={BotSerialization.convert_move_to_string(bot.last_leaf_gather_move)}')
         # Tests/test_AllIn.py resume support: persist the committed stealth/WRP route so a txtmap
         # dumped mid-all-in reloads into the same committed state (restored by
         # BotStealthAllIn.load_committed_route_from_resume_data). str(Path) only contains the
@@ -614,6 +846,11 @@ class BotRendering:
                     for idx, army in stealthState.committed_route_army_snapshot.items()))
             data.append(f'bot_stealth_all_in_generation={bot.stealth_all_in_generation}')
         data.append(f'bot_stealth_cannot_kill_counter={bot.stealth_all_in_cannot_kill_counter}')
+
+        # ECONOMY_README.md 'Efficiency cutoff': persist last round's gather-efficiency
+        # floor so continuation tests restore the same bar (FlowAnalyzer.efficiency_cutoff).
+        if bot.flow_analyzer is not None:
+            data.append(f'bot_flow_gather_efficiency_cutoff={bot.flow_analyzer.efficiency_cutoff}')
 
         # Tests/test_FFA.py::FFATests.test_should_nonstop_all_in_weaker_player_when_three_left
         # persist the latched FFA endgame retaliation target and direct-kill history across
@@ -665,7 +902,26 @@ class BotRendering:
             # UnitTests/test_SpawnFairness.py::SpawnFairnessTests.test_serialization_round_trip_and_missing_matrix_rebuild - persist negative weights so resumed games retain hard eliminations.
             data.append(f'{char}SpawnFairness={BotSerialization.convert_float_map_matrix_to_string(bot, bot.armyTracker.spawn_fairness_weights_by_player[player.index])}')
             data.append(f'{char}ValidGeneralPos={BotSerialization.convert_bool_map_matrix_to_string(bot, bot.armyTracker.valid_general_positions_by_player[player.index])}')
+            # Soft-elimination bookkeeping must round-trip: the disabled flag
+            # is the termination guarantee across resumes, and the tile set
+            # keeps restore/debug state consistent.
+            data.append(f'{char}SoftGenElim={BotSerialization.convert_tile_set_to_string(bot, bot.armyTracker.soft_eliminated_general_tiles_by_player[player.index])}')
+            data.append(f'{char}SoftGenElimDisabled={1 if player.index in bot.armyTracker.general_soft_elimination_disabled else 0}')
             data.append(f'{char}TilesEverOwned={BotSerialization.convert_tile_set_to_string(bot, bot.armyTracker.tiles_ever_owned_by_player[player.index])}')
+            # Initial pre-city expansion evidence must round-trip: it is the hard
+            # geometric bound used to eliminate isolated spawn pockets on the first
+            # large emergence. Tests: Tests/test_ArmyTracker.py::ArmyTrackerTests.test_should_weight_large_first_emergence_toward_expansion_center
+            data.append(f'{char}InitialExpansionTileCount={bot.armyTracker.initial_expansion_tile_counts[player.index]}')
+            data.append(f'{char}InitialExpansionTileCountTurn={bot.armyTracker.initial_expansion_tile_count_turns[player.index]}')
+            # UnitTests/test_ArmyTrackerEmergence.py::First25SpawnEliminationTests - first-25 combat
+            # losses are accumulated over many turns and must survive a pre-turn-50 resume unchanged.
+            data.append(f'{char}First25AnnihilatedArmy={bot.armyTracker.first25_annihilated_army_by_player[player.index]}')
+            # Tests/test_ArmyTracker.py::ArmyTrackerTests.test_should_weight_large_first_emergence_toward_expansion_center:
+            # after a resume the serialized emergence matrix alone is not enough; the
+            # tracker must still know the tile-count interior flood already ran so
+            # re-limiting the first emergence cannot re-anchor it beside the army.
+            data.append(f'{char}LargeFirstEmergenceWeighted={1 if player.index in bot.armyTracker.large_first_emergence_weighted_players else 0}')
+            data.append(f'{char}LargeFirstEmergenceWeightedTurn={bot.armyTracker.large_first_emergence_weighted_turns.get(player.index, 0)}')
             data.append(f'{char}UneliminatedEmergences={BotSerialization.convert_tile_int_dict_to_string(bot, bot.armyTracker.uneliminated_emergence_events[player.index])}')
             data.append(f'{char}UneliminatedEmergenceCityPerfectInfo={BotSerialization.convert_tile_set_to_string(bot, bot.armyTracker.uneliminated_emergence_event_city_perfect_info[player.index])}')
             data.append(f'{char}UnrecapturedEmergences={BotSerialization.convert_tile_set_to_string(bot, bot.armyTracker.unrecaptured_emergence_events[player.index])}')
@@ -697,6 +953,7 @@ class BotRendering:
         # Tests: UnitTests/test_FfaGeneralPlacement.py,
         # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_roundtrip_ffa_predicted_general_positions
         data.append(f'FFAPredictedGeneralPositions={BotSerialization.convert_general_positions_to_string(bot)}')
+        data.append(f'First25AnnihilatedArmyLastTurn={bot.armyTracker.first25_annihilated_army_last_turn}')
         data.append(f'TempFogTiles={BotSerialization.convert_tile_set_to_string(bot, tempSet)}')
         data.append(f'DiscoveredNeutral={BotSerialization.convert_tile_set_to_string(bot, neutDiscSet)}')
         data.append(f'DefensiveSpanningTree={BotSerialization.convert_tile_set_to_string(bot, bot.defensive_spanning_tree)}')

@@ -1,4 +1,5 @@
 import copy
+import random
 import typing
 from dataclasses import dataclass
 from enum import Enum
@@ -184,6 +185,7 @@ class FfaEndgamePlacedMove(object):
     destPreOwner: int
     destIsCity: bool
     moveHalf: bool
+    sourceArmy: int = 0
 
 
 @dataclass(slots=True)
@@ -2285,16 +2287,29 @@ class FFATests(TestBase):
         self.assertEqual('all_in_weaker', first.reason, 'ahead of p5 but behind p5+p6 -> weaker-player all-in')
         self.assertEqual(5, first.targetPlayer, 'must target pink sjpsjpsjp (p5), not Squid p6')
         self.assertEqual((3, 16), first.predictedGeneral, 'must keep the fog p5 general prediction at (3,16)')
-        self.assertEqual(
-            (3, 16), first.routeDest,
-            'the committed all-in route must hunt the predicted p5 general, not the nearest pink tile')
+        # The forward fallback no longer commits bot.curPath - it re-plans from the
+        # fresh board each turn so fog reveals cannot replay a stale hunt route. The
+        # "hunt the predicted general, not the nearest pink tile" property is pinned
+        # at the move level instead: every move must step toward (or hold ground
+        # against) that turn's prediction, and the run must keep closing on it.
+        self.assertIsNotNone(first.moveDest, 'first production decision must dispatch a move')
+        self.assertIsNotNone(first.moveSource)
+
+        def manhattanToPrediction(obs: FfaEndgameDetailedObservation, xy: tuple[int, int]) -> int:
+            return abs(xy[0] - obs.predictedGeneral[0]) + abs(xy[1] - obs.predictedGeneral[1])
+
+        self.assertLessEqual(
+            manhattanToPrediction(first, first.moveDest),
+            manhattanToPrediction(first, first.moveSource) + 1,
+            'first move must step toward the predicted p5 general, not nibble the closest pink tile')
         for obs in ordered:
             self.assertEqual('ALL_IN', obs.mode, f't{obs.turn}: mode must stay ALL_IN while p5 lives')
             self.assertEqual(5, obs.targetPlayer, f't{obs.turn}: target must stay pink p5')
-            if obs.routeDest is not None:
-                self.assertEqual(
-                    (3, 16), obs.routeDest,
-                    f't{obs.turn}: every committed attack route must stay pinned to the predicted p5 general')
+            if obs.predictedGeneral is not None and obs.moveDest is not None and obs.moveSource is not None:
+                self.assertLessEqual(
+                    manhattanToPrediction(obs, obs.moveDest),
+                    manhattanToPrediction(obs, obs.moveSource) + 1,
+                    f't{obs.turn}: all-in move {obs.moveSource}->{obs.moveDest} walked away from the predicted p5 general {obs.predictedGeneral}')
             self.assertNotEqual(
                 6, obs.moveDestPreOwner,
                 f't{obs.turn}: forced p5 all-in must not capture non-target p6 tile at {obs.moveDest}')
@@ -2410,4 +2425,520 @@ class FFATests(TestBase):
                 for obs in ordered[:2]),
             'the nearby city stack must block the 6,4->5,4->5,3->4,3 kill path at 5,3')
         self.assertIsNone(winner)
+        self.assertNoFriendliesKilled(map, general)
+
+    def test_should_ffa_all_in_throw_big_stack_at_predicted_gen_fast(self):
+        """
+        Live FFA turn 407 (replay LlIE91n-v, bot p0 Human.exe): the a251 stack's hunt
+        curPath is one move from finishing its march at (4,5), three tiles from the
+        predicted p7 general (3,6). The forced losing all-in must keep throwing that
+        big stack at the general hunt every turn - constant kill pressure so the
+        enemy never gets setup turns for a flank - instead of abandoning it for a
+        25-turn caravan launched from the 15,14 city garrison whose route only
+        "wins" by absorbing the parked stack near the end.
+        """
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_ffa_all_in_throw_big_stack_at_predicted_gen_fast___LlIE91n-v---0--407.txtmap'
+        # Replay ground truth aligned to bot-view coordinates (28x33 main-diagonal
+        # transpose view); verified against all bot-visible cells in the fog snapshot.
+        trueMapFile = 'GameContinuationEntries/should_ffa_all_in_throw_big_stack_at_predicted_gen_fast___LlIE91n-v---0--407.truemap.txtmap'
+
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 407, fill_out_tiles=True)
+        # entzug is player 7 (h); bot_target_player=7 makes her the helper's enemy pick.
+        hGeneral = map.generals[7]
+        self.assertIsNotNone(hGeneral)
+        self.assertTrue(hGeneral.isGeneral)
+        self.assertEqual(7, enemyGeneral.player)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=407)
+        # serialized island_ids orphan fog tiles and crash island rebuild; the standard
+        # fresh island build from map init reproduces them fine (see sibling tests).
+        rawMap.resume_data.pop('island_ids', None)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        simHost.queue_player_moves_str(6, '17,17->18,17->19,17->19,16->19,17->20,17->20,18->21,18->22,18->22,17->23,17->24,17->24,16->25,16->26,16->26,17->26,16->27,16  none  27,16->26,16->26,17->27,17->27,18->26,18->26,19->26,20->25,20->26,20->26,21->27,21->28,21')
+        simHost.queue_player_moves_str(7, 'none  4,15->4,16->5,16->6,16->7,16  none  none  none  none  none  6,0->6,1->6,2->5,2->5,3->5,4->5,5  9,0->9,1->8,1->7,1  none  7,1->7,2->7,3->7,4->6,4->5,4  none  5,4->5,5->4,5->4,6->3,6z')
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        placedMoves: list[FfaEndgamePlacedMove] = []
+        curPathByTurn: dict[int, object] = {}
+        p7AliveByMove: list[bool] = []
+        botHost = simHost.bot_hosts[general.player]
+        originalPlaceMoveFunc = botHost.place_move_func
+
+        def recordPlacedMove(source: Tile, dest: Tile, move_half: bool = False) -> None:
+            placedMoves.append(FfaEndgamePlacedMove(
+                sourceX=source.x, sourceY=source.y,
+                destX=dest.x, destY=dest.y,
+                destPreOwner=dest.player, destIsCity=dest.isCity, moveHalf=move_half,
+                sourceArmy=source.army))
+            p7AliveByMove.append(hGeneral.player == 7)
+            originalPlaceMoveFunc(source, dest, move_half)
+
+        botHost.place_move_func = recordPlacedMove
+
+        def watchCurPath() -> None:
+            curPathByTurn[simHost.sim.turn] = bot.curPath
+
+        simHost.run_between_turns(watchCurPath)
+
+        # proof: the ~251 stack dives the predicted-gen pocket and pushes through to the
+        # real general at 0,3: 5,5->4,5->4,6->3,6->2,6->2,5->2,4->2,3->1,3->0,3 (9 moves).
+        # p7's replay line walks a ~40 stack into the same pocket so the capture lands
+        # on a reinforced general; the fog-view fallback only needs the same first dives.
+        # simHost.queue_player_moves_str(general.player, '5,5->4,5->4,6->3,6->2,6->2,5->2,4->2,3->1,3->0,3')
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=20)
+
+        # the imported txtmap records last_move 5,5->4,5 as already submitted, so the
+        # sim's first decision is live turn 408's: the big stack must keep hunting
+        # (a fresh dive step from the stack's neighborhood), never a rear caravan.
+        self.assertGreater(len(placedMoves), 1, 'bot must keep producing attack moves')
+        caravanSources = {(15, 14), (15, 13), (15, 12), (15, 11), (15, 10), (21, 14), (21, 13), (20, 13)}
+        for mv, p7Alive in zip(placedMoves, p7AliveByMove):
+            if not p7Alive:
+                break
+            self.assertNotIn(
+                (mv.sourceX, mv.sourceY), caravanSources,
+                f'{(mv.sourceX,mv.sourceY)}->{(mv.destX,mv.destY)} re-rooted the attack to a rear caravan while p7 still lives')
+        first = placedMoves[0]
+        self.assertIn(
+            (first.sourceX, first.sourceY), {(5, 5), (4, 5), (4, 6), (3, 6), (3, 5)},
+            f'first move {(first.sourceX,first.sourceY)}->{(first.destX,first.destY)} abandoned the big stack beside the predicted general')
+        # the forward fallback must never commit a Path - committed plans replay stale
+        # tiles after the prediction moves
+        for turn, path in curPathByTurn.items():
+            self.assertIsNone(path, f't{turn}: fallback must not commit bot.curPath')
+        self.assertNoFriendliesKilled(map, general)
+        # the user's doctrine is relentless pressure: while p7 lives the spear itself
+        # (the only >=150 stack on the board) must keep moving on nearly every turn.
+        # The prediction root wanders under fog (the real general is at 0,3 while the
+        # model chases 1,16 by t419), so a fixed-window kill is not deterministic -
+        # the pinned behavior is that the big stack never stands down or re-roots.
+        bigStackMoves = sum(1 for mv, alive in zip(placedMoves, p7AliveByMove) if alive and mv.sourceArmy >= 150)
+        totalWhileP7Alive = sum(1 for alive in p7AliveByMove if alive)
+        self.assertGreaterEqual(
+            bigStackMoves, max(1, int(totalWhileP7Alive * 0.8)),
+            f'spear stood down: only {bigStackMoves}/{totalWhileP7Alive} moves came from the >=150 stack; '
+            f'the hunt must keep pressing with its mass every turn')
+        # and the pressure must be pointed at the pocket: most spear moves must land
+        # on or beside target/prediction territory (x<=7 half of the map by t408+).
+        pocketMoves = sum(
+            1 for mv, alive in zip(placedMoves, p7AliveByMove)
+            if alive and mv.sourceArmy >= 150 and mv.destX <= 8)
+        self.assertGreaterEqual(
+            pocketMoves, int(bigStackMoves * 0.6),
+            f'spear drifting off-hunt: only {pocketMoves}/{bigStackMoves} big-stack moves stayed in the p7 pocket')
+
+    def test_should_ffa_all_in_finish_rally_kill_instead_of_overgathering(self):
+        """
+        Live FFA turn 560 (replay LlIE91n-v, bot p0 Human.exe): the a226 spear at
+        (13,6) has a committed 16-turn dive to entzug's KNOWN general (0,3, ~46
+        visible defense + <=~50 fog, so ~200 arriving army is for-sure lethal). The
+        all-in gather must let that rally finish - not keep re-rooting to the
+        15,14/21,14 caravans each turn and ballooning toward ~600 overkill while
+        the enemy consolidates.
+        """
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_ffa_all_in_finish_rally_kill_instead_of_overgathering___LlIE91n-v---0--560.txtmap'
+        # Replay ground truth aligned to bot-view coordinates (28x33 main-diagonal
+        # transpose view); verified against all bot-visible cells in the fog snapshot.
+        trueMapFile = 'GameContinuationEntries/should_ffa_all_in_finish_rally_kill_instead_of_overgathering___LlIE91n-v---0--560.truemap.txtmap'
+
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 560, fill_out_tiles=True)
+        # entzug is player 7 (h); her known general hG4D at 0,3 is the dive target.
+        hGeneral = map.generals[7]
+        self.assertIsNotNone(hGeneral)
+        self.assertTrue(hGeneral.isGeneral)
+        self.assertEqual(7, enemyGeneral.player)
+        self.assertEqual((0, 3), (hGeneral.x, hGeneral.y))
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=560)
+        # serialized island_ids orphan fog tiles and crash island rebuild; the standard
+        # fresh island build from map init reproduces them fine (see sibling tests).
+        rawMap.resume_data.pop('island_ids', None)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        simHost.queue_player_moves_str(6, '25,14->26,14->26,13->26,12->27,12->27,11->28,11')
+        simHost.queue_player_moves_str(7, '2,5->2,4->3,4  3,8->3,7->3,6->4,6->4,5->4,4  5,7->5,6->5,5->5,4  6,6->5,6->5,5->5,4  7,5->7,4  7,2->7,3->7,4->6,4->5,4->4,4->3,4->2,4->1,4->0,4->0,3  6,1->6,2->7,2->7,3->7,4->8,4  9,0->10,0')
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        placedMoves: list[FfaEndgamePlacedMove] = []
+        p7AliveByMove: list[bool] = []
+        botHost = simHost.bot_hosts[general.player]
+        originalPlaceMoveFunc = botHost.place_move_func
+
+        def recordPlacedMove(source: Tile, dest: Tile, move_half: bool = False) -> None:
+            placedMoves.append(FfaEndgamePlacedMove(
+                sourceX=source.x, sourceY=source.y,
+                destX=dest.x, destY=dest.y,
+                destPreOwner=dest.player, destIsCity=dest.isCity, moveHalf=move_half,
+                sourceArmy=source.army))
+            p7AliveByMove.append(hGeneral.player == 7)
+            originalPlaceMoveFunc(source, dest, move_half)
+
+        botHost.place_move_func = recordPlacedMove
+
+        # proof: the committed dive finishes the rally straight down the corridor,
+        # 13,6->13,5->12,5->12,4->11,4->10,4->9,4->8,4->7,4->6,4->5,4->4,4->3,4->3,3
+        # ->2,3->1,3->0,3 - 16 moves; p7's replay reinforcement reaches the general
+        # first (~50-60 standing) but ~200 arriving is still for-sure lethal.
+        # simHost.queue_player_moves_str(general.player, '13,6->13,5->12,5->12,4->11,4->10,4->9,4->8,4->7,4->6,4->5,4->4,4->3,4->3,3->2,3->1,3->0,3')
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=20)
+
+        # the spear must finish the rally - while p7 lives, no move may be a caravan
+        # re-root from the 15,14/21,14 rear tiles that live-play kept substituting
+        # for the dive (post-kill re-targeting may legitimately use them again).
+        caravanSources = {(15, 14), (15, 13), (15, 12), (15, 11), (15, 10), (21, 14), (21, 13), (20, 13)}
+        for mv, p7Alive in zip(placedMoves, p7AliveByMove):
+            if not p7Alive:
+                break
+            self.assertNotIn(
+                (mv.sourceX, mv.sourceY), caravanSources,
+                f'{(mv.sourceX,mv.sourceY)}->{(mv.destX,mv.destY)} re-rooted the attack to a rear caravan instead of finishing the committed rally')
+        self.assertNoFriendliesKilled(map, general)
+        self.assertOwned(general.player, hGeneral)
+
+    def test_should_not_commit_hunt_curpath_into_cleared_gen_area(self):
+        """
+        Live FFA turn 470 (replay LlIE91n-v, bot p0 Human.exe): the serialized hunt
+        curPath [5,16->4,16->3,16->2,16->1,16] targets predicted general (1,16), but
+        the next fog reveal clears that whole strip and the prediction moves to
+        (0,5). The forward-hunt fallback must return a move and let it run - never
+        commit bot.curPath - so the very next decision re-plans against the fresh
+        prediction instead of replaying the stale dive into cleared land.
+        """
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_commit_hunt_curpath_into_cleared_gen_area___LlIE91n-v---0--470.txtmap'
+        # Replay ground truth aligned to bot-view coordinates (28x33 main-diagonal
+        # transpose view); verified against all bot-visible cells in the fog snapshot.
+        trueMapFile = 'GameContinuationEntries/should_not_commit_hunt_curpath_into_cleared_gen_area___LlIE91n-v---0--470.truemap.txtmap'
+
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 470, fill_out_tiles=True)
+        # entzug is player 7 (h); bot_target_player=7 makes her the helper's enemy pick.
+        hGeneral = map.generals[7]
+        self.assertIsNotNone(hGeneral)
+        self.assertTrue(hGeneral.isGeneral)
+        self.assertEqual(7, enemyGeneral.player)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=470)
+        # serialized island_ids orphan fog tiles and crash island rebuild; the standard
+        # fresh island build from map init reproduces them fine (see sibling tests).
+        rawMap.resume_data.pop('island_ids', None)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        simHost.queue_player_moves_str(6, '25,16->26,16->27,16->28,16->29,16->29,17->29,18->30,18->31,18  none  none  28,18->28,17->28,18->29,18->30,18->31,18->30,18->29,18->28,18->28,17  30,27->30,26->31,26->32,26->32,25->32,24->31,24->30,24->29,24->29,23->30,23->30,22')
+        simHost.queue_player_moves_str(7, '5,4->4,4->3,4->2,4->2,5->2,6->2,7  none  none  3,7->2,7->1,7->1,8->2,8->3,8->3,7->3,6->2,6->2,5->2,4->2,3  none  none  2,3->3,3->4,3->5,3->5,4->6,4  none  none  none  11,0->10,0')
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+        # the imported bot_cur_path is the stale committed hunt; the forward fallback
+        # is what must never re-create one - start it empty exactly like a fresh plan.
+        bot.curPath = None
+
+        placedMoves: list[FfaEndgamePlacedMove] = []
+        curPathByTurn: dict[int, object] = {}
+        botHost = simHost.bot_hosts[general.player]
+        originalPlaceMoveFunc = botHost.place_move_func
+
+        def recordPlacedMove(source: Tile, dest: Tile, move_half: bool = False) -> None:
+            placedMoves.append(FfaEndgamePlacedMove(
+                sourceX=source.x, sourceY=source.y,
+                destX=dest.x, destY=dest.y,
+                destPreOwner=dest.player, destIsCity=dest.isCity, moveHalf=move_half))
+            originalPlaceMoveFunc(source, dest, move_half)
+
+        botHost.place_move_func = recordPlacedMove
+
+        def watchCurPath() -> None:
+            curPathByTurn[simHost.sim.turn] = bot.curPath
+
+        simHost.run_between_turns(watchCurPath)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=6)
+
+        self.assertGreater(len(placedMoves), 0, 'cleared curPath must still produce a hunt move')
+        # the forward fallback must never commit a Path on any observed turn - a
+        # committed Path is what replayed the stale 1,16 dive after the prediction moved
+        for turn, path in curPathByTurn.items():
+            self.assertIsNone(path, f't{turn}: fallback must not commit bot.curPath')
+        # once the strip clears, no move may continue the dead-end dive toward (1,16)
+        for mv in placedMoves:
+            self.assertFalse(
+                mv.destX == 1 and mv.destY == 16,
+                'the fresh plan must not replay the stale tail into the cleared corner (1,16)')
+            self.assertFalse(
+                mv.sourceX == 3 and mv.sourceY == 16 and mv.destX == 2 and mv.destY == 16,
+                'the fresh plan must not keep diving the cleared strip 3,16->2,16')
+        self.assertNoFriendliesKilled(map, general)
+
+    def test_should_target_brutongaster_adjacent_to_general_t84(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_target_brutongaster_adjacent_to_general_t84___ernkEWSZs---0--84.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_target_brutongaster_adjacent_to_general_t84___ernkEWSZs---0--84.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 84, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=84)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 84
+        # simHost.queue_player_moves_str(general.player, '23,4->23,5->23,6->23,7->23,6->23,5->24,5  28,7->28,8->28,9->28,10->27,10->26,10->25,10->25,11  28,7->27,7  24,5->23,5  27,7->28,7  22,10->23,10  24,5->23,5  23,10->23,9  23,5->23,6  23,9->23,8  23,6->23,7  23,8->23,7->24,7->25,7')  # replay line for Human.exe
+        simHost.queue_player_moves_str(1, '4,18->3,18  1,16->0,16  0,15->0,14->0,13->0,12  none  none  none  3,14->3,13->3,12  2,10->2,11->2,12  1,10->2,10->2,11->2,12->2,13  3,18->3,17->4,17->4,16->4,15  7,17->6,17->5,17->4,17->4,16->4,15')  # replay moves: GoldenBear
+        simHost.queue_player_moves_str(2, '21,2->22,2->22,3->23,3->23,4->23,5  none  none  25,0->25,1->25,2->24,2->23,2->23,3->23,4->23,5  none  none  none  none  none  21,0->21,1->20,1->20,2->21,2->22,2->22,3')  # replay moves: brutongaster
+        simHost.queue_player_moves_str(3, '8,23->7,23->6,23->5,23->4,23->4,22  none  4,22->4,23  6,23->6,22->6,21->6,20->5,20  4,23->5,23->6,23->7,23->8,23->9,23->10,23->11,23->12,23->12,22->12,21->12,20->12,19->13,19->13,18')  # replay moves: anoniiiii
+        simHost.queue_player_moves_str(4, '28,21->28,20  24,23->25,23->25,22->25,21->25,20->25,19->24,19->23,19->22,19->21,19->20,19->19,19->18,19')  # replay moves: lilianzxn
+        simHost.queue_player_moves_str(5, '2,12->2,13->2,14  none  2,14->2,15  none  2,15->2,16  none  none  none  7,8->6,8->6,9  none  none  6,11->5,11z  none  5,11->4,11  none  none  7,8->6,8->6,9->6,10->6,11->5,11->4,11->3,11')  # replay moves: shen_zijie
+        simHost.queue_player_moves_str(6, 'none  none  14,21->15,21->16,21->17,21->18,21->19,21->19,22->20,22->21,22->22,22->23,22->24,22->24,23->24,22->23,22->22,22->21,22->20,22->19,22->18,22->17,22->17,21->16,21->15,21')  # replay moves: youeruwe
+        simHost.queue_player_moves_str(7, '18,13->19,13->20,13  22,13->22,14  none  none  20,14->20,13->21,13->21,14->22,14  none  22,14->21,14->21,13->20,13->20,12->20,13->21,13  none  none  none  none  none  none  21,13->20,13->19,13')  # replay moves: mekdmewd
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        # brutongaster is player 'c' = index 2. Record the exclusive FFA target lock
+        # and the combat target in effect when the bot picks its first move.
+        observedFirstDecision = False
+        firstDecisionLock = -1
+        firstDecisionTarget = -1
+
+        def watchFirstDecision() -> None:
+            nonlocal observedFirstDecision, firstDecisionLock, firstDecisionTarget
+            if observedFirstDecision:
+                return
+            observedFirstDecision = True
+            firstDecisionLock = bot.ffa_exclusive_target_lock
+            firstDecisionTarget = bot.targetPlayer
+
+        simHost.run_between_turns(watchFirstDecision)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=5)
+        self.assertTrue(observedFirstDecision, 'bot never produced a first move decision')
+        self.assertEqual(2, firstDecisionLock, 'brutongaster (p2/c) must be the exclusive FFA target - his land sits adjacent to our general')
+        self.assertEqual(2, firstDecisionTarget, 'brutongaster (p2/c) must be the combat target')
+        self.assertNoFriendliesKilled(map, general)
+
+    def test_should_target_brutongaster_adjacent_to_general_t50(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_target_brutongaster_adjacent_to_general_t50___ernkEWSZs---0--50.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_target_brutongaster_adjacent_to_general_t50___ernkEWSZs---0--50.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 50, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=50)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 50
+        # simHost.queue_player_moves_str(general.player, '22,10->23,10->23,9->23,8->24,8->24,7->25,7->25,6->26,6->27,6->27,7  27,9->28,9  28,10->28,9  27,7->28,7  28,9->28,8->28,7  29,7->28,7  none  none  none  none  none  none  none  none  28,7->27,7')  # replay line for Human.exe
+        simHost.queue_player_moves_str(1, 'none  4,15->4,16->4,17->3,17->2,17->2,18->1,18->1,19  none  none  4,15->3,15->2,15->2,16->3,16->4,16->4,17->5,17->6,17  none  6,17->7,17  none  7,17->6,17->6,16->6,17->6,18')  # replay moves: GoldenBear
+        simHost.queue_player_moves_str(2, '25,0->25,1->24,1  none  29,3->29,2->28,2  none  29,5->29,4->28,4->28,3->27,3->27,2  28,2->27,2->26,2->26,1->26,0->25,0->25,1->24,1->24,2->25,2->25,3->24,3->23,3->23,2->23,1')  # replay moves: brutongaster
+        simHost.queue_player_moves_str(3, '5,22->5,21->5,20->4,20  7,21->7,20->6,20->5,20->4,20->3,20->2,20->1,20  2,23->2,24  0,24->0,23->1,23->1,22->2,22->2,21->3,21  6,21->5,21->4,21  6,22->5,22->4,22  3,23->4,23->5,23->5,24->6,24')  # replay moves: anoniiiii
+        simHost.queue_player_moves_str(4, '24,23->24,22->24,21->24,20->23,20->22,20->22,19->22,18->22,17->22,16  23,24->24,24->25,24->25,23->24,23->23,23->23,22->22,22->21,22->20,22->19,22->18,22->17,22->17,23->18,23->19,23->20,23')  # replay moves: lilianzxn
+        simHost.queue_player_moves_str(5, 'none  none  none  7,8->6,8->5,8->5,7->5,6->5,7->5,8->6,8->6,9->7,9->8,9->8,10->8,11->8,12->7,12->6,12->5,12->4,12->3,12  none  none  3,12->2,12->1,12')  # replay moves: shen_zijie
+        simHost.queue_player_moves_str(6, 'none  none  none  16,19->16,20->16,21  none  17,23->17,22->16,22->16,21->15,21->14,21  12,20->11,20->11,21  none  none  none  11,21->12,21->13,21->14,21  none  none  none  10,23->11,23->12,23->12,22')  # replay moves: youeruwe
+        simHost.queue_player_moves_str(7, '20,12->20,11->21,11  none  19,12->19,11->18,11->18,10->18,9->18,8  16,12->17,12->17,11->17,10->17,9->18,9->19,9  15,16->16,16->16,17  none  16,17->15,17->15,16->15,15  none  none  none  15,15->16,15->16,14')  # replay moves: mekdmewd
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        # brutongaster is player 'c' = index 2. Record the exclusive FFA target lock
+        # and the combat target in effect when the bot picks its first move.
+        observedFirstDecision = False
+        firstDecisionLock = -1
+        firstDecisionTarget = -1
+
+        def watchFirstDecision() -> None:
+            nonlocal observedFirstDecision, firstDecisionLock, firstDecisionTarget
+            if observedFirstDecision:
+                return
+            observedFirstDecision = True
+            firstDecisionLock = bot.ffa_exclusive_target_lock
+            firstDecisionTarget = bot.targetPlayer
+
+        simHost.run_between_turns(watchFirstDecision)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=5)
+        self.assertTrue(observedFirstDecision, 'bot never produced a first move decision')
+        self.assertEqual(2, firstDecisionLock, 'brutongaster (p2/c) must be the exclusive FFA target - he is expanding directly toward our general')
+        self.assertEqual(2, firstDecisionTarget, 'brutongaster (p2/c) must be the combat target')
+        self.assertNoFriendliesKilled(map, general)
+
+    def test_TargetBorderingPlayerOverRemoteFogPlayer(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/TargetBorderingPlayerOverRemoteFogPlayer___xWQU8BpAX---1--149.txtmap'
+        trueMapFile = 'GameContinuationEntries/TargetBorderingPlayerOverRemoteFogPlayer___xWQU8BpAX---1--149.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 149, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=149)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 149
+        simHost.queue_player_moves_str(0, '17,6->17,7->16,7->15,7->15,8->16,8->17,8->17,9->16,9->15,9->14,9->13,9->13,8  16,10->16,9->15,9->14,9->14,10->13,10->13,9->13,8  none  13,8->12,8->11,8->10,8->10,7->10,6')  # replay moves: guanner
+        # simHost.queue_player_moves_str(general.player, '21,19->21,20->21,21->21,22->20,22->20,23->21,23  23,25->22,25  21,23->21,24  15,13->14,13  16,13->16,14  26,25->27,25  17,17->16,17  20,17->20,18  28,23->28,22  29,24->29,23->29,22->28,22->28,21->28,20->27,20->27,19->27,18->28,18->28,17->28,16')  # replay line for Human.exe
+        simHost.queue_player_moves_str(2, '30,2->30,3->30,4->30,5->30,6  31,5->31,6->31,7->31,8->30,8->29,8->29,7  30,6->30,7->29,7->28,7->27,7->26,7->26,8->25,8->24,8->24,9->23,9->23,8->23,7->23,6->23,5->23,4')  # replay moves: syndicate
+        simHost.queue_player_moves_str(3, '11,24->12,24->12,25->13,25->14,25->14,24->15,24->16,24  none  none  none  none  none  5,19->5,20->5,21->4,21->4,20->4,19->3,19->3,20->3,21->3,22->4,22->4,23->4,24->4,25')  # replay moves: skinner2
+        simHost.queue_player_moves_str(4, 'none  none  none  none  0,8->0,7->0,6->0,5->0,4->1,4->1,3->0,3->0,2->1,2->1,1->0,1->0,0->1,0->2,0->3,0->4,0->4,1->4,2->5,2->6,2')  # replay moves: Zhj
+        simHost.queue_player_moves_str(5, '11,23->12,23->13,23->14,23->14,24  none  none  none  19,25->18,25->17,25->16,25->16,24  none  19,24->18,24->17,24->16,24  none  none  16,24->15,24  19,22->18,22->17,22->16,22->16,23->16,24->15,24->14,24')  # replay moves: syyovo
+        simHost.queue_player_moves_str(7, '12,3->11,3->11,4->10,4  none  10,4->10,5->10,6->10,7->10,8  none  none  21,2->20,2->19,2->18,2->17,2->16,2  none  10,8->11,8->12,8')  # replay moves: 78901
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+
+        observedFirstDecision = False
+        firstDecisionTarget = -1
+        lastTarget = -1
+
+        def watchDecisions() -> None:
+            nonlocal observedFirstDecision, firstDecisionTarget, lastTarget
+            if not observedFirstDecision:
+                observedFirstDecision = True
+                firstDecisionTarget = bot.targetPlayer
+            lastTarget = bot.targetPlayer
+
+        simHost.run_between_turns(watchDecisions)
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=5)
+        # proof: live replay xWQU8BpAX turn 149 serialized bot_target_player=0 (guanner),
+        # whose predicted general sat at (16,9) behind a huge screen of undiscovered
+        # tiles, while syyovo (p5) directly bordered our land right next to our second
+        # city and our general. The correct target is syyovo.
+        self.assertTrue(observedFirstDecision, 'bot never produced a first move decision')
+        self.assertEqual(5, firstDecisionTarget,
+            'syyovo (p5) directly borders our land next to our second city and our general; '
+            'guanner (p0) sits half a screen away behind undiscovered land and must not be targeted')
+        self.assertEqual(5, lastTarget, 'the bot must stay on the bordering player across the replay window')
+        self.assertNoFriendliesKilled(map, general)
+
+    def test_should_not_split_unsplit_rejoin_thrash_on_defense_reserve(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_split_unsplit_rejoin_thrash_on_defense_reserve___xWQU8BpAX---1--419.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_split_unsplit_rejoin_thrash_on_defense_reserve___xWQU8BpAX---1--419.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 419, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=419)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 35 turns after turn 419
+        simHost.queue_player_moves_str(0, '16,5->16,6->15,6->14,6->14,7->14,8->13,8->13,9->12,9->12,8->12,7->11,7->11,6->10,6->10,5->9,5->8,5->7,5->7,4->7,3->7,2->7,1->8,1->9,1->10,1->10,2->9,2->8,2->8,1->7,1->6,1->6,2->6,3->6,4->5,4->4,4')  # replay moves: guanner
+        # simHost.queue_player_moves_str(general.player, '25,25->26,25->25,25z->26,25->26,24->27,24z->26,24->26,23->26,22z->26,21  26,11->27,11->28,11->29,11  26,21->26,22  28,24->27,24  27,25->27,24->26,24  29,11->29,10->29,9->29,8->29,7  26,24->26,23  none  29,23->30,23  none  26,22->25,22  none  16,12->17,12  26,23->26,22z  25,22->26,22->26,21  24,7->24,6  22,11->23,11  17,12->18,12->18,13->18,14')  # replay line for Human.exe
+        simHost.queue_player_moves_str(2, 'none  none  none  none  none  none  none  none  none  none  none  none  none  none  none  none  none  none  30,6->30,5->30,6->29,6->29,7->30,7->30,6  none  none  27,2->28,2  28,0->28,1->28,2->29,2->30,2  31,1->31,2->31,3->30,3  29,3->30,3')  # replay moves: syndicate
+        simHost.queue_player_moves_str(3, '7,23->6,23->5,23->5,24->5,25  none  none  none  none  none  none  none  none  17,21->17,22->17,23->17,24->17,25->16,25  none  none  none  none  none  16,25->16,24->16,23->16,22->16,21->15,21  none  none  none  none  none  10,24->11,24->12,24->13,24')  # replay moves: skinner2
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=30)
+        self.assertNoFriendliesKilled(map, general)
+
+        # Repro of Human.exe-ffa-2026-11-17_04-39-45---xWQU8BpAX turn 419.
+        # Live play produced the split/unsplit/rejoin thrash chain captured in
+        # the commented replay line above: a synthetic split on a move that was
+        # merging onto our own general (need-1 block), a same-tile rejoin the
+        # very next turn, another need-2 split two turns later whose outbound
+        # half beelined straight back onto the garrison, a third split, and a
+        # cyclic gather that dragged the outbound half off its mission.
+        # BotDefense.apply_threat_blocking_split_hint_to_move now refuses to
+        # manufacture half-moves the selecting planner did not itself
+        # calculate (mission target required, >=8 army reservation floor, no
+        # city/general split destinations), suppresses moves that would drain
+        # a committed garrison, and releases outbound tracking on
+        # mission-complete; blocking_tile_info reservations >=8 also feed the
+        # offense negatives so unrelated planners stop sourcing held tiles.
+        # The invariant the user asked for: not a single duplicate
+        # (source,dest) move in the next 30 turns - a repeat means a stack was
+        # sent somewhere, dragged back or split, and re-sent, which is exactly
+        # the thrash this test exists to prevent.
+        seenMoves: dict[tuple[int, int, int, int], int] = {}
+        duplicates: list[str] = []
+        for turnIdx, appliedMove in enumerate(simHost.sim.players[general.player].move_history):
+            if appliedMove is None:
+                continue
+            moveKey = (appliedMove.source.x, appliedMove.source.y, appliedMove.dest.x, appliedMove.dest.y)
+            if moveKey in seenMoves:
+                duplicates.append(
+                    f'{appliedMove.source}->{appliedMove.dest} played again on turn {419 + turnIdx} '
+                    f'(first played turn {419 + seenMoves[moveKey]})')
+            else:
+                seenMoves[moveKey] = turnIdx
+        self.assertEqual(
+            [],
+            duplicates,
+            'duplicate (source,dest) moves in the 30-turn window indicate split/unsplit/rejoin thrash')
+
+    def test_should_kill_charles_iii_open_general_t80(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        # Tests/test_FFA.py::FFATests.test_should_kill_charles_iii_open_general_t80
+        # the WRP solve produces two equal-cost routes here (22,7->22,6->21,6 vs
+        # 22,7->21,7->21,6 - both all-our-territory); which one commits depends on
+        # tile.movable iteration order, which map.load shuffles per-process unless
+        # DO_NOT_RANDOMIZE is set before map loading, plus FfaGeneralPlacement's
+        # random.choice placements. The 22,6 variant collides with CharlesIII's
+        # scripted transit stack and stalls the kill; pin both so this test
+        # measures the incident behavior, not the shuffle.
+        prevDoNotRandomize = MapBase.DO_NOT_RANDOMIZE
+        self.addCleanup(setattr, MapBase, 'DO_NOT_RANDOMIZE', prevDoNotRandomize)
+        MapBase.DO_NOT_RANDOMIZE = True
+        prevRandomState = random.getstate()
+        self.addCleanup(random.setstate, prevRandomState)
+        random.seed(80)
+        mapFile = 'GameContinuationEntries/should_kill_charles_iii_open_general_t80___cOmoLJnJP---1--80.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_kill_charles_iii_open_general_t80___cOmoLJnJP---1--80.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 80, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=80)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 80
+        simHost.queue_player_moves_str(0, '7,2->6,2->6,3->7,3->7,4->7,5->8,5->8,6->8,7  none  none  none  none  none  7,2->7,3->7,4->7,5->7,6  7,2->7,3  none  7,2->7,3  none  none  none  2,1->2,2  3,1->3,2')  # replay moves: YezzzOnYou
+        # simHost.queue_player_moves_str(general.player, '20,10->19,10  22,9->21,9->21,10->21,11->20,11->19,11->18,11->18,12  21,9->22,9  18,12->18,13->18,14->18,15->19,15->19,16->19,17->19,18->19,17->19,16->19,15->18,15  21,6->21,7  22,11->22,10->21,10  20,11->21,11->21,10')  # replay line for Human.exe
+        simHost.queue_player_moves_str(4, '8,22->8,23->8,24->9,24  6,24->6,23->6,22->7,22->7,21->7,20  none  none  7,20->8,20->8,19->8,18->8,17->8,16->7,16->6,16->5,16->4,16->3,16->3,15->4,15->5,15->5,14->6,14')  # replay moves: egykth
+        simHost.queue_player_moves_str(5, '27,23->27,22->26,22->25,22->24,22->23,22->23,21->23,20->23,19->22,19->21,19->20,19->19,19->18,19->17,19->16,19->15,19->15,20->16,20->17,20->17,21->16,21->15,21->15,20->15,19->16,19')  # replay moves: Davidazullo2525
+        simHost.queue_player_moves_str(6, 'none  5,12->6,12->7,12->8,12->8,11->8,10->8,9->8,8->8,7->8,6->8,5->7,5->7,4->8,4->8,3->7,3  none  12,15->11,15->11,14->10,14->10,13->9,13->10,13  none  16,15->16,14')  # replay moves: 01272617
+        simHost.queue_player_moves_str(7, 'none  22,3->22,4->22,5->22,6->22,7->22,8  none  22,8->22,9  none  17,2->17,3->16,3->16,4->16,5->17,5->17,6->18,6->18,7  none  18,7->19,7->20,7->21,7->21,8->21,9')  # replay moves: CharlesIII
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        # Tests/test_FFA.py::FFATests.test_should_kill_charles_iii_open_general_t80
+        # cOmoLJnJP turn 80: targetPlayer was already CharlesIII (7), his approx general
+        # sat at ~16,3 (real: 17,2, hG18) with his h15 stack marched out of play down our
+        # east border. Live play never committed a kill: the stealth-hunt pregate priced
+        # his invading stacks as defenders (32 < 36.8) and rejected, then CurPath
+        # exploration dragged the 37-stack south into pink while CharlesIII's own general
+        # stack walked 17,2->...->21,9 and killed us. A clear kill must be taken: assert
+        # the hunt commits immediately and CharlesIII dies before his counter lands.
+        observedFirstDecision = False
+        firstDecisionTarget = -1
+        firstCommitTurn = -1
+        observedStates = []
+
+        def observeTargetAndKill() -> None:
+            nonlocal observedFirstDecision, firstDecisionTarget, firstCommitTurn
+            if not observedFirstDecision:
+                observedFirstDecision = True
+                firstDecisionTarget = bot.targetPlayer
+            if (firstCommitTurn == -1
+                    and bot.stealth_all_in is not None
+                    and bot.stealth_all_in.committed_route is not None):
+                firstCommitTurn = simHost.sim.turn
+            observedStates.append((simHost.sim.turn, simHost.sim.players[7].dead))
+
+        simHost.run_between_turns(observeTargetAndKill)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=20)
+        self.assertTrue(observedFirstDecision, 'bot never produced a first move decision')
+        self.assertEqual(7, firstDecisionTarget, 'CharlesIII (p7/h) must remain the combat target - his exposed general is a clear kill')
+        self.assertNotEqual(-1, firstCommitTurn, 'a clear kill must commit the stealth hunt dive, not leave the stack wandering')
+        self.assertLessEqual(firstCommitTurn, 82, 'the clear kill commits at t80 - committing only at t85+ let his counterattack land in live play')
+        self.assertTrue(simHost.sim.players[7].dead, 'CharlesIII must be dead - his open general is a clear kill we always take')
         self.assertNoFriendliesKilled(map, general)

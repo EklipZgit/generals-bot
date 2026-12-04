@@ -3003,6 +3003,8 @@ class BotCombatOps:
 
                     if gcp is not None:
                         if move_closest_value_func is not None:
+                            # Legacy value_func only reorders leaves inside the fixed gather forest;
+                            # it does not change gather-plan membership or economic valuation.
                             gcp.value_func = move_closest_value_func
                         move = gcp.get_first_move()
                         bot.gatherNodes = gcp.root_nodes

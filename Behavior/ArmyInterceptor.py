@@ -20,6 +20,7 @@ from Behavior.ArmyInterceptionModels import (
     InterceptCollisionResult,
     InterceptPointTileInfo,
     InterceptionOptionInfo,
+    MIN_BLOCK_RESERVE_ARMY,
     ThreatBlockInfo,
     ThreatValueInfo,
 )
@@ -127,7 +128,79 @@ class ArmyInterceptor(object):
                 otherThreatsBlockingTiles,
                 includeNonMiddlestPositiveDepthFallback=True)
 
+        if len(interception.intercept_options) == 0:
+            # Tests/test_Defense.py::DefenseTests.test_should_not_split_intercept_army_and_should_retake_cities:
+            # when the threat's projected route diverges from our stack's corridor, the normal
+            # 'moving away from the threat' search-direction prune makes our big stacks unreachable
+            # as intercept sources and the plan returns zero options - the defense gather then owns
+            # the stack and pulls it backward or donates doomed garrisons forward while real
+            # same-turn collisions on the enemy's own path (e.g. 5,7->5,6..5,2 vs a row-2 route)
+            # are never even enumerated. As a last resort, retry with the direction prune relaxed:
+            # it only ADDS candidate paths, and the honest collision evaluation still decides
+            # whether each catch is real - strictly better than handing moves to the gather.
+            logbook.warning(f'No intercept options found, retrying with relaxed intercept search direction for divergent threat routes')
+            interception.intercept_options = self._get_intercept_plan_options(
+                interception,
+                turnsLeftInCycle,
+                opponentTracker,
+                otherThreatsBlockingTiles,
+                includeNonMiddlestPositiveDepthFallback=True,
+                relaxedSearchDirection=True)
+
+        self._reroute_intercept_options_through_enemy_land(interception, turnsLeftInCycle, otherThreatsBlockingTiles)
+
         return interception
+
+    def _reroute_intercept_options_through_enemy_land(
+        self,
+        interception: ArmyInterception,
+        turnsLeftInCycle: int,
+        otherThreatsBlockingTiles: typing.Dict[Tile, ThreatBlockInfo] | None,
+    ):
+        """Post-process the final intercept options, re-routing their paths through enemy land
+        when the kill has army to spare.
+
+        Tests/test_ArmyInterception.py::ArmyInterceptionTests.test_should_delay_a_move_to_guarantee_intercept:
+        the intercept path search (V1 prioFunc and the V2 wave slot key alike) intentionally
+        maximizes gathered army at equal length, so chase paths route through friendly tiles
+        (15,10->15,9->14,9) instead of grabbing enemy land on the way (15,10->14,10->14,9).
+        This runs at the END of intercept plan building rather than during candidate evaluation
+        so neither engine's selection math is disturbed: the substituted path only replaces the
+        option when the collision sim proves it still 'meets the threat the same' - kill preserved
+        (enemy army at intercept still <= 0) at identical best/worst-case intercept turns - making
+        the detour captures pure profit. Options stay valued as evaluated, so arbitration is
+        unchanged; only the executed path shape improves.
+        """
+        for opt in interception.intercept_options.values():
+            if opt.intercepting_army_remaining > -6:
+                # 6 army of slack covers a couple of capture hops (each substitution roughly swaps
+                # a friendly gather of +1..2 for a capture cost of -1..2); marginal kills keep the
+                # army-maximizing path untouched.
+                continue
+            reroutedPath = self._reroute_intercept_path_through_enemy_land(interception, opt.path, otherThreatsBlockingTiles)
+            if reroutedPath is None:
+                continue
+            (
+                reroutedInterceptTile,
+                reroutedBlockedDamage,
+                reroutedEnemyArmyLeft,
+                reroutedEnemyArmyCollided,
+                reroutedBestCase,
+                reroutedWorstCase
+            ) = self._get_value_of_threat_blocked(interception, reroutedPath, interception.best_enemy_threat, turnsLeftInCycle)
+            if (reroutedEnemyArmyLeft <= 0
+                    and reroutedBestCase == opt.best_case_intercept_moves
+                    and reroutedWorstCase == opt.worst_case_intercept_moves):
+                opt.path = reroutedPath
+                opt.intercepting_army_remaining = reroutedEnemyArmyLeft
+                # the option's tileList/tileSet derive lazily from the path; drop any already-built
+                # caches so they recompute against the rerouted path.
+                opt._tileList = None
+                opt._tileSet = None
+            elif self.log_debug:
+                logbook.info(
+                    f'interceptor enemy-land reroute rejected {str(reroutedPath)} ear {reroutedEnemyArmyLeft} vs {opt.intercepting_army_remaining}'
+                    f' bct {reroutedBestCase} vs {opt.best_case_intercept_moves} wct {reroutedWorstCase} vs {opt.worst_case_intercept_moves}')
 
     def get_shared_chokes(
             self,
@@ -522,8 +595,25 @@ class ArmyInterceptor(object):
                 ignoredThreats.append(threat)
                 continue
             if threat.path.start.tile.lastMovedTurn < self.map.turn - 2:
-                ignoredThreats.append(threat)
-                continue
+                # Tests/test_Defense.py::DefenseTests.test_should_immediately_set_up_interception_instead_of_gathering_backwards
+                # (live repro Human.exe-1v1-2026-11-15_02-20-32---8lCA7C85i turn 421): mirrors the
+                # BotDefense.build_intercept_plans stationary-kill exemption - a VISIBLE
+                # enemy stack carrying a real net-kill threat is an inbound column that has simply
+                # not started marching yet (or whose lastMovedTurn was lost to resume serialization).
+                # Pruning it here drops the whole interception plan and setup plays a turn late.
+                # Tests/test_CityContestation.py::CityContestationTests.test_should_retake_lost_city_instead_of_idling
+                # (live repro Human.exe-1v1-2026-11-17_05-23-54---qIK4nU3c1 turn 494): city tiles are not
+                # excluded either - a stack sitting on a city it just captured is still an inbound column,
+                # and pruning the 13,17 gen-kill threat here dropped the 13,19->13,18->13,17 retake intercept.
+                # The exemption is restricted to threats tailing on the GENERAL: parked stacks with only
+                # city-target kills generated intercept options that hijacked committed split outbounds
+                # (test_should_split_army_to_recapture_city_and_still_block_threat).
+                if not (threat.path.start.tile.visible
+                        and threat.threatType == ThreatType.Kill
+                        and threat.threatValue > 0
+                        and threat.path.tail.tile.isGeneral):
+                    ignoredThreats.append(threat)
+                    continue
             # Why was this here?
             # if threat.turns > 30:
             #     logbook.info(f'skipping long threat len {threat.turns} from {str(threat.path.start.tile)} to {str(threat.path.tail.tile)}')
@@ -840,9 +930,13 @@ class ArmyInterceptor(object):
             turnsLeftInCycle: int,
             opponentTracker: OpponentTracker,
             otherThreatsBlockingTiles: typing.Dict[Tile, ThreatBlockInfo] | None = None,
-            includeNonMiddlestPositiveDepthFallback: bool = False
+            includeNonMiddlestPositiveDepthFallback: bool = False,
+            relaxedSearchDirection: bool = False
     ) -> typing.Dict[int, InterceptionOptionInfo]:
-        """turnsToIntercept -> econValueOfIntercept, interceptPath"""
+        """turnsToIntercept -> econValueOfIntercept, interceptPath.
+        relaxedSearchDirection disables the 'moving away from the threat start' prune inside
+        _get_intercept_paths so stacks positioned away from the enemy's approach direction are
+        still enumerated as sources; used only as a last-resort retry when no options exist."""
 
         if self.use_v2_interception:
             return self.v2.get_intercept_plan_options(
@@ -965,6 +1059,7 @@ class ArmyInterceptor(object):
                 positionsByTurn=averageEnemyPositionByTurn,
                 allowedSearchRegion=allowedSearchRegion,
                 otherThreatsBlockingTiles=otherThreatsBlockingTiles,
+                relaxedSearchDirection=relaxedSearchDirection,
             )
 
             for dist, path in interceptPaths.items():
@@ -988,6 +1083,95 @@ class ArmyInterceptor(object):
                     logbook.info(f'best turns {i} = NONE')
 
         return bestInterceptTable
+
+    def _reroute_intercept_path_through_enemy_land(
+        self,
+        interception: ArmyInterception,
+        path: Path,
+        otherThreatsBlockingTiles: dict[Tile, ThreatBlockInfo] | None,
+    ) -> Path | None:
+        """Build a COPY of the intercept path with friendly interior hops substituted by enemy-land detours at equal length.
+
+        Tests/test_ArmyInterception.py::ArmyInterceptionTests.test_should_delay_a_move_to_guarantee_intercept:
+        the intercept path search (V1 prioFunc and the V2 wave slot key alike) intentionally
+        maximizes gathered army, so at equal path length/timing it routes e.g.
+        15,10->15,9->14,9 through our own tile instead of 15,10->14,10->14,9 through two enemy
+        tiles. When the intercept kill has army to spare, grabbing the enemy tiles is strictly
+        better - same endpoints, same hop count, same interception timing, extra captures.
+        This pass rewrites any friendly interior hop B (between predecessor A and successor C)
+        to an enemy-owned tile B' that is movable-adjacent to both A and C, so path length and
+        interception timing are unchanged by construction. Split paths (move_half) are left
+        alone because their army math changes nonlinearly, and blocking-reserved or negative
+        tiles are never substituted in.
+
+        Returns a new Path (the input path is never mutated - search result paths can share
+        structure with other candidates), or None when no substitution applies.
+        """
+        nodes = list(path)
+        if len(nodes) < 3:
+            return None
+        for node in nodes:
+            if node.move_half:
+                return None
+
+        pathTiles = set(path.tileSet)
+        substitutions: dict[int, Tile] = {}
+        effTiles: list[Tile] = [n.tile for n in nodes]
+        for i in range(1, len(nodes) - 1):
+            if i - 1 in substitutions:
+                # adjacency of two consecutively substituted hops is not guaranteed; keep the scan
+                # conservative and skip neighbors of already-substituted hops.
+                continue
+            curTile = effTiles[i]
+            if not self.map.is_tile_on_team_with(curTile, self.map.player_index):
+                # already a capture hop, nothing to gain by substituting
+                continue
+            prevTile = effTiles[i - 1]
+            nextTile = effTiles[i + 1]
+            bestAlt: Tile | None = None
+            for altTile in prevTile.movable:
+                # note: positive_threat_subsegment_negative_tile_indexes is deliberately NOT
+                # excluded here - the enemy-trail tiles this substitution exists to grab (e.g.
+                # the enemy's vacated 14,10 origin in the live 1DYwJ6vgp t339 case) are exactly
+                # the tiles a reversing threat could re-traverse, so they are always in that set.
+                # The collision-sim validation in _reroute_intercept_options_through_enemy_land
+                # is what actually keeps this safe: any real collision-dynamics change the
+                # detour causes fails the same-kill/same-turn check and the original path stays.
+                if (
+                    altTile is curTile
+                    or altTile in pathTiles
+                    or nextTile not in altTile.movable
+                    or altTile.isObstacle
+                    or (altTile.isCity and altTile.isNeutral)
+                    or altTile.player < 0
+                    or self.map.is_tile_on_team_with(altTile, self.map.player_index)
+                    or (otherThreatsBlockingTiles is not None and altTile in otherThreatsBlockingTiles)
+                ):
+                    continue
+                if bestAlt is None or altTile.army < bestAlt.army:
+                    bestAlt = altTile
+            if bestAlt is not None:
+                pathTiles.add(bestAlt)
+                substitutions[i] = bestAlt
+                effTiles[i] = bestAlt
+
+        if not substitutions:
+            return None
+
+        newPath = Path(path.value)
+        for i, node in enumerate(nodes):
+            tile = substitutions.get(i, node.tile)
+            if i == 0:
+                newPath.add_next(tile)
+            else:
+                # move_half lives on the source node of each hop, so the flag for the move into
+                # node i is nodes[i-1].move_half (matches Path.clone / add_next semantics).
+                newPath.add_next(tile, move_half=nodes[i - 1].move_half)
+        newPath._requiredDelay = path._requiredDelay
+        newPath._econ_value = path._econ_value
+        if self.log_debug:
+            logbook.info(f're-routed intercept path through enemy land ({len(substitutions)} hops): {str(newPath)}')
+        return newPath
 
     def _evaluate_intercept_path_into_table(
         self,
@@ -1073,8 +1257,21 @@ class ArmyInterceptor(object):
                         invalid = True
                         logbook.error(f'bypassed unsplittable intercept plan {str(path)} due to blocker {tileHold} and split army {army}')
                         break
-                    # TODO this is wrong, almost certainly prevents LEGITIMATE splits. This hack was added for  test_should_intercept_instead_of_eating_damage_on_late_attacks_after_defensive_gather_timing_increment and test_should_intercept_instead_of_eating_damage_on_late_attacks_after_defensive_gather_timing_increment (unit test)
-                    if enemyArmyLeftAfterIntercept > 0:
+                    # Tests/test_Defense.py::DefenseTests.test_should_split_certified_intercept_to_hold_other_enemy_branch
+                    # and Tests/test_Defense.py::DefenseTests.test_should_not_split_intercept_army_and_should_retake_cities
+                    # (turn 423, replay 8lCA7C85i, enemy splits at 7,8): the tileHold exists to hold the OTHER
+                    # enemy branch, so the correct split gate is whether the covered threats survive this
+                    # interception - i.e. they come from a different enemy stack than the one being
+                    # intercepted - or the intercepted stack itself is projected to survive
+                    # (enemyArmyLeftAfterIntercept > 0 leaves its threats live). The old
+                    # enemyArmyLeftAfterIntercept-only gate (added for
+                    # test_should_intercept_instead_of_eating_damage_on_late_attacks_after_defensive_gather_timing_increment)
+                    # meant a clean-kill intercept (ear<=0) always moved the whole stack off the coverage
+                    # tile, abandoning the parked branch's garrison.
+                    coversUnresolvedThreat = enemyArmyLeftAfterIntercept > 0 or any(
+                        covered.path.start.tile != interception.threats[0].path.start.tile
+                        for covered in tileHold.threats)
+                    if coversUnresolvedThreat:
                         if self.log_debug:
                             logbook.info(f'forcing {pathNode.tile} move half due to blocked destinations in {path}')
                         pathNode.move_half = True
@@ -1306,6 +1503,31 @@ class ArmyInterceptor(object):
             # intInfo.max_search_dist = min(intInfo.max_search_dist, 1)
             intInfo.max_search_dist = min(intInfo.max_search_dist, 2 - intInfo.max_choke_width)
 
+        # Tests/test_ArmyInterception.py::test_should_delay_a_move_to_guarantee_intercept
+        # (live 1DYwJ6vgp t337): the enemy's immediate commit tiles
+        # (tileDistancesLookup[1]) are exactly the intercept points a covering
+        # stack one further step out needs options for - _should_delay_or_split
+        # can only flag a delay/split on a source whose candidates exist, and
+        # none exist when these chokes are unsearchable. Their
+        # max_delay_turns collapses to <= 0 whenever ANY threat in the fan
+        # can't be intercepted there (the min over threats in
+        # commonMinDelayTurns - at t337 the westbound threat bottomed 15,10 out
+        # even though it is the key commit tile for the general-dive threat).
+        # Floor the search depth of enemy-next chokes at 1 so stacks adjacent
+        # to them produce candidates; deeper coverage still uses the computed
+        # delay turns.
+        enemyNextTiles: typing.Set[Tile] = set()
+        for threat in interception.threats:
+            if threat.armyAnalysis is None:
+                continue
+            tilesAtDist = threat.armyAnalysis.tileDistancesLookup.get(1, None)
+            if tilesAtDist:
+                enemyNextTiles.update(tilesAtDist)
+        for tile in enemyNextTiles:
+            intInfo = interception.common_intercept_chokes.get(tile, None)
+            if intInfo is not None and intInfo.max_search_dist < 1:
+                intInfo.max_search_dist = 1
+
     def _get_max_interception_search_depth(self, threats: typing.List[ThreatObj]) -> int:
         """
         Econ-only intercept searches are capped at 2/3rds of the longest threat path plus one, using the maximum length of all threat paths for this tile rather than whichever threat has the best value. General and city target threats still require full-depth checks, so their length is a floor on the capped econ search distance.
@@ -1330,7 +1552,8 @@ class ArmyInterceptor(object):
             searchingPlayer: int,
             positionsByTurn: typing.List[typing.Tuple[float, float]],
             allowedSearchRegion: bytearray,
-            otherThreatsBlockingTiles: typing.Dict[Tile, ThreatBlockInfo] | None = None
+            otherThreatsBlockingTiles: typing.Dict[Tile, ThreatBlockInfo] | None = None,
+            relaxedSearchDirection: bool = False
     ) -> typing.Dict[int, Path]:
         # negs = set()
         # if not self.map.is_tile_friendly(tile):
@@ -1462,7 +1685,7 @@ class ArmyInterceptor(object):
                             raise AssertionError(f'{repr(interceptAtTile)}->{repr(nextTile)}: {nextTileDistToThreat}')
 
                         # TODO THIS IS NO LONGER VALID ALONE BECAUSE WE PRUNE POOR ADJACENCIES, SO WE NO LONGER CHECK EVERYTHING CLOSER, THERE ARE CASES WHERE WE PLAN PARALLELS NEXT TO THINGS. SEE test_should_continue_to_intercept_army
-                        if toTileDistToThreat > nextTileDistToThreat:
+                        if toTileDistToThreat > nextTileDistToThreat and not relaxedSearchDirection:
                             # return None
                             toEuclid = self.map.euclidDist(approxPosX, approxPosY, toTile.x, toTile.y)
                             toLastEuclid = self.map.euclidDist(lastApproxPosX, lastApproxPosY, toTile.x, toTile.y)
@@ -1489,7 +1712,7 @@ class ArmyInterceptor(object):
                 #         # we're moving away from the intercept... we were closer last move.
                 #         return None
             else:
-                if toTileDistToThreat > nextTileDistToThreat:
+                if toTileDistToThreat > nextTileDistToThreat and not relaxedSearchDirection:
                     # we're moving away from the intercept... we were closer last move.
                     # if in_bounding_box and self.log_debug:
                     #     logbook.info(f'BOUNDING BOX SKIP (no pos): {nextTile}->{toTile} toTileDistToThreat={toTileDistToThreat} > nextTileDistToThreat={nextTileDistToThreat}')
@@ -2045,33 +2268,55 @@ class ArmyInterceptor(object):
             if self.log_eval_debug:
                 logbook.info(f'[FALLBACK LOOP] Starting closest-middle-tile fallback: closestApproachTile={closestApproachTile}, closestApproachManhattanDist={closestApproachManhattanDist}, closestApproachTurnsUsed={closestApproachTurnsUsed}')
             # Closest-middle-tile fallback: no exact collision was found against best_enemy_threat, so value this as a
-            # heuristic chase from the closest approach. This intentionally uses the shortest turn where the minimum
-            # Manhattan distance was reached, then advances the enemy along best_enemy_threat.path by that distance.
-            # This is approximate and may be replaced later by per-threat/multi-threat concrete collision evaluation.
+            # heuristic chase from the closest approach. The model freezes our stack at the closest approach tile
+            # and lets it beeline to the enemy while the enemy keeps marching its path.
+            #
+            # Tests/test_Defense.py::DefenseTests.test_should_not_split_intercept_army_and_should_retake_cities:
+            # the old version advanced the enemy by the approach-turn manhattan gap and declared a collision at the
+            # projected tile without ever checking our stack could WALK there in the same turns - certifying
+            # same-speed tail chases a receding enemy can never lose (at t433 it certified 6,5->7,5, wct 4, and
+            # dragged the stack off its blocking tile to chase a threat marching row 2 to the general). The honest
+            # version scans forward for the earliest enemy path node our stack can actually reach in time
+            # (manhattan is a lower bound on travel turns), and additionally requires the option's own path to be
+            # directionally consistent with the catch - the path tail must be at least as close to the collision
+            # tile as the frozen approach tile, otherwise the option marches AWAY from the fight it claims
+            # (6,5->7,5 walks away from the row-2 route while 2,5->2,6..4,7 marches toward the 6,5 corridor).
+            # When the enemy's projected path ends mid-scan (e.g. it reached the target city 8,7 in
+            # that test's 7,9->8,7 threat), it does not vanish - a captured city garrisons in place -
+            # so the scan keeps counting enemy turns while holding the enemy at its final node. Our
+            # stack still has to cover the real remaining manhattan distance to that node; the model
+            # only grants the catch when we could actually have walked there in time.
             fallbackEnemyPathNode = closestApproachEnemyPathNode
             fallbackEnemyPhysicalArmy = closestApproachEnemyPhysicalArmy
             extraEnemyMoves = 0
-            while extraEnemyMoves < closestApproachManhattanDist and fallbackEnemyPathNode.next is not None:
-                if self.log_eval_debug:
-                    logbook.info(f'[FALLBACK LOOP ITER {extraEnemyMoves}] fallbackEnemyPathNode={fallbackEnemyPathNode.tile}, fallbackEnemyPhysicalArmy={fallbackEnemyPhysicalArmy}')
-                fallbackEnemyPathNode = fallbackEnemyPathNode.next
-                fallbackEnemyPhysicalArmy = self._advance_enemy_physical_army(fallbackEnemyPhysicalArmy, fallbackEnemyPathNode.tile, threatPlayers)
-                if self.log_eval_debug:
-                    logbook.info(f'[FALLBACK LOOP ITER {extraEnemyMoves}] Advanced enemy: fallbackEnemyPhysicalArmy -> {fallbackEnemyPhysicalArmy}')
+            feasibleCatchFound = False
+            tailTile = interceptPath.tail.tile if interceptPath.tail is not None else None
+            while (not feasibleCatchFound
+                    and closestApproachTurnsUsed + extraEnemyMoves < turnsLeftInCycle):
+                if fallbackEnemyPathNode.next is not None:
+                    fallbackEnemyPathNode = fallbackEnemyPathNode.next
+                    fallbackEnemyPhysicalArmy = self._advance_enemy_physical_army(fallbackEnemyPhysicalArmy, fallbackEnemyPathNode.tile, threatPlayers)
                 extraEnemyMoves += 1
+                requiredFriendlyMoves = abs(closestApproachTile.x - fallbackEnemyPathNode.tile.x) + abs(closestApproachTile.y - fallbackEnemyPathNode.tile.y)
+                tailFriendlyMoves = requiredFriendlyMoves if tailTile is None else abs(tailTile.x - fallbackEnemyPathNode.tile.x) + abs(tailTile.y - fallbackEnemyPathNode.tile.y)
+                if requiredFriendlyMoves <= extraEnemyMoves and tailFriendlyMoves <= requiredFriendlyMoves:
+                    feasibleCatchFound = True
             if self.log_eval_debug:
-                logbook.info(f'[FALLBACK LOOP] Ended: extraEnemyMoves={extraEnemyMoves}, fallbackInterceptTile={fallbackEnemyPathNode.tile}')
+                logbook.info(f'[FALLBACK LOOP] Ended: extraEnemyMoves={extraEnemyMoves}, fallbackInterceptTile={fallbackEnemyPathNode.tile}, feasibleCatchFound {feasibleCatchFound}')
 
-            fallbackInterceptTurn = closestApproachTurnsUsed + extraEnemyMoves
-            bestCaseInterceptTurn = fallbackInterceptTurn
-            worstCaseInterceptTurn = fallbackInterceptTurn
-            turnsLeft = turnsLeftInCycle - fallbackInterceptTurn
-            armyAccumulatedByInterceptPath = closestApproachFriendlyArmy
-            enPhysicalArmy = fallbackEnemyPhysicalArmy
-            enInterceptPointPathNode = fallbackEnemyPathNode
-            enPathNode = fallbackEnemyPathNode.next
-            if self.log_debug and DebugHelper.IS_DEBUG_OR_UNIT_TEST_MODE:
-                logbook.info(f'Using closest middle-tile intercept heuristic for {interceptPath}: closestFriendly {closestApproachTile}, closestEnemyMiddle {closestApproachEnemyTile}, closestDist {closestApproachManhattanDist}, extraEnemyMoves {extraEnemyMoves}, fallbackInterceptTile {fallbackEnemyPathNode.tile}, fallbackInterceptTurn {fallbackInterceptTurn}, friendlyArmy {armyAccumulatedByInterceptPath}, enemyPhysicalArmy {enPhysicalArmy}')
+            if feasibleCatchFound:
+                fallbackInterceptTurn = closestApproachTurnsUsed + extraEnemyMoves
+                bestCaseInterceptTurn = fallbackInterceptTurn
+                worstCaseInterceptTurn = fallbackInterceptTurn
+                turnsLeft = turnsLeftInCycle - fallbackInterceptTurn
+                armyAccumulatedByInterceptPath = closestApproachFriendlyArmy
+                enPhysicalArmy = fallbackEnemyPhysicalArmy
+                enInterceptPointPathNode = fallbackEnemyPathNode
+                enPathNode = fallbackEnemyPathNode.next
+                if self.log_debug and DebugHelper.IS_DEBUG_OR_UNIT_TEST_MODE:
+                    logbook.info(f'Using closest middle-tile intercept heuristic for {interceptPath}: closestFriendly {closestApproachTile}, closestEnemyMiddle {closestApproachEnemyTile}, closestDist {closestApproachManhattanDist}, extraEnemyMoves {extraEnemyMoves}, fallbackInterceptTile {fallbackEnemyPathNode.tile}, fallbackInterceptTurn {fallbackInterceptTurn}, friendlyArmy {armyAccumulatedByInterceptPath}, enemyPhysicalArmy {enPhysicalArmy}')
+            elif self.log_debug and DebugHelper.IS_DEBUG_OR_UNIT_TEST_MODE:
+                logbook.info(f'DROPPED unreachable chase heuristic for {interceptPath}: closestFriendly {closestApproachTile} found no enemy path node reachable within its arrival turns')
 
         turnsUsed = turnsLeftInCycle - turnsLeft
         while turnsUsed < worstCaseInterceptTurn and enPathNode:
@@ -2281,7 +2526,7 @@ class ArmyInterceptor(object):
                         # funnel produced need-1 blocks that halved stacks for no
                         # reason). The turn-423 branches carry 27+.
                         coverAmount = max(0, realThreatVal)
-                        if coverAmount < 8:
+                        if coverAmount < MIN_BLOCK_RESERVE_ARMY:
                             continue
                         coverBlock = blockingTiles.get(coverTile, None)
                         if coverBlock is None:
@@ -2348,6 +2593,18 @@ class ArmyInterceptor(object):
 
             if tilesAtDist:
                 for threatNext in tilesAtDist:
+                    # Tests/test_ArmyInterception.py::test_should_delay_a_move_to_guarantee_intercept
+                    # (live 1DYwJ6vgp t337): an enemy next-move onto one of their own
+                    # army-1 tiles is them walking back down their own 1-trail - a
+                    # waste move. If they are going to waste a move we can also
+                    # waste a move waiting, so it must not count toward the
+                    # 'every enemy next move' coverage check (nor toward the
+                    # split-safety army check). At t337 the enemy's own 14,9
+                    # trail tile broke threatNexts.issubset(usNexts) for the
+                    # covering 15,11 stack and the delay never fired.
+                    if (threatNext.army == 1
+                            and self.map.is_tile_on_team_with(threatNext, threatInfo.threat.threatPlayer)):
+                        continue
                     if self.map.is_tile_on_team_with(threatNext, threatInfo.threat.threatPlayer):
                         threatArmy = threatBase + threatNext.army - 1
                     else:
@@ -2363,10 +2620,17 @@ class ArmyInterceptor(object):
                         usNexts.add(threatNext)
 
         if len(threatNexts) > 1 and len(usNexts) > 1 and threatNexts.issubset(usNexts):
-            if not allowSplit:
-                shouldDelay = True
+            # Tests/test_ArmyInterception.py::test_should_delay_a_move_to_guarantee_intercept
+            # (live 1DYwJ6vgp t337): delay when the full stack beats every
+            # branch comfortably; otherwise fall back to the split hedge so
+            # both halves can engage. Full-stack delay keeps every option open
+            # for the reveal; pre-committing a half onto a guessed tile only
+            # pays off when waiting is too weak to win the slam.
+            if interceptionPath.start.tile.army < firstThreat.path.start.tile.army:
+                shouldSplit = allowSplit
+                shouldDelay = not shouldSplit
             else:
-                shouldSplit = True
+                shouldDelay = True
 
         # cant do both, and delay wins. After we delay, we can decide whether to split again next turn.
         if shouldDelay:

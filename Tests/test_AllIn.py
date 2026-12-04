@@ -1,4 +1,4 @@
-﻿import io
+import io
 import random
 import re
 import sys
@@ -2055,3 +2055,267 @@ class AllInTests(TestBase):
             or len(capturedEnemyTiles) >= 8,
             f'all-in should convert the forward attack into a kill/city/enemy land, '
             f'captured {len(capturedEnemyTiles)} tiles, {len(capturedEnemyCities)} cities')
+
+    # Live game Human.exe-1v1-2026-11-19_02-59-32---3Hu7ipFrW turn 143: the
+    # undefendable-hunt eval committed the 50-army general stack to a 28-move WRP
+    # sweep of 7 general candidates across the map (~16,15) while the actual enemy
+    # general sat at 3,19. The commit was wrong on every axis:
+    #   A) even if the general WERE at the dive spot, minArmyAtReveal=27 vs the
+    #      enemy's real defense could not guarantee the kill;
+    #   B) a failed hunt throws the economic lead (aScore 127 vs bScore 74) away;
+    #   C) 7 candidates + the rest of the fog = a low-probability kill plan even
+    #      if an immediate kill were guaranteed on contact;
+    #   D) the neutral 4,1 city was 2 moves from the general - taking it plus
+    #      expanding into the adjacent enemy tiles is strictly better.
+    def test_should_take_city_and_enemy_tiles_instead_of_far_hunt(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_take_city_and_enemy_tiles_instead_of_far_hunt___3Hu7ipFrW---0--143.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_take_city_and_enemy_tiles_instead_of_far_hunt___3Hu7ipFrW---0--143.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 143, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=143)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 12 turns after turn 143
+        # simHost.queue_player_moves_str(general.player, '3,2->3,3->4,3->4,4->5,4->5,5->6,5->7,5->8,5->9,5->10,5->11,5->12,5')  # replay line for Human.exe
+        simHost.queue_player_moves_str(1, '6,15->7,15->8,15->8,14->9,14->9,13->9,12->8,12  9,14->8,14->8,15->7,15->6,15->5,15')  # replay moves: zzd_bot release
+        # proof: the a6 stack at 5,6 sweeps the four enemy tiles 5,10/4,10/4,11/5,11
+        # through the end of the round while the general holds 3,2, then the 50 takes
+        # the neutral C46 city at 4,1 in two moves at the start of the next round.
+
+        # if take land and THEN city, we hit turn 152 with 149a (to 134a), 67t (to 54t).
+        # So a 15a and 13t advantage.
+        # simHost.queue_player_moves_str(general.player, '5,6->5,10->4,10->4,11->5,11  3,2->4,2->4,1')  # proof late city cap  154a (to 138a), 67t (to 57t)
+
+        # early city with land attack, hits turn 152 with 151a (to 136a), 67t (to 55t).
+        # So a 15a 12t advantage.
+        # simHost.queue_player_moves_str(general.player, '3,2->4,2->4,1  5,6->5,11->4,11  1,0->0,0')  # proof early city cap
+
+        # bot play currently:
+        # if take city immediately and then take 3 neutrals and 2-move 1cap, followed by 2 neut exps, we hit turn 152 with 156a (to 140a), 69t (to 57t).
+        # So a 16a and 12t advantage.
+        # simHost.queue_player_moves_str(general.player, '3,2->4,2->4,1  5,1->6,1  5,8->5,10  4,1->4,0->5,0  3,9->3,8  1,0->0,0')  # nets
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        # the serialized committed route can never survive this import: the txtmap
+        # stores the route AFTER its first step was popped while the map snapshot is
+        # BEFORE that step resolved, so the restored head (3,3, 1 army) aborts
+        # broken_head on turn one and the hunt eval re-runs on shifted inputs (t144,
+        # army at 4,2, enemyDefense 15) where it already declines. Clear the stale
+        # committed state so the eval recomputes the live commit decision from the
+        # real t143 inputs (50 army at 3,2) - that is the decision under test.
+        bot.stealth_all_in = None
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=9)
+        self.assertNoFriendliesKilled(map, general)
+
+        self.assertTileDifferentialGreaterThan(11, simHost, 'fuckin, can do better')
+        self.assertTrue(playerMap.players[general.player].score - 14 > playerMap.players[enemyGeneral.player].score)
+
+        # the 4,1 neutral city is two moves off the general and should be ours.
+        self.assertOwnedByXY(general.player, 4, 1)
+        # at minimum we should take this tile for vision and shit
+        self.assertOwnedByXY(general.player, 5, 10)
+
+    def test_should_rally_idle_large_army_forward_when_winning_all_in(self):
+        # Repro of Human.exe-ffa-2026-12-02_12-52-34---kJ8A40DYd turn 350
+        # (FFA replay, but the position is a 1v1 vs agds - every lesson here is
+        # 1v1-applicable). Army adv 1252 vs 575, tiles 242 vs 112: a commanding
+        # TILE lead (not city lead) with the winning army-advantage all-in
+        # active.
+        #
+        # TRUE position: enemy general is at (2,24) bottom-left with cities
+        # (0,19),(1,19),(4,15),(6,18),(6,20),(6,25) - but the bot guesses 2,8
+        # up-left (wrong: enemy land up there is just their incursion, incl. a
+        # visible 49-stack at (5,4) with a 6-turn threat path to our general).
+        #
+        # EXPECTED (per ECONOMY_README.md "Playing safely when winning" incl.
+        # the probing-army rule):
+        # 1. The 96 at (11,19) is THE probe: a huge out-of-play army near enemy
+        #    fog. Once picked, it must be FULLY utilized exploring enemy fog /
+        #    hunting the general along the WRP route before any further all-in
+        #    gathering across the map happens. One tile per turn: while the
+        #    probe can reach enemy fog, the probe IS the move - every turn.
+        # 2. Meanwhile the general-neighborhood army (gen 105 + (10,5) 150 +
+        #    (13,5)c 78 + (13,6) 71) does NOTHING but sit near the general as
+        #    defense vs the visible 49-stack incursion. No strip-mining the
+        #    general for fresh cross-map dives while the probe is in play.
+        # 3. Rallying west/southwest gains vision and would reveal the true
+        #    enemy spawn below; en route the probe captures enemy cities it
+        #    can reach while behind/even on cities, then continues the WRP
+        #    general hunt once ahead.
+        # 4. The probe direction must not flip-flop with shifting general
+        #    guesses - only eliminated candidate positions justify turning.
+        # (Backwards 5s fueling / defense-tree floor tuning are follow-up
+        # slices, deliberately out of scope for this first test.)
+        #
+        # ACTUAL (live + sim): the attack path 9,6->8,6->...->2,8 starts AT our
+        # own general toward the wrong corner; the bot shuffles 9,6->9,7->8,7->
+        # 8,6 in loops, and retreats the 96 north via 11,19->11,18 - the exact
+        # passive-army misuse the axioms forbid.
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        # pin the shuffled adjacency order (see
+        # test_should_stealth_flank_all_in_when_enemy_general_unknown): probe
+        # BFS tie-breaks follow tile.adjacents order, which is randomized at
+        # map load unless seeded - unseeded, the probe's equidistant fog-target
+        # picks diverge run to run.
+        previousRandomState = random.getstate()
+        self.addCleanup(random.setstate, previousRandomState)
+        random.seed(0)
+        previousMapRandomization = MapBase.DO_NOT_RANDOMIZE
+        self.addCleanup(_restore_map_randomization, previousMapRandomization)
+        MapBase.DO_NOT_RANDOMIZE = False
+        mapFile = 'GameContinuationEntries/should_rally_idle_large_army_forward_when_winning_all_in___kJ8A40DYd---5--350.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_rally_idle_large_army_forward_when_winning_all_in___kJ8A40DYd---5--350.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 350, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=350)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 350
+        simHost.queue_player_moves_str(3, '5,4->4,4  none  4,4->3,4->4,4->4,3->4,2->4,1->4,2->4,1->3,1  none  none  none  none  none  none  none  none  none  0,19->1,19->1,18->0,18->0,17->1,17->2,17')  # replay moves: agds
+        # simHost.queue_player_moves_str(general.player, '10,5->9,5->9,4  13,5->13,4->12,4->11,4->10,4->9,4->8,4->7,4->6,4->5,4->4,4->3,4->4,4->5,4->5,3->6,3->7,3->8,3->8,4->8,5->8,6->7,6->6,6->6,7')  # replay line for Human.exe
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+        # the imported bot_cur_path is the wrong attack line built on the
+        # incorrect 2,8 general guess - start empty so the bot replans from
+        # scratch exactly like a fresh evaluation.
+        bot.curPath = None
+
+        self.begin_capturing_logging()
+        # The probe IS the move every turn while it can reach enemy fog
+        # (ECONOMY_README.md probing-army rule): the 96 sweeps west along the
+        # row-17/18 fog corridor into enemy land and captures the discovered
+        # enemy city at (6,18). Every asserted turn is a probe move, which also
+        # proves the general-neighborhood army is NOT being strip-mined or
+        # re-gathered meanwhile.
+        simHost.set_move_assertions([
+            (map.At(11, 19), map.At(11, 18)),
+            map.At(10, 18),
+            map.At(10, 17),
+            map.At(9, 17),
+            map.At(8, 17),
+            map.At(7, 17),
+            map.At(6, 17),
+            map.At(6, 18),  # captures the enemy city discovered en route
+            # after the capture the probe becomes a contested-city hold / is
+            # spent - the post-probe all-in behavior is the no-96 variant
+            # test's domain, so the remaining turns are unasserted for now.
+            None, None, None, None, None, None, None,
+        ])
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=15)
+        self.assertNoFriendliesKilled(map, general)
+        # the sweep must convert: the enemy city at (6,18) is captured by the probe
+        probeCity = map.At(6, 18)
+        self.assertEqual(general.player, probeCity.player,
+                         f'probe should have captured the enemy city at 6,18, is player {probeCity.player}')
+
+    def test_should_dive_promptly_when_winning_all_in_without_idle_probe_army(self):
+        # Same repro as test_should_rally_idle_large_army_forward_when_winning_all_in
+        # (kJ8A40DYd t350) but with the 96 at (11,19) wiped out of both map
+        # copies, isolating the second failure the user flagged live: with no
+        # out-of-play probe army available, the winning all-in must BEGIN
+        # attacking / diving with the army it already has (~100ish) instead of
+        # repeatedly recalculating all-in gathers and consolidating ever more
+        # army while never attacking - the churn hands the enemy time to plan
+        # a flank all-in and builds one exploitable mega-blob.
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        previousRandomState = random.getstate()
+        self.addCleanup(random.setstate, previousRandomState)
+        random.seed(0)
+        previousMapRandomization = MapBase.DO_NOT_RANDOMIZE
+        self.addCleanup(_restore_map_randomization, previousMapRandomization)
+        MapBase.DO_NOT_RANDOMIZE = False
+        mapFile = 'GameContinuationEntries/should_rally_idle_large_army_forward_when_winning_all_in___kJ8A40DYd---5--350.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_rally_idle_large_army_forward_when_winning_all_in___kJ8A40DYd---5--350.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 350, fill_out_tiles=True)
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=350)
+
+        # wipe the 96 out of BOTH copies so no probe candidate exists
+        map.At(11, 19).army = 1
+        rawMap.GetTile(11, 19).army = 1
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        simHost.queue_player_moves_str(3, '5,4->4,4  none  4,4->3,4->4,4->4,3->4,2->4,1->4,2->4,1->3,1  none  none  none  none  none  none  none  none  none  0,19->1,19->1,18->0,18->0,17->1,17->2,17')  # replay moves: agds
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+        bot.curPath = None
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=15)
+        self.assertNoFriendliesKilled(map, general)
+
+        self.skipTest("TODO add asserts for should_dive_promptly_when_winning_all_in_without_idle_probe_army")
+
+    def test_should_not_probe_hunt_or_dance_when_general_known(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        # random.shuffle(tile.adjacents) at map load makes BFS/distmap tie-breaks nondeterministic;
+        # pin the seed per the stealth-test precedent so assertions are stable.
+        previousRandomState = random.getstate()
+        self.addCleanup(random.setstate, previousRandomState)
+        random.seed(0)
+        mapFile = 'GameContinuationEntries/should_not_probe_hunt_or_dance_when_general_known___ti85TZJTh---7--928.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_probe_hunt_or_dance_when_general_known___ti85TZJTh---7--928.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 928, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=928)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 928
+        simHost.queue_player_moves_str(1, '7,7->7,6->8,6  none  none  none  none  3,31->3,30->4,30  5,30->4,30  11,30->10,30->9,30->8,30->7,30->6,30->5,30->4,30  none  18,19->17,19->16,19->15,19->14,19->14,20->13,20->12,20->12,19')  # replay moves: removethisname
+        # simHost.queue_player_moves_str(general.player, '7,11->7,10  3,13->3,14->3,15->2,15->2,16->3,16->4,16->3,16  7,10->8,10  9,24->10,24  3,3->4,3  3,16->4,16->5,16->5,17->5,18->5,19->6,19->7,19  8,23->7,23->7,24  5,24->6,24->6,25  4,5->3,5  8,10->7,10->7,11')  # replay line for Human.exe
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=20)
+        self.assertNoFriendliesKilled(map, general)
+
+        # User directive for this repro (live game ti85TZJTh t928): "run 20 moves, assert
+        # no repetitions. We should be slamming that 200 towards his general the whole time."
+        # The live dance was three systems fighting: probe-hunt yanked the 228 into random
+        # neutral fog (backwards, flickering on/off turn to turn as fog-dist eligibility
+        # flapped), the PCST 45-turn gather yanked it back home, and the hunt launch gate
+        # refused to engage below the full fog-defense estimate. With the probe correctly
+        # suppressed (the general position is a single collapsed candidate - there is nothing
+        # left to triangulate), every move must be forward progress: no exact move may repeat
+        # and no move may immediately reverse the previous one.
+        appliedMoves = []
+        for appliedMove in simHost.sim.players[general.player].move_history:
+            if appliedMove is None:
+                appliedMoves.append(None)
+                continue
+            appliedMoves.append(((appliedMove.source.x, appliedMove.source.y), (appliedMove.dest.x, appliedMove.dest.y)))
+
+        seenMovePairs = set()
+        previousPair = None
+        for turnIdx, pair in enumerate(appliedMoves):
+            if pair is None:
+                previousPair = None
+                continue
+            self.assertNotIn(
+                pair,
+                seenMovePairs,
+                f'move {pair[0]}->{pair[1]} repeated at index {turnIdx} - oscillation dance is back')
+            seenMovePairs.add(pair)
+            if previousPair is not None:
+                self.assertFalse(
+                    pair[0] == previousPair[1] and pair[1] == previousPair[0],
+                    f'move at index {turnIdx} immediately reverses the previous move: '
+                    f'{previousPair[0]}->{previousPair[1]} then {pair[0]}->{pair[1]}')
+            previousPair = pair
+
+        # the 228 mega-stack is the entire offensive future of this position: the very first
+        # move must start it toward the enemy general, not shuffle home tiles.
+        self.assertIsNotNone(appliedMoves[0], 'turn 928 must produce a move')
+        self.assertEqual(
+            (7, 11),
+            appliedMoves[0][0],
+            'the first move must launch the 228 mega-stack at (7,11) toward the enemy general, '
+            'not dance interior tiles while the enemy fortress grows')

@@ -5,6 +5,7 @@ from Gather.GatherCaptureGroupKnapsacker import (
     GroupedKnapsackInput,
     PlanSolver,
     TilePlanOptionKnapsackResult,
+    _get_tile_plan_option_objective_values,
     _solve_grouped_tile_plan_options_with_mkcp_plus_greedy_conflict_resolution,
     adapt_grouped_knapsack_input_to_tile_plan_options,
     build_tile_plan_option_conflict_constraints,
@@ -143,6 +144,84 @@ class GatherCaptureGroupKnapsackerLinearConstraintSolverTests(unittest.TestCase)
             actual_chosen_weight=internal_result.chosen_weight,
             actual_chosen_indices=internal_result.chosen_indices)
         self.assertEqual(public_result.groups, internal_result.groups)
+
+    def test_freed_turn_objective__charges_excess_length_vs_comparable_short_alternative(self) -> None:
+        """t74 model: an 8-turn 1.07-econ march pays (8-2)*price while the 2-turn 1.0-econ capture pays 0."""
+        options = [
+            GenericTilePlanOption(item='distant-march', length=8, tileSet={self._tile(1)}, econValue=1.07, army_source_key=7, army_spent=1.0),
+            GenericTilePlanOption(item='adjacent-capture', length=2, tileSet={self._tile(2)}, econValue=1.0, army_source_key=7, army_spent=1.0),
+        ]
+
+        coefficients = _get_tile_plan_option_objective_values(options, value_multiple=100, freed_turn_price=0.45)
+
+        self.assertEqual([int(round((1.07 - 6 * 0.45) * 100)), 100], coefficients)
+
+    def test_freed_turn_objective__no_penalty_without_qualifying_same_source_alternative(self) -> None:
+        """A long plan keeps full econ when its only alternatives draw other pools or are unkeyed."""
+        options = [
+            GenericTilePlanOption(item='long-gather', length=8, tileSet={self._tile(1)}, econValue=2.0, army_source_key=7, army_spent=10.0),
+            GenericTilePlanOption(item='other-pool-short', length=1, tileSet={self._tile(2)}, econValue=1.0, army_source_key=9, army_spent=10.0),
+            GenericTilePlanOption(item='no-source', length=8, tileSet={self._tile(3)}, econValue=2.0),
+        ]
+
+        coefficients = _get_tile_plan_option_objective_values(options, value_multiple=100, freed_turn_price=0.45)
+
+        self.assertEqual([200, 100, 200], coefficients)
+
+    def test_freed_turn_objective__short_alternative_spending_less_army_cannot_baseline(self) -> None:
+        """A 1-turn option deploying 1 army does not excuse an 8-turn plan deploying 10."""
+        options = [
+            GenericTilePlanOption(item='long-full-deploy', length=8, tileSet={self._tile(1)}, econValue=2.0, army_source_key=7, army_spent=10.0),
+            GenericTilePlanOption(item='short-partial', length=1, tileSet={self._tile(2)}, econValue=0.5, army_source_key=7, army_spent=1.0),
+        ]
+
+        coefficients = _get_tile_plan_option_objective_values(options, value_multiple=100, freed_turn_price=0.45)
+
+        self.assertEqual([200, 50], coefficients)
+
+    def test_freed_turn_objective__left_over_army_tolerance_boundary(self) -> None:
+        """Shorter alternatives within 2 army of the longer plan's spend qualify; below it they do not."""
+        within_tolerance_options = [
+            GenericTilePlanOption(item='long', length=8, tileSet={self._tile(1)}, econValue=2.0, army_source_key=7, army_spent=5.0),
+            GenericTilePlanOption(item='short-within-tolerance', length=2, tileSet={self._tile(2)}, econValue=1.0, army_source_key=7, army_spent=3.0),
+        ]
+        below_tolerance_options = [
+            GenericTilePlanOption(item='long', length=8, tileSet={self._tile(1)}, econValue=2.0, army_source_key=7, army_spent=5.0),
+            GenericTilePlanOption(item='short-below-tolerance', length=1, tileSet={self._tile(2)}, econValue=1.0, army_source_key=7, army_spent=2.9),
+        ]
+
+        within = _get_tile_plan_option_objective_values(within_tolerance_options, value_multiple=100, freed_turn_price=0.45)
+        below = _get_tile_plan_option_objective_values(below_tolerance_options, value_multiple=100, freed_turn_price=0.45)
+
+        self.assertEqual([int(round((2.0 - 6 * 0.45) * 100)), 100], within)
+        self.assertEqual([200, 100], below)
+
+    def test_freed_turn_objective__price_scales_excess_charge(self) -> None:
+        """Excess charge scales with freed_turn_price: full at 0.45, half at 0.225, none at 0."""
+        options = [
+            GenericTilePlanOption(item='long', length=8, tileSet={self._tile(1)}, econValue=2.0, army_source_key=7, army_spent=1.0),
+            GenericTilePlanOption(item='short', length=2, tileSet={self._tile(2)}, econValue=1.0, army_source_key=7, army_spent=1.0),
+        ]
+
+        full = _get_tile_plan_option_objective_values(options, value_multiple=100, freed_turn_price=0.45)
+        half = _get_tile_plan_option_objective_values(options, value_multiple=100, freed_turn_price=0.225)
+        zero = _get_tile_plan_option_objective_values(options, value_multiple=100, freed_turn_price=0.0)
+
+        self.assertEqual(int(round((2.0 - 6 * 0.45) * 100)), full[0])
+        self.assertEqual(int(round((2.0 - 6 * 0.225) * 100)), half[0])
+        self.assertEqual(200, zero[0])
+
+    def test_freed_turn_objective__positive_net_value_floors_at_coefficient_one(self) -> None:
+        """An option whose net value is still positive keeps coefficient >= 1 so slack turns can fill."""
+        options = [
+            GenericTilePlanOption(item='marginal', length=3, tileSet={self._tile(1)}, econValue=1.0, army_source_key=7, army_spent=1.0),
+            GenericTilePlanOption(item='short', length=1, tileSet={self._tile(2)}, econValue=1.0, army_source_key=7, army_spent=1.0),
+        ]
+
+        coefficients = _get_tile_plan_option_objective_values(options, value_multiple=2, freed_turn_price=0.45)
+
+        # marginal nets 1.0 - 2*0.45 = 0.10 -> round(0.2) = 0, floored to 1
+        self.assertEqual([1, 2], coefficients)
 
     def test_solve_tile_plan_options_with_cp_sat__finds_absolute_max_under_capacity_and_tile_conflicts(self) -> None:
         options = self._build_conflicting_options()

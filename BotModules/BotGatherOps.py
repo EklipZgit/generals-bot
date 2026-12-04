@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 import typing
+from collections import deque
 
 import BotModules as BM
 import logbook
@@ -30,6 +31,10 @@ if typing.TYPE_CHECKING:
     from bot_ek0x45 import EklipZBot
 
 GATHER_SWITCH_POINT = 150
+
+TreeMoveValueFunc = typing.Callable[[Tile, typing.Tuple | None], typing.Tuple | None]
+TreeMoveValueFuncFactory = typing.Callable[[typing.List[GatherTreeNode] | None], TreeMoveValueFunc]
+
 
 class BotGatherOps:
     @staticmethod
@@ -152,8 +157,13 @@ class BotGatherOps:
         if path is not None:
             gatherTargets.update(path.tileList)
         if bot.likely_kill_push and bot.enemy_attack_path is not None:
-            gatherTargets = bot.enemy_attack_path.tileSet.copy()
-            bot.info(f'LIKELY_KILL_PUSH_GATHER_TARGETS using enemy_attack_path targets count={len(gatherTargets)} path={bot.enemy_attack_path}')
+            # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_defend_against_obvious_incoming_all_in:
+            # enemy_attack_path runs enemy fog -> our general (tail = our general); the full
+            # tileSet made 'defensive' gathers value captures past the midpoint into enemy land.
+            # Only the home-side half (tail segment near our general) is reachable before the
+            # incoming head arrives, so only it is a valid defense target.
+            gatherTargets = set(bot.enemy_attack_path.tileList[bot.enemy_attack_path.length // 2:])
+            bot.info(f'LIKELY_KILL_PUSH_GATHER_TARGETS using enemy_attack_path home-half targets count={len(gatherTargets)} path={bot.enemy_attack_path}')
         if len(gatherTargets) == 2:
             gatherTargets = set()
             gatherTargets.add(bot.general)
@@ -334,8 +344,14 @@ class BotGatherOps:
                 path = BotPathingUtils.get_path_to_targets(bot, gatherTargets, fromTile=bot.win_condition_analyzer.best_target_player_attack_target, preferEnemy=not bot.all_in_city_behind and not bot.is_all_in_losing, avoidUsingExpandables=False)
                 gatherTargets.update(path.tileList)
                 if bot.likely_kill_push and bot.enemy_attack_path is not None:
-                    gatherTargets = bot.enemy_attack_path.tileSet.copy()
-                    bot.info(f'LIKELY_KILL_PUSH_DEF_ECON_GATHER_TARGETS using enemy_attack_path targets count={len(gatherTargets)} path={bot.enemy_attack_path}')
+                    # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_defend_against_obvious_incoming_all_in:
+                    # enemy_attack_path runs enemy fog -> our general (tail = our general); the
+                    # full tileSet made 'defensive' gathers value captures past the midpoint into
+                    # enemy land. Only the home-side half (tail segment near our general) is
+                    # reachable before the incoming head arrives, so only it is a valid defense
+                    # target.
+                    gatherTargets = set(bot.enemy_attack_path.tileList[bot.enemy_attack_path.length // 2:])
+                    bot.info(f'LIKELY_KILL_PUSH_DEF_ECON_GATHER_TARGETS using enemy_attack_path home-half targets count={len(gatherTargets)} path={bot.enemy_attack_path}')
 
                 # gatherTargets = {centralDefensePoint}
                 bot.info(
@@ -402,6 +418,7 @@ class BotGatherOps:
 
     @staticmethod
     def get_capture_first_tree_move_prio_func(bot: EklipZBot) -> typing.Callable[[Tile, typing.Any], typing.Any]:
+        """Return an ordering-only leaf priority func for an already-built gather forest."""
         def capture_first_value_func(curTile: Tile, currentPriorityObject):
             lastTile = None
             if currentPriorityObject:
@@ -495,10 +512,17 @@ class BotGatherOps:
                 else:
                     skipTiles = set(skipTiles).union(ffaBannedGatherTiles)
 
-        # When not defending economy and not likely kill push, delay cities/generals (gather them last)
-        # When defending economy or likely kill push, do NOT delay cities
+        # When not defending economy and not likely kill push, order cities/generals late in the already-built gather forest.
+        # When defending economy or likely kill push, do NOT deprioritize them in leaf ordering.
         delayCities = not bot.defend_economy and not (bot.likely_kill_push and len(bot._map.players[bot._map.player_index].cities) > 1)
-        gatherNodeMoveSelectorFunc = BotGatherOps.get_tree_move_most_army_value_distance_factored_func(bot, delayCities=delayCities)
+        # Tests/test_Gather.py::test_should_continue_gather_branch_after_initial_leaf_move_4_turns:
+        # every use of this selector inside gather evaluation must be built against the forest
+        # whose leaves are being ordered, so pass a factory rather than a forestless closure.
+        def build_gather_node_move_selector_func(gatherNodes: typing.List[GatherTreeNode] | None) -> TreeMoveValueFunc:
+            return BotGatherOps.get_tree_move_most_army_value_distance_factored_func(
+                bot,
+                delayCities=delayCities,
+                gatherNodes=gatherNodes)
         # if bot.likely_kill_push:
         #     potThreat = bot.dangerAnalyzer.fastestPotentialThreat
         #     if potThreat is None and bot.enemy_attack_path is not None:
@@ -563,7 +587,7 @@ class BotGatherOps:
                     includeGatherTreeNodesThatGatherNegative=includeGatherTreeNodesThatGatherNegative,
                     skipTiles=skipTiles,
                     distPriorityMap=distancePriorities,
-                    leafMoveSelectionValueFunc=gatherNodeMoveSelectorFunc,
+                    leafMoveSelectionValueFuncFactory=build_gather_node_move_selector_func,
                     priorityMatrix=priorityMatrix,
                     shouldLog=logStuff,
                     # maximizeArmyGatheredPerTurn=pruneToValuePerTurn,
@@ -622,6 +646,11 @@ class BotGatherOps:
 
                 bot.gatherNodes = gatherNodes
 
+                # Tests/test_Gather.py::test_should_continue_gather_branch_after_initial_leaf_move_4_turns:
+                # rebuild the selector against the final post-prune forest so its continuation-leaf
+                # leading tiebreak is computed from the same tree that is about to move.
+                gatherNodeMoveSelectorFunc = build_gather_node_move_selector_func(bot.gatherNodes)
+
                 if bot.info_render_gather_values and priorityMatrix:
                     for t in bot._map.reachable_tiles:
                         val = priorityMatrix.raw[t.tile_index]
@@ -660,6 +689,11 @@ class BotGatherOps:
             shouldLog: bool = False,
             fastMode: bool = False
     ) -> typing.Tuple[Move | None, int, int, typing.Union[None, typing.List[GatherTreeNode]]]:
+        """
+        Build/prune the defensive gather forest and choose its first leaf move.
+        leafMoveSelectionValueFunc is used only in that final leaf-ordering step,
+        after forest construction/pruning; it does not affect forest membership.
+        """
         if useTrueValueGathered and targetArmy > -1:
             targetArmy += 1
 
@@ -919,6 +953,15 @@ class BotGatherOps:
             count += 1
         return thisNodeFoundCity, count
 
+    # NOTE on all the get_tree_move_* value funcs below: they are LEAF ORDERING
+    # functions. They score which leaf of an already-built/pruned gather forest
+    # should move next (see Gather.get_tree_moves). They do NOT decide gather-plan
+    # membership: construction (build_mst / PCST / knapsack / max-set) and the
+    # prune_mst_* passes fix which tiles are in the forest before these funcs run.
+    # A low-priority leaf remains in that forest, so the ordering func cannot by
+    # itself remove or protect it. It still chooses the move played this turn and
+    # can therefore affect future board state/replanning indirectly.
+
     @staticmethod
     def get_tree_move_default_value_func(bot: EklipZBot) -> typing.Callable[[Tile, typing.Tuple], typing.Tuple | None]:
         frPlayers = bot._map.get_teammates(bot.player.index)
@@ -929,7 +972,7 @@ class BotGatherOps:
                 (_, nextIsNotEnemyCity, negCityCount, unfriendlyTileCount, negDistFromPlayArea, army, isNotEnemyCity) = currentPriorityObject
                 army -= 1
             elif currentTile.player in frPlayers:
-                army -= currentTile.army  # we don't count the root tile in army calculations. We want to prioritize what we gather, not where it ends up.
+                army -= currentTile.army  # don't count the root/destination tile's own army in the leaf-ordering score; the score tracks army moving through the branch, not army already at the destination.
             else:
                 army += currentTile.army
             nextIsNotEnemyCity = isNotEnemyCity
@@ -962,7 +1005,7 @@ class BotGatherOps:
                 (army, nextIsNotEnemyCity, negDistFromPlayArea, isNotEnemyCity) = currentPriorityObject
                 army -= 1
             elif currentTile.player in frPlayers:
-                army -= currentTile.army  # we don't count the root tile in army calculations. We want to prioritize what we gather, not where it ends up.
+                army -= currentTile.army  # don't count the root/destination tile's own army in the leaf-ordering score; the score tracks army moving through the branch, not army already at the destination.
             else:
                 army += currentTile.army
             nextIsNotEnemyCity = isNotEnemyCity
@@ -987,19 +1030,81 @@ class BotGatherOps:
         return default_value_func
 
     @staticmethod
-    def get_tree_move_most_army_value_distance_factored_func(bot: EklipZBot, delayCities: bool = False) -> typing.Callable[[Tile, typing.Tuple], typing.Tuple | None]:
+    def _resolve_leaf_move_selection_value_func(
+            gatherNodes: typing.List[GatherTreeNode] | None,
+            leafMoveSelectionValueFunc: TreeMoveValueFunc | None,
+            leafMoveSelectionValueFuncFactory: TreeMoveValueFuncFactory | None
+    ) -> TreeMoveValueFunc | None:
+        """Resolve a leaf ordering func after forest construction, preferring a forest-aware factory."""
+        if leafMoveSelectionValueFuncFactory is not None:
+            return leafMoveSelectionValueFuncFactory(gatherNodes)
+        return leafMoveSelectionValueFunc
+
+    @staticmethod
+    def _get_last_leaf_continuation_tile_indices(bot: EklipZBot, gatherNodes: typing.List[GatherTreeNode] | None) -> typing.Set[int]:
+        """Find initial leaf sources in the subtree continuing from last_leaf_gather_move.dest.
+
+        Tests/test_Gather.py::test_should_continue_gather_branch_after_initial_leaf_move_4_turns:
+        once a gather leaf move has played, the next leaf ordering must stay on that branch instead
+        of jumping to an unrelated far leaf. This is a read-only forest walk; ordering still cannot
+        change gather membership.
+        """
+        if bot.last_leaf_gather_move is None or gatherNodes is None or len(gatherNodes) == 0:
+            return set()
+
+        continuationTileIndex = bot.last_leaf_gather_move.dest.tile_index
+        for rootNode in gatherNodes:
+            if rootNode.tile.tile_index == continuationTileIndex:
+                # Tests/test_GatherLeafMoveTracking.py::test_continuation_leaf_set_empty_when_last_leaf_dest_is_root:
+                # reaching a root completes the continuation branch. Prioritizing the root's other
+                # descendant branches would keep hijacking unrelated leaf ordering after the branch is done.
+                return set()
+
+        nodeQueue = deque((False, gatherNode) for gatherNode in gatherNodes)
+        foundContinuationTile = False
+        continuationLeafTileIndices: typing.Set[int] = set()
+
+        while nodeQueue:
+            encounteredContinuation, curGatherNode = nodeQueue.popleft()
+            encounteredContinuation = encounteredContinuation or curGatherNode.tile.tile_index == continuationTileIndex
+            if encounteredContinuation:
+                foundContinuationTile = True
+                if not curGatherNode.children:
+                    continuationLeafTileIndices.add(curGatherNode.tile.tile_index)
+
+            for child in curGatherNode.children:
+                nodeQueue.append((encounteredContinuation, child))
+
+        if not foundContinuationTile:
+            return set()
+        return continuationLeafTileIndices
+
+    @staticmethod
+    def get_tree_move_most_army_value_distance_factored_func(
+            bot: EklipZBot,
+            delayCities: bool = False,
+            gatherNodes: typing.List[GatherTreeNode] | None = None
+    ) -> typing.Callable[[Tile, typing.Tuple], typing.Tuple | None]:
+        """Build the army/distance leaf-ordering func for an already-built gather forest.
+
+        gatherNodes is required whenever the caller already has the final forest; it lets the
+        leading continuation-branch tiebreak use the same tree membership that is about to be
+        ordered. Passing None preserves the original far-leaf behavior.
+        """
         frPlayers = bot._map.get_teammates(bot.player.index)
+        continuationLeafTileIndices = BotGatherOps._get_last_leaf_continuation_tile_indices(bot, gatherNodes)
+
         def default_value_func(currentTile, currentPriorityObject):
             negCityCount = army = 0
             isNotEnemyCity = True
             if currentPriorityObject is not None:
                 if delayCities:
-                    (lastIsntDelayableCity, prioVal, army, nextIsNotEnemyCity, negDistFromPlayArea, isNotEnemyCity) = currentPriorityObject
+                    (_, lastIsntDelayableCity, prioVal, army, nextIsNotEnemyCity, negDistFromPlayArea, isNotEnemyCity) = currentPriorityObject
                 else:
-                    (prioVal, army, nextIsNotEnemyCity, negDistFromPlayArea, isNotEnemyCity) = currentPriorityObject
+                    (_, prioVal, army, nextIsNotEnemyCity, negDistFromPlayArea, isNotEnemyCity) = currentPriorityObject
                 army -= 1
             elif currentTile.player in frPlayers:
-                army -= currentTile.army  # we don't count the root tile in army calculations. We want to prioritize what we gather, not where it ends up.
+                army -= currentTile.army  # don't count the root/destination tile's own army in the leaf-ordering score; the score tracks army moving through the branch, not army already at the destination.
             else:
                 army += currentTile.army
             nextIsNotEnemyCity = isNotEnemyCity
@@ -1018,17 +1123,24 @@ class BotGatherOps:
                 army += currentTile.army
             else:
                 army -= currentTile.army
+            # Ordering only (see note above): prioVal decides which leaf moves next
+            # within the current forest. It cannot remove a tile from forest membership;
+            # any later-gather effect is indirect through which move is played now.
             prioVal = army - 5 * negDistFromPlayArea
             if DebugHelper.IS_DEBUG_OR_UNIT_TEST_MODE and currentTile.coords in [(9,12), (2,15), (2, 14), (9,11), (2,8)]:
                 logbook.info(f'prio at {currentTile} = {prioVal} (dist={-negDistFromPlayArea}, army={army}), {currentPriorityObject}')
 
+            # Tests/test_Gather.py::test_should_continue_gather_branch_after_initial_leaf_move_4_turns:
+            # this leading tuple element only reorders leaves inside the already-built forest. When
+            # there is no continuation leaf set it is uniformly False and the original ordering is unchanged.
+            isContinuationLeaf = currentTile.tile_index in continuationLeafTileIndices
             if delayCities:
                 # When delayCities is True, set isntDelayableCity to False for cities/generals (making them lower priority)
-                # This causes cities/generals to be gathered last when not defending economy
+                # in leaf execution order only. They remain in the gather forest; this neither prunes them nor changes plan membership.
                 isntDelayableCity = not (currentTile.isGeneral or currentTile.isCity)
-                return isntDelayableCity, prioVal, army, nextIsNotEnemyCity, negDistFromPlayArea, isNotEnemyCity
+                return isContinuationLeaf, isntDelayableCity, prioVal, army, nextIsNotEnemyCity, negDistFromPlayArea, isNotEnemyCity
             else:
-                return prioVal, army, nextIsNotEnemyCity, negDistFromPlayArea, isNotEnemyCity
+                return isContinuationLeaf, prioVal, army, nextIsNotEnemyCity, negDistFromPlayArea, isNotEnemyCity
 
         return default_value_func
 
@@ -1045,12 +1157,73 @@ class BotGatherOps:
         return default_value_func
 
     @staticmethod
+    def _is_same_move_ignore_half(first: Move, second: Move) -> bool:
+        return (first.source.x == second.source.x
+                and first.source.y == second.source.y
+                and first.dest.x == second.dest.x
+                and first.dest.y == second.dest.y)
+
+    @staticmethod
+    def update_last_leaf_gather_move(bot: EklipZBot) -> None:
+        """Update the cross-turn gather-branch continuation move from the last actually submitted move.
+
+        UnitTests/test_GatherLeafMoveTracking.py: this deliberately reads history.move_history,
+        not bot.last_move. History is overwritten by explicit sim move queueing and is absent on
+        dropped/no-move turns, while bot.last_move can be a stale selected-but-not-submitted move.
+        """
+        if bot.is_pre_resume_init_turn:
+            return
+
+        if bot.skip_leaf_gather_move_update_for_resume:
+            # UnitTests/test_GatherLeafMoveTracking.py::test_last_leaf_gather_move_survives_txtmap_round_trip:
+            # the transient candidate list cannot round-trip through the txtmap, so the first
+            # post-resume init must not reinterpret that missing list as proof that a non-gather
+            # move displaced the serialized continuation.
+            bot.skip_leaf_gather_move_update_for_resume = False
+            bot.last_leaf_moves.clear()
+            return
+
+        lastMove: Move | None = None
+        if bot._map.turn - 1 in bot.history.move_history:
+            lastMove = bot.history.move_history[bot._map.turn - 1][0]
+
+        if bot._map.cycleTurn == 0:
+            # UnitTests/test_GatherLeafMoveTracking.py::test_new_round_resets_last_leaf_gather_move:
+            # a new round starts a fresh gather plan; never carry last round's branch continuation forward.
+            bot.last_leaf_gather_move = None
+            bot.last_leaf_moves.clear()
+            return
+
+        foundLeafMove = False
+        if lastMove is not None:
+            for possibleGatherMove in bot.last_leaf_moves:
+                if BotGatherOps._is_same_move_ignore_half(possibleGatherMove, lastMove):
+                    bot.viewInfo.add_info_line(f'Latest last_leaf_gather_move now {possibleGatherMove} (was {bot.last_leaf_gather_move})')
+                    bot.last_leaf_gather_move = possibleGatherMove
+                    foundLeafMove = True
+                    break
+
+        if (not foundLeafMove
+                and bot.last_leaf_gather_move is not None
+                and lastMove is not None
+                and lastMove.source.x == bot.last_leaf_gather_move.dest.x
+                and lastMove.source.y == bot.last_leaf_gather_move.dest.y):
+            bot.viewInfo.add_info_line(f'Dropping last_leaf_gather_move {bot.last_leaf_gather_move} because it got moved somewhere by a non-gather.')
+            bot.last_leaf_gather_move = None
+
+        bot.last_leaf_moves.clear()
+
+    @staticmethod
     def get_tree_move_default(
             bot: EklipZBot,
             gathers: typing.List[GatherTreeNode],
             valueFunc: typing.Callable[[Tile, typing.Tuple], typing.Tuple | None] | None = None,
             pop: bool = False
     ) -> Move | None:
+        # valueFunc is a leaf ORDERING function only (see Gather.get_tree_moves
+        # docstring): it selects which leaf of the already-built/pruned forest moves
+        # this turn. It does not change gather-plan membership - tree membership
+        # was decided by construction and the prune_mst_* passes before this call.
         if valueFunc is None:
             valueFunc = BotGatherOps.get_tree_move_default_value_func(bot)
 
@@ -1065,9 +1238,16 @@ class BotGatherOps:
                     break
             if newMove is not None and newMove.source.player == bot.general.player:
                 bot.viewInfo.add_info_line(f'GTMD RET BAD {move} - Replacing with {newMove}')
-                return newMove
-            bot.viewInfo.add_info_line(f'GTMD RET BAD {move} NO GOOD MOVE FOUND')
-            return None
+                move = newMove
+            else:
+                bot.viewInfo.add_info_line(f'GTMD RET BAD {move} NO GOOD MOVE FOUND')
+                move = None
+
+        # UnitTests/test_GatherLeafMoveTracking.py: speculative pop=True materialization walks are
+        # not current-turn leaf selections. Every non-pop candidate is tracked even if the plan that
+        # produced it loses the knapsack; the next init reconciles this list against the actual move.
+        if move is not None and not pop:
+            bot.last_leaf_moves.append(move)
         return move
 
     @staticmethod
@@ -1088,8 +1268,15 @@ class BotGatherOps:
             skipTiles: TileSet | None = None,
             shouldLog: bool = False,
             fastMode: bool = False,
-            minTurnsForMaxArmyGatheredPerTurn: int = 0
+            minTurnsForMaxArmyGatheredPerTurn: int = 0,
+            leafMoveSelectionValueFuncFactory: TreeMoveValueFuncFactory | None = None
     ) -> typing.Tuple[Move | None, int, int, typing.Union[None, typing.List[GatherTreeNode]]]:
+        """
+        Build/prune the gather forest and choose its first leaf move.
+        leafMoveSelectionValueFunc and leafMoveSelectionValueFuncFactory are used only in
+        that final leaf-ordering step, after forest construction/pruning; they do not affect
+        forest membership. The factory form receives the final forest before building the func.
+        """
         if useTrueValueGathered and targetArmy > -1:
             targetArmy += 1
 
@@ -1138,7 +1325,13 @@ class BotGatherOps:
                 bot.info(
                     f"pcst gath achieved {totalValue} turns {gathCapPlan.gather_turns} (target turns {gatherTurns})")
                 if totalValue > targetArmy - gatherTurns // 2:
-                    move = BotGatherOps.get_tree_move_default(bot, gatherNodes, valueFunc=leafMoveSelectionValueFunc)
+                    move = BotGatherOps.get_tree_move_default(
+                        bot,
+                        gatherNodes,
+                        valueFunc=BotGatherOps._resolve_leaf_move_selection_value_func(
+                            gatherNodes,
+                            leafMoveSelectionValueFunc,
+                            leafMoveSelectionValueFuncFactory))
                     if move is not None:
                         bot.gatherNodes = gatherNodes
                         return BotRepetition.move_half_on_repetition(bot, move, 4), totalValue, turns, gatherNodes
@@ -1167,7 +1360,13 @@ class BotGatherOps:
                     minTurns=minTurnsForMaxArmyGatheredPerTurn,
                     viewInfo=bot.viewInfo if bot.info_render_gather_values else None)
 
-            gatherMove = BotGatherOps.get_tree_move_default(bot, gatherNodes, valueFunc=leafMoveSelectionValueFunc)
+            gatherMove = BotGatherOps.get_tree_move_default(
+                bot,
+                gatherNodes,
+                valueFunc=BotGatherOps._resolve_leaf_move_selection_value_func(
+                    gatherNodes,
+                    leafMoveSelectionValueFunc,
+                    leafMoveSelectionValueFuncFactory))
             value = 0
             turns = 0
             for node in gatherNodes:
@@ -1269,7 +1468,13 @@ class BotGatherOps:
             logbook.info(
                 f"gather_to_target_tiles totalValue was {totalValue}. Setting gatherNodes for visual debugging regardless of using them")
             if totalValue > targetArmy - gatherTurns // 2:
-                move = BotGatherOps.get_tree_move_default(bot, gatherNodes, valueFunc=leafMoveSelectionValueFunc)
+                move = BotGatherOps.get_tree_move_default(
+                    bot,
+                    gatherNodes,
+                    valueFunc=BotGatherOps._resolve_leaf_move_selection_value_func(
+                        gatherNodes,
+                        leafMoveSelectionValueFunc,
+                        leafMoveSelectionValueFuncFactory))
                 if move is not None:
                     bot.gatherNodes = gatherNodes
                     return BotRepetition.move_half_on_repetition(bot, move, 4), totalValue, turns, gatherNodes
@@ -1294,6 +1499,13 @@ class BotGatherOps:
             maximizeArmyGatheredPerTurn: bool = False,
             shouldLog: bool = False
     ) -> typing.Tuple[Move | None, int, int, typing.Union[None, typing.List[GatherTreeNode]]]:
+        """
+        Build a greedy gather forest and choose its first leaf move. In this
+        wrapper valueFunc is only the post-construction leaf-ordering func passed
+        to get_tree_move_default; it is not forwarded into greedy_backpack_gather
+        and therefore cannot affect forest membership. priorityFunc is currently
+        unused by this wrapper.
+        """
         gatherNodes = Gather.greedy_backpack_gather(
             bot._map,
             targets,

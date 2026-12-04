@@ -410,6 +410,14 @@ class BotExplorationOps:
                 emergencePathPenalty = BotTargeting.build_emergence_path_consistency_penalty(
                     bot,
                     expectedGeneralDistance)
+            # Inactive fairness is a neutral all-1.0 matrix: the per-tile
+            # weight read stays unconditional, and this hoisted factor zeroes
+            # the additive contribution in one multiply. A uniform
+            # +SCALE-per-tile offset would shift scorePerMove upward on every
+            # FFA/custom game and trip the absolute finishing_exploration
+            # thresholds below.
+            sfHuntingFactor = (
+                1.0 if bot.armyTracker.spawn_fairness_active else 0.0)
             node = path.start
             while node is not None:
                 tileIndex = node.tile.tile_index
@@ -427,12 +435,12 @@ class BotExplorationOps:
                             1.0 - emergencePathPenalty.raw[tileIndex])
                     score += emergenceLocality
                     # UnitTests/test_SpawnFairness.py::SpawnFairnessTests.test_hunting_contribution_uses_two_emergence_scale - keep this hunting bonus comparable to emergence's square-root score.
-                    if bot.armyTracker.spawn_fairness_active:
-                        spawnFairnessWeight = (
-                            bot.armyTracker.spawn_fairness_weights_by_player[
-                                bot.targetPlayer].raw[tileIndex])
-                        score += spawn_fairness_hunting_value(
-                            spawnFairnessWeight)
+                    spawnFairnessWeight = (
+                        bot.armyTracker.spawn_fairness_weights_by_player[
+                            bot.targetPlayer].raw[tileIndex])
+                    score += (
+                        spawn_fairness_hunting_value(spawnFairnessWeight)
+                        * sfHuntingFactor)
                 for adj in node.tile.adjacents:
                     if not adj.discovered and (not onlyHuntGeneral or enGenPositions[adj]):
                         tilesRevealed.add(adj)

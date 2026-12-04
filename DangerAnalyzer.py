@@ -108,9 +108,13 @@ class ThreatObj(object):
 
 
 class DangerAnalyzer(object):
-    def __init__(self, map):
+    def __init__(self, map, opponent_tracker=None):
         self.nonGeneralTargets: typing.List[Tile] = []
         self.map: MapBase = map
+        self.opponentTracker = opponent_tracker
+        """OpponentTracker | None - used to size each enemy's expected fog gather when deciding
+        whether a small stationary enemy tile can source a kill threat. None in unit tests that
+        construct DangerAnalyzer directly; suppression is then disabled."""
         self.fastestVisionThreat: ThreatObj | None = None
         self.fastestThreat: ThreatObj | None = None
         self.fastestCityThreat: ThreatObj | None = None
@@ -134,19 +138,27 @@ class DangerAnalyzer(object):
 
         self.defenseless_modifier: bool = self.map.modifiers_by_id[MODIFIER_DEFENSELESS]
         self._army_analysis_cache: typing.Dict[typing.Tuple[int, int, int, int], ArmyAnalyzer] = {}
+        self.suppressed_small_tile_sources: typing.List[typing.Tuple[Tile, int]] = []
+        """(source tile, opponent's largest expected fog gather tile size) entries for kill-threat
+        candidates suppressed by _is_small_stationary_threat_source during this analyze() pass.
+        Surfaced via viewInfo by calculate_general_danger so suppressed sources are visible."""
 
     def __getstate__(self):
         state = self.__dict__.copy()
         if "map" in state:
             del state["map"]
+        if "opponentTracker" in state:
+            del state["opponentTracker"]
         return state
 
     def __setstate__(self, state):
         self.__dict__.update(state)
         self.map = None
+        self.opponentTracker = None
 
     def analyze(self, defenseTiles: typing.List[Tile], depth: int, armies: typing.Dict[Tile, Army]):
         self._army_analysis_cache.clear()
+        self.suppressed_small_tile_sources.clear()
         general = self.map.generals[self.map.player_index]
         self.scan(general)
 
@@ -211,8 +223,14 @@ class DangerAnalyzer(object):
                         searchingPlayer=player.index,
                         dontEvacCities=False,
                         dupeThreshold=2)
-                    if path is not None and (curThreat is None or path.length < curThreat.length or (
-                            path.length == curThreat.length and path.value > curThreat.value)):
+                    if path is not None and (
+                            curThreat is None
+                            or path.length < curThreat.length
+                            or (path.length == curThreat.length and path.value > curThreat.value)
+                            # Tests/test_Defense.py::DefenseTests.test_should_not_create_phantom_threats_from_small_enemy_tiles:
+                            # deterministic start-coord fallback for equal length+value.
+                            or (path.length == curThreat.length and path.value == curThreat.value
+                                and (path.start.tile.x, path.start.tile.y) < (curThreat.start.tile.x, curThreat.start.tile.y))):
                         # self.viewInfo.addSearched(path[1].tile)
                         logbook.info(f"dest BFS found VISION against our general:\n{str(path)}")
                         curThreat = path
@@ -393,6 +411,35 @@ class DangerAnalyzer(object):
 
         return threatList
 
+    def _is_small_stationary_threat_source(self, tile: Tile, armies: typing.Dict[Tile, Army]) -> bool:
+        """
+        Tests/test_Defense.py::DefenseTests.test_should_not_create_phantom_threats_from_small_enemy_tiles:
+        Kill threats sourced from a small enemy tile (army <= the largest tile the opponent
+        tracker expects that player to be gathering in the fog) are not real attacks unless we
+        just saw the tile move. A parked garrison only mints phantom threats -> phantom trackers
+        (via build_intercept_plans get_army_at) -> wasted interception plans that flip-flop
+        between equal candidates every turn, because the source is not actually attacking.
+
+        @param tile: the threat path's source tile
+        @param armies: the army tracker armies dict (only consulted for recent-move evidence)
+        @return: True when the tile is an enemy tile too small to be an attack launch AND has not
+        moved within the last two turns.
+        """
+        if self.opponentTracker is None:
+            return False
+        if tile.player < 0 or self.map.is_player_on_team_with(tile.player, self.map.player_index):
+            return False
+        # compare movable army (army-1, what the tile can actually send) to the largest tile the
+        # opponent is expected to be gathering in the fog - same scale the tracker v2 value uses.
+        if tile.army - 1 > self.opponentTracker.get_player_gather_queue(tile.player).cur_max_tile_size:
+            return False
+        if tile.lastMovedTurn > self.map.turn - 2:
+            return False
+        army = armies.get(tile, None)
+        if army is not None and army.last_moved_turn > self.map.turn - 2:
+            return False
+        return True
+
     def getFastestThreat(
             self,
             depth: int,
@@ -465,11 +512,26 @@ class DangerAnalyzer(object):
 
                 oppEcon = player.tileCount + player.cityCount * 25
                 usEcon = genPlayer.tileCount + genPlayer.cityCount * 25
-                if oppEcon > usEcon * 1.25 and player.score > genPlayer.score * 0.9 and isFfaMode:
-                    continue
+                # Tests/test_Defense.py::DefenseTests.test_should_reinforce_general_against_adjacent_enemy_stack
+                # The runaway-opponent econ skips are about distant enemies we
+                # can't out-econ anyway; they must never blind us to a stack
+                # that can move onto our general next turn (observed live:
+                # f4 at 18,2 adjacent to the 2-army general was skipped because
+                # f out-scored us, fastestThreat stayed None, THREAT DEFENSE
+                # never ran, and the danger-tile code chased a 3-turn kill path
+                # instead). A non-adjacent opponent cannot kill next turn, so
+                # only stacks beside the general bypass the skip.
+                oppHasStackAdjacentToGeneral = False
+                for oppTile in self.playerTiles[player.index]:
+                    if oppTile.army > 1 and general in oppTile.movable:
+                        oppHasStackAdjacentToGeneral = True
+                        break
+                if not oppHasStackAdjacentToGeneral:
+                    if oppEcon > usEcon * 1.25 and player.score > genPlayer.score * 0.9 and isFfaMode:
+                        continue
 
-                if player.score > genPlayer.score * 1.25 and oppEcon > usEcon * 1.0 and isFfaMode:
-                    continue
+                    if player.score > genPlayer.score * 1.25 and oppEcon > usEcon * 1.0 and isFfaMode:
+                        continue
 
                 defendableFromPlayers.add(player.index)
 
@@ -507,10 +569,27 @@ class DangerAnalyzer(object):
                     if skipPath:
                         path = None
 
+                # Tests/test_Defense.py::DefenseTests.test_should_not_create_phantom_threats_from_small_enemy_tiles:
+                # a parked enemy garrison is not an attack launch. Without this, the dest BFS
+                # happily sources a "kill path" from any stationary small tile every turn, and
+                # interception planning then mints/scraps a tracker on that tile each pass.
+                if path is not None and self._is_small_stationary_threat_source(path.start.tile, armies):
+                    largestExpectedFogGather = self.opponentTracker.get_player_gather_queue(path.start.tile.player).cur_max_tile_size
+                    logbook.info(
+                        f'skipping kill threat candidate from small stationary enemy tile {path.start.tile} '
+                        f'({path.start.tile.army - 1}a movable <= largest expected fog gather {largestExpectedFogGather}): {path}')
+                    self.suppressed_small_tile_sources.append((path.start.tile, largestExpectedFogGather))
+                    path = None
+
                 if (path is not None
                         and (curThreat is None
                             or path.length < curThreat.length
-                            or (path.length == curThreat.length and path.value > curThreat.value))):
+                            or (path.length == curThreat.length and path.value > curThreat.value)
+                            # Tests/test_Defense.py::DefenseTests.test_should_not_create_phantom_threats_from_small_enemy_tiles:
+                            # equal length+value candidates must pick a stable winner on
+                            # path.start coords or the chosen threat source jitters turn to turn.
+                            or (path.length == curThreat.length and path.value == curThreat.value
+                                and (path.start.tile.x, path.start.tile.y) < (curThreat.start.tile.x, curThreat.start.tile.y)))):
                     # If there is NOT another path to our target that doesn't hit the same tile next to our target,
                     # then we can use one extra turn on defense gathering to that 'saveTile'.
                     lastTile = path.tail.prev.tile
@@ -609,7 +688,14 @@ class DangerAnalyzer(object):
                     logbook.info(
                         f"Army tile mismatch threat searcher found a path! Army {str(army)}, path {str(path)}")
                     if path.value > 0 and (
-                            curThreat is None or path.length < curThreat.length or (path.value > curThreat.value and path.length == curThreat.length)):
+                            curThreat is None
+                            or path.length < curThreat.length
+                            or (path.value > curThreat.value and path.length == curThreat.length)
+                            # Tests/test_Defense.py::DefenseTests.test_should_not_create_phantom_threats_from_small_enemy_tiles:
+                            # deterministic start-coord fallback for equal length+value, same as
+                            # the dest-BFS comparison above, so equal threats never jitter.
+                            or (path.value == curThreat.value and path.length == curThreat.length
+                                and (path.start.tile.x, path.start.tile.y) < (curThreat.start.tile.x, curThreat.start.tile.y))):
                         logbook.info(f'Replacing threat {curThreat} with {path} from army {army}')
                         curThreat = path
                     army.include_path(path)

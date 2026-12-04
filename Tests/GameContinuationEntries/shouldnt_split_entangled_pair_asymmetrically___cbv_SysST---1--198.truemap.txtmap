@@ -1,0 +1,61 @@
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+                         M              M    M    a1   a1   a1   aG17 a1   a2   a2   M         M
+                    M                        M    a1   M    M    a1   a1   a1   a2   a106 C42       M
+          M                        a2             M              M    a1   a1        a1        M
+M    C47                 M         a1   a1   M              M    a1   a1   a1   a2   a1
+               M              M         a1   a1   a1   a1   a1   a1   M    a1   M    a1   M         M
+M    M              M                   M                                  a1   M    a1   a2   a2
+     M    M                             M         C43       M    M    a2   a1   a1   a1   a2   M
+                    M                                  M              M         M    aC4  a1   M    M
+          M    M    M              M         M    M         M              M         M    a1   a1   C40
+M         M                                  C41  M              M    M    M              a1   M
+                    M                                  M                        a1   a1   a1   M    b3
+     C44       M         M              M    C41       M         M    b2   b2   a1   a1   b2   b2   b1
+          M                   M         M         b2   b2   b2   b2   b2   M    a2   a2   a2   C42  b1
+M                                                 b2        b2   M    bC5  b1   b2   M    M    b3   b3
+M                                                 b1   M    b2   b49  b1   b1   M    b3   b3   b3   b3
+                                             M    b1   b1   b1   b5   M    M    b1   b1   b1   M    b3
+                         M              M         b2        M    b1   b1   b1   b1   M    b2   M    M
+                                        M    M    b1   b1   b1   b1   b2   M    M    b2   bG30 b1   b1
+                                   b1   b1   b1   b1   M    b1   b1   M    M    M    b2   b2   M
+          C47                      M    b1   b1   b1   b1   b1   b1   b1   b1   b3   b3   b2   b2   M
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+turn=198
+player_index=1
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=0
+mode=1v1
+aUsername=zzd_bot release
+aStars=70
+aScore=190
+aTiles=54
+aStandingArmy=136
+aCityCount=2
+aGeneral=13,0
+aDead=False
+aLeftGame=False
+aLeftGameTurn=-1
+aAggressionFactor=67
+aDelta25Tiles=3
+aDelta25Score=102
+aCityGainedTurn=141
+aCityLostTurn=0
+aLastSeenMoveTurn=189
+aKnowsKingLocation=False
+bUsername=Human.exe
+bStars=77
+bScore=197
+bTiles=71
+bStandingArmy=126
+bCityCount=2
+bGeneral=18,17
+bDead=False
+bLeftGame=True
+bLeftGameTurn=334
+bAggressionFactor=5
+bDelta25Tiles=4
+bDelta25Score=70
+bCityGainedTurn=0
+bCityLostTurn=0
+bLastSeenMoveTurn=198
+bKnowsKingLocation=False

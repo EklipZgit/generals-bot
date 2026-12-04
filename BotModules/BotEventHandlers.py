@@ -157,6 +157,21 @@ class BotEventHandlers:
             bot.win_condition_analyzer.record_city_capture(tile, tile.player, army=tile.army)
             bot.armyTracker.add_need_to_track_city(tile)
 
+            # Tests/test_CityContestation.py::CityContestationTests.test_should_capture_and_contest_city_3_17_when_winning:
+            # taking an enemy's city means they will retaliate: charge their aggression factor
+            # heavily up front, symmetric to the (tileScore+5)*10 the murderer pays below when
+            # they take one of OUR cities. The natural machinery then does the rest - the
+            # pacifism threshold, the exclusive-target lock, and target scoring all key off
+            # aggression_factor, which decays naturally if they never actually retaliate.
+            if (tile.delta.newOwner == bot._map.player_index
+                    and tile.delta.oldOwner >= 0
+                    and not bot._map.is_player_on_team_with(tile.delta.oldOwner, bot._map.player_index)):
+                previousOwner = bot._map.players[tile.delta.oldOwner]
+                previousOwner.aggression_factor += 150
+                bot.viewInfo.add_info_line(
+                    f'aggression +150 p{tile.delta.oldOwner} ({bot._map.usernames[tile.delta.oldOwner]}): '
+                    f'we captured their city {tile}, they will retaliate')
+
             if tile.delta.oldOwner == -1 or tile.delta.newOwner == -1:
                 bot.board_analysis.should_rescan = True
                 bot._map.distance_mapper.recalculate()
@@ -236,8 +251,12 @@ class BotEventHandlers:
         if tile.isCity and tile.player != -1:
             bot.board_analysis.should_rescan = True
             bot._map.distance_mapper.recalculate()
+            # pathability changed (eg enemy captured a city we now discovered) - the
+            # CityAnalyzer loop-exploitability cache invalidates on this same boundary.
+            bot.cityAnalyzer.reset_reachability()
         if tile.isCity and tile.player == -1 and tile.delta.oldOwner != -1:
             bot._map.distance_mapper.recalculate()
+            bot.cityAnalyzer.reset_reachability()
 
         if tile.player >= 0:
             player = bot._map.players[tile.player]
@@ -265,6 +284,9 @@ class BotEventHandlers:
 
             if tile.delta.oldOwner == -1 or tile.player == -1:
                 bot._map.distance_mapper.recalculate()
+                # discovered city ownership flip = pathability change; loop cache lives on
+                # the same generation boundary as the distance mapper.
+                bot.cityAnalyzer.reset_reachability()
 
         if tile.delta.gainedSight and tile.player >= 0:
             bot.opponent_tracker.notify_player_tile_revealed(tile)

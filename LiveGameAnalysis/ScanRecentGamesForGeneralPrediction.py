@@ -23,28 +23,35 @@ Metrics (each metric's argmax set over valid candidate tiles is that metric's
                    1.0 means the candidate's shortest route to our general
                    explains every observed emergence source (row only
                    emitted when a penalty matrix exists for the turn)
-  sf1/10 sf1/5 sf1/4 sf1/3 sf1/2
-                   pseudo-metrics: the top X fraction of candidates sorted by
-                   raw spawn-fairness weight, graded like an argmax set.
-                   hit% = truth inside the top slice; max_val = the top
-                   weight in the slice. Measures how predictive a fairness
-                   threshold
-                   is rather than the weight curve itself (the raw weight
-                   plateau ties nearly every candidate at the same max).
-  connectedSpread  fog-land BFS spread seeded from coreConnected tiles
-  coreBase         per-core-seed base value (emg*4 + distToEmg*20); nonzero
-                   only on coreConnected tiles
-  precontact       'u' undiscovered-priorities grid (pre-contact scorer)
+  fair3            spawn-fairness weight^3 — the strongest single
+                   elimination signal (only while fairness is active)
+  fairEd           edBonus * fairness^3 — emergence-distance bonus only on
+                   high-fairness tiles (only while fairness is active)
+  connectedDist    distance-graded connected set: 6 inside, decaying to 0
+                   at distance 6
   connected        1.0 if the tile is in the fog-land connected set
+  tFairEd85        max(0, fairEd - 0.85 * max_fairEd) — the fairEd factor
+                   of the corpus-champion live pick formula
+  tGate20          max(0, pathConsistency - 0.20 * max_gate) — the gate
+                   factor of the champion pick formula
+  tFairEd85*tGate20  the deployed pick product (BotTargeting's argmax when
+                   prerequisites exist)
+  nEmg+edB         normalized emgLocality + normalized edBonus — strongest
+                   safe normalized-sum elimination candidate
+  nEmg+edB+gate    nEmg+edB plus normalized pathConsistency
   predicted        pseudo-metric for the serialized
                    targetPlayerExpectedGeneralLocation pick: closest and
                    furthest are both that tile's manhattan distance to the
                    true general (what the live composite actually chose)
 
-(everOwned was dropped: any tile the enemy has been SEEN owning was visible
-at ownership time, so its general-hood is already resolved and it can never
-be a valid candidate — the column was identically 0.0 with every candidate
-tied at the max, a trivial 100% hit with no discriminative content.)
+(The broad metric sweep is complete — ~800 generated products/masks/slices
+were evaluated on the 300-replay corpus and pruned to the set above:
+everything not listed either failed as a truth ranker, failed as an
+eliminator, or was redundant with a kept signal. everOwned was dropped even
+earlier: any tile the enemy has been SEEN owning was visible at ownership
+time, so its general-hood is already resolved and it can never be a valid
+candidate — the column was identically 0.0 with every candidate tied at the
+max, a trivial 100% hit with no discriminative content.)
 
 Per turn, per metric: max value, argmax set size, closest/furthest manhattan
 distance of the argmax set to the true general, the metric's value AT the
@@ -118,6 +125,88 @@ REPLAY_DUMP_CACHE_ROOT = Path(r'C:\cascade-debug-output\generals-bot\replay-dump
 REPLAY_DUMP_CACHE_MAX_AGE_DAYS = 7
 TRUMAP_DUMP_TIMEOUT_S = 240
 
+# Extra log roots always merged into the scan on top of --scan-root; folders
+# are deduped by name so a replay backed up in two places is only evaluated
+# once (the --scan-root copy wins).
+EXTRA_SCAN_ROOTS: typing.Tuple[str, ...] = (
+    r'C:\KeptGeneralsLogs\1v1GenPredictData',)
+
+# Threshold-shifted 'floor' metrics: tX[tile] = max(0, X[tile] - T * max_X)
+# where max_X is that turn's candidate max — a DYNAMIC cutoff. Tiles below the
+# floor become 0 so any product containing the mask eliminates them outright.
+# Only the deployed pick formula's two factors remain — the full mask sweep
+# ran on the 300-replay corpus and selected these fractions (worst-case
+# distance from truth, then hit%).
+SHIFT_BASES: typing.Dict[str, typing.Tuple[str, float]] = {
+    'tFairEd85': ('fairEd', 0.85),
+    'tGate20': ('pathConsistency', 0.20),
+}
+
+# Normalized-sum composites: each term is base_value / turn_max (so every
+# signal lands in [0,1] on the same scale) multiplied by its weight. Products
+# are hard-AND (one zero kills the tile); sums are soft-OR — complementary
+# evidence where strength on one axis can compensate weakness on another.
+# 'n' prefix = normalized. Evaluated post-pass alongside the masks.
+# The wide sweep is done: these two are the zero-kill elimination candidates.
+SUM_COMBOS: typing.List[
+        typing.Tuple[str, typing.List[typing.Tuple[str, float]]]] = [
+    ('nEmg+edB', [('emgLocality', 1.0), ('edBonus', 1.0)]),
+    ('nEmg+edB+gate', [('emgLocality', 1.0), ('edBonus', 1.0),
+                       ('pathConsistency', 1.0)]),
+]
+
+# Conditions a base metric needs for its value to be meaningful; a combo only
+# emits on turns where every base's requirement holds (mirrors how the
+# pathConsistency / fairEd / connected* rows already gate themselves).
+COMBO_BASE_REQUIRES: typing.Dict[str, typing.FrozenSet[str]] = {
+    'pathConsistency': frozenset({'penalty'}),
+    'fair3': frozenset({'sf'}),
+    'fairEd': frozenset({'sf'}),
+    'connected': frozenset({'conn'}),
+    'connectedDist': frozenset({'conn'}),
+}
+for _mask, (_base, _t) in SHIFT_BASES.items():
+    COMBO_BASE_REQUIRES[_mask] = COMBO_BASE_REQUIRES.get(_base, frozenset())
+
+# The corpus-champion pick product — exactly what the live scorer computes
+# (BotTargeting.get_predicted_target_player_general_location). The full
+# factor-disjoint product enumeration ran its course on the 300-replay
+# corpus; only this survived as a production formula.
+GENERATED_COMBOS: typing.List[typing.Tuple[str, typing.Tuple[str, ...]]] = [
+    ('tFairEd85*tGate20', ('tFairEd85', 'tGate20')),
+]
+
+# combo name -> union of availability requirements across its bases.
+COMBO_REQUIRES: typing.Dict[str, typing.FrozenSet[str]] = {
+    name: frozenset().union(
+        *(COMBO_BASE_REQUIRES.get(b, frozenset()) for b in bases))
+    for name, bases in GENERATED_COMBOS}
+
+# sum name -> union of availability requirements across its terms.
+SUM_REQUIRES: typing.Dict[str, typing.FrozenSet[str]] = {
+    name: frozenset().union(
+        *(COMBO_BASE_REQUIRES.get(b, frozenset()) for b, _w in terms))
+    for name, terms in SUM_COMBOS}
+
+
+def _combo_description(bases: typing.Tuple[str, ...]) -> str:
+    """Plain-language description for an auto-generated product composite."""
+    union_reqs = frozenset().union(
+        *(COMBO_BASE_REQUIRES.get(b, frozenset()) for b in bases))
+    gates = []
+    if 'sf' in union_reqs:
+        gates.append('spawn fairness active')
+    if 'penalty' in union_reqs:
+        gates.append('a path-consistency penalty matrix exists')
+    if 'conn' in union_reqs:
+        gates.append('the connected set exists')
+    suffix = (
+        f" Only emitted while {' and '.join(gates)}." if gates else '')
+    return (
+        'Auto-generated factor-disjoint product: '
+        + ' * '.join(bases) + '.' + suffix)
+
+
 # Order here is the report row order. 'predicted' is a pseudo-metric for the
 # bot's serialized pick rather than a per-tile score.
 ALL_METRICS: typing.List[str] = [
@@ -127,17 +216,14 @@ ALL_METRICS: typing.List[str] = [
     'emgLocality',
     'edBonus',
     'pathConsistency',
-    'sf1/10',
-    'sf1/5',
-    'sf1/4',
-    'sf1/3',
-    'sf1/2',
-    'connectedSpread',
-    'coreBase',
-    'precontact',
+    'fair3',
+    'fairEd',
+    'connectedDist',
     'connected',
     'predicted',
-]
+] + [mask for mask in SHIFT_BASES] + [
+    name for name, _bases in GENERATED_COMBOS] + [
+    name for name, _terms in SUM_COMBOS]
 
 # Human-readable meaning of each metric row, emitted in the summary CSV's
 # 'description' column and the report's METRIC LEGEND block.
@@ -160,41 +246,45 @@ METRIC_DESCRIPTIONS: typing.Dict[str, str] = {
         'shortest route to our general can explain every observed emergence '
         'source. Multiplier on ed, not an additive term. Only emitted on '
         'turns where a penalty matrix exists.'),
-    'sf1/10': (
-        'Top 10% of candidates by raw spawn-fairness weight, graded as a '
-        'set: hit% = truth inside the top slice, max_val = the top weight '
-        'in the slice. Tests whether elite fairness picks out the general.'),
-    'sf1/5': (
-        'Top 20% of candidates by raw spawn-fairness weight, graded as a '
-        'set: hit% = truth inside the top slice, max_val = the top weight '
-        'in the slice.'),
-    'sf1/4': (
-        'Top 25% of candidates by raw spawn-fairness weight, graded as a '
-        'set: hit% = truth inside the top slice, max_val = the top weight '
-        'in the slice.'),
-    'sf1/3': (
-        'Top 33% of candidates by raw spawn-fairness weight, graded as a '
-        'set: hit% = truth inside the top slice, max_val = the top weight '
-        'in the slice.'),
-    'sf1/2': (
-        'Top 50% of candidates by raw spawn-fairness weight, graded as a '
-        'set: hit% = truth inside the top slice, max_val = the top weight '
-        'in the slice.'),
-    'connectedSpread': (
-        'Fog-land BFS spread seeded from core-connected tiles with '
-        'base/(dist+4) decay — how deep inside the enemy-connected fog '
-        'region the tile sits, weighted toward emergence sources'),
-    'coreBase': (
-        'BFS seed value on core-connected tiles only: emg*4 + distToEmg*20; '
-        '0 elsewhere. Mostly a plateau over the enemy core region — a '
-        'membership signal, not a ranker.'),
-    'precontact': "'u' undiscovered-priorities grid — the pre-contact general-location scorer",
+    'fair3': (
+        'Raw spawn-fairness weight^3 as an argmax metric — a plateau over '
+        'the max-weight tiles. Only while fairness is active.'),
+    'fairEd': (
+        'edBonus * fairness^3 — emergence-distance bonus scaled by the '
+        'cubed spawn-fairness weight, so it only counts on high-fairness '
+        'tiles. Only emitted while spawn fairness is active.'),
+    'connectedDist': (
+        'Distance-graded connected set: 6 for member tiles, 5 at distance '
+        '1, 4 at distance 2, ... 0 beyond distance 5 — a smoothed '
+        'membership band rather than a binary mask'),
     'connected': '1.0 if the tile is in the fog-land connected set (enemy-connected fog)',
+    'tFairEd85': (
+        'max(0, fairEd - 0.85 * turn_max) — the fairEd factor of the '
+        'deployed pick product. Tiles under the corpus-derived fairEd floor '
+        'are zeroed so the product cannot pick them.'),
+    'tGate20': (
+        'max(0, pathConsistency - 0.20 * turn_max) — the gate factor of the '
+        'deployed pick product.'),
     'predicted': (
         'Serialized targetPlayerExpectedGeneralLocation — the live '
         'composite pick. closest and furthest are both its manhattan '
         'distance to the true general.'),
 }
+METRIC_DESCRIPTIONS.update(
+    {name: _combo_description(bases) for name, bases in GENERATED_COMBOS})
+
+
+def _sum_description(terms: typing.List[typing.Tuple[str, float]]) -> str:
+    """Plain-language description for a normalized-sum composite."""
+    rendered = ' + '.join(
+        f'{w:g}*{b}/max' if w != 1.0 else f'{b}/max' for b, w in terms)
+    return (
+        'Normalized sum (soft-OR): each term is its base value divided by '
+        f'this turn\'s candidate max, then weighted-summed: {rendered}.')
+
+
+METRIC_DESCRIPTIONS.update(
+    {name: _sum_description(terms) for name, terms in SUM_COMBOS})
 
 CSV_FIELDS = [
     'game', 'replay_id', 'turn', 'metric',
@@ -291,6 +381,7 @@ class Args:
     """CLI options that scan internals consume."""
 
     scan_root: str
+    scan_extra: typing.List[str]
     out: str
     max_games: int
     min_emergences: int
@@ -299,7 +390,6 @@ class Args:
     turn_stride: int
     game_filter: str
     generals_events_repo: str
-    skip_precontact: bool
     strict: bool
 
 
@@ -324,9 +414,22 @@ def read_run_config() -> typing.Dict[str, str]:
     return cfg
 
 
-def list_game_folders(scan_root: Path, args: Args) -> typing.List[Path]:
-    """Return recent grouped game folders (newest first) that hold txtmaps."""
-    folders = [p for p in scan_root.iterdir() if p.is_dir() and '---' in p.name]
+def list_game_folders(scan_roots: typing.List[Path], args: Args) -> typing.List[Path]:
+    """Return recent grouped game folders (newest first) that hold txtmaps.
+
+    Multiple roots are unioned and deduped by folder name — a replay backed up
+    in two roots is kept from the first root it appears in.
+    """
+    folders: typing.List[Path] = []
+    seen_names: typing.Set[str] = set()
+    for root in scan_roots:
+        if not root.is_dir():
+            LOGGER.warn(f'scan root {root} does not exist — skipping')
+            continue
+        for p in root.iterdir():
+            if p.is_dir() and '---' in p.name and p.name not in seen_names:
+                seen_names.add(p.name)
+                folders.append(p)
     folders.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     if args.game_filter:
         folders = [p for p in folders if args.game_filter in p.name]
@@ -708,15 +811,64 @@ def evaluate_turn(
         plan: GamePlan,
         tf: TurnFooter,
         true_xy: typing.Tuple[int, int],
-        unverified: bool,
-        skip_precontact: bool) -> typing.List[MetricRow]:
+        unverified: bool) -> typing.List[MetricRow]:
     """Reconstruct the bot at one turn and grade every prediction metric."""
     bot, game_map = rebuild_bot_from_txtmap(plan, tf)
+    return evaluate_bot_state(
+        bot, game_map, plan.enemy_index, tf.turn, true_xy,
+        tf.valid_positions, tf.predicted_general, unverified)
+
+
+def evaluate_bot_state(
+        bot: EklipZBot,
+        game_map: MapBase,
+        enemy: int,
+        turn: int,
+        true_xy: typing.Tuple[int, int],
+        valid_serialized: int,
+        predicted_general: str,
+        unverified: bool,
+        expected_dist_override: int | None = None,
+        tile_sink: typing.Callable[
+            [Tile, typing.Dict[str, float], typing.Dict[str, float]],
+            None] | None = None,
+        allow_empty_candidates: bool = False) -> typing.List[MetricRow]:
+    """Grade every prediction metric on a live (or reconstructed) bot state.
+
+    Shared by the txtmap-rebuild path (evaluate_turn) and the replay-sim
+    runner, which calls this directly against the sim-hosted bot each turn.
+
+    ``expected_dist_override`` replaces the committed-target path length used
+    to normalize the emergence distance bonus — needed when grading an enemy
+    the bot is not currently targeting (FFA multi-enemy evaluation), where
+    ``bot.shortest_path_to_target_player`` describes a different player's
+    range.
+
+    ``tile_sink``, when set, is invoked once per evaluated candidate tile
+    with ``(tile, emitted_metric_values, raw_base_fields)`` — used by the
+    replay runner's ``--tile-dump`` mode to persist per-tile scores for
+    offline elimination-rule analysis.
+
+    ``allow_empty_candidates`` downgrades the "0 valid candidates" state from
+    a reconstruction error to an empty result — legitimate in multi-enemy
+    replay evaluation where an enemy's surviving valid positions can all be
+    terrain-discovered while its general stays formally unknown.
+    """
     tracker: ArmyTracker = bot.armyTracker
-    enemy = plan.enemy_index
     true_tile = game_map.At(true_xy[0], true_xy[1])
 
-    expected_dist = bot.shortest_path_to_target_player.length
+    if bot.perf_timer.current_move is None:
+        # Mirror rebuild_bot_from_txtmap: matrix builders use begin_move_event
+        # which needs a current move context outside the sim's own move timer.
+        bot.perf_timer.begin_move(turn)
+    if expected_dist_override is not None:
+        expected_dist = expected_dist_override
+    elif bot.shortest_path_to_target_player is not None:
+        expected_dist = bot.shortest_path_to_target_player.length
+    else:
+        # Same fallback rebuild_bot_from_txtmap constructs: a Path of general +
+        # one movable tile has .length == 1.
+        expected_dist = 1
     ed_bonus = tracker.build_emergence_distance_bonus_matrix(enemy, expected_dist)
     dist_to_us = game_map.get_distance_matrix_including_obstacles(bot.general)
     # Penalty is built for the ENEMY explicitly (not bot.targetPlayer) so the
@@ -750,12 +902,17 @@ def evaluate_turn(
         SearchUtils.breadth_first_foreach_with_state(
             game_map, start_tiles, rng, foreach_func, None, noLog=True)
 
-    u_grid: MapMatrixInterface[float] | None = None
-    if not skip_precontact:
-        u_grid = BotTargeting.find_expected_1v1_general_location_on_undiscovered_map(
-            bot,
-            BotTargeting.get_safe_per_tile_bfs_depth(bot),
-            tracker.min_spawn_distance)
+    # Distance-graded connected set: 6 for tiles in the set, 5 at distance 1,
+    # 4 at distance 2, ... 0 beyond distance 5 — a smoothed membership band.
+    conn_dist = MapMatrix(game_map, 0.0)
+    if connected_set is not None:
+        def conn_foreach(cur_tile: Tile, dist: int) -> int:
+            conn_dist.raw[cur_tile.tile_index] = 6 - dist
+            return dist + 1
+
+        conn_starts = {t: 0 for t in connected_set}
+        SearchUtils.breadth_first_foreach_with_state(
+            game_map, conn_starts, 6, conn_foreach, None, noLog=True)
 
     valid = tracker.valid_general_positions_by_player[enemy]
     sf_weights = tracker.spawn_fairness_weights_by_player[enemy]
@@ -766,42 +923,204 @@ def evaluate_turn(
         if not (t.discovered or t.isMountain or t.isNotPathable or t.isCity) and valid[t]]
     valid_loaded = sum(1 for t in game_map.get_all_tiles() if valid[t])
     if not candidates:
-        raise RuntimeError(f't{tf.turn}: 0 valid candidates after reconstruction')
+        if allow_empty_candidates:
+            return []
+        raise RuntimeError(f't{turn}: 0 valid candidates after reconstruction')
 
-    def tile_values(t: Tile) -> typing.Dict[str, float]:
+    # Availability gates for generated combos — a combo only emits when every
+    # base's value is meaningful this turn (mirrors the per-metric gating:
+    # pathConsistency needs a penalty matrix, fairness products need active
+    # weights, connected products need the connected set, u needs the grid).
+    _COMBO_AVAIL: typing.Dict[str, bool] = {
+        'penalty': penalty is not None,
+        'sf': sf_active,
+        'conn': connected_set is not None,
+    }
+
+    def tile_values(
+            t: Tile) -> typing.Tuple[
+                typing.Dict[str, float], typing.Dict[str, float]]:
+        """Return (emitted metric values, raw base field values) for one tile.
+
+        The second dict carries every combinable base signal — including the
+        un-emitted fair powers and pre-shift mask sources — so the caller can
+        compute turn-level threshold masks without rebuilding the matrices.
+        """
         i = t.tile_index
         spread = values.raw[i]
         sf_raw = sf_weights.raw[i]
-        sf_val = spawn_fairness_prediction_value(sf_raw) if sf_active else 0.0
+        # Mirrors live BotTargeting: weights are a neutral all-1.0 matrix when
+        # inactive, but the additive contribution still zeroes out (live
+        # multiplies by a hoisted sfPredictionFactor) so composite parity with
+        # the shipped pick scoring holds on FFA/custom maps.
+        sf_val = (
+            spawn_fairness_prediction_value(sf_raw) if sf_active else 0.0)
         emg_loc = emg[t] * 10
         edb = ed_bonus.raw[i]
         locality = emg_loc + edb
         gate = 1.0 if penalty is None else max(
             EMERGENCE_PATH_CONSISTENCY_FLOOR, 1.0 - penalty.raw[i])
         ed = locality * gate if (locality != 0 and penalty is not None) else locality
+        # Tests/test_ReplayPredictionScan.py: inactive fairness is a neutral
+        # all-1.0 weight matrix (FFA / option-0 1v1 games) — fair3=1.0 and
+        # fairEd=edB, exactly as calculations should see it. Emitted fair*
+        # metric rows still stay gated on sf_active below since constant
+        # rows carry no information.
+        fair_cubed = sf_raw ** 3
         out = {
             'composite': spread + sf_val + ed,
             'ed': ed,
             'edUngated': locality,
             'emgLocality': emg_loc,
             'edBonus': edb,
-            'connectedSpread': spread,
-            'coreBase': (emg[t] * 4 + dist_to_emg.raw[i] * 20) if t in core_set else 0.0,
+            'connectedDist': conn_dist.raw[i],
             'connected': 1.0 if t in connected_set else 0.0,
         }
+        # fairness-weighted variants only mean something while spawn fairness
+        # is active — weights are all-zero otherwise and the products would
+        # tie the whole candidate set at 0.
+        if sf_active:
+            out['fair3'] = fair_cubed
+            out['fairEd'] = edb * fair_cubed
         if penalty is not None:
             out['pathConsistency'] = gate
-        if u_grid is not None:
-            out['precontact'] = u_grid.raw[i]
-        return out
+
+        # Raw base signals for the tile dump, mask, and sum machinery.
+        base_fields: typing.Dict[str, float] = {
+            'composite': out['composite'], 'ed': ed, 'edUngated': locality,
+            'emgLocality': emg_loc, 'edBonus': edb, 'pathConsistency': gate,
+            'fair3': fair_cubed,
+            'fairEd': edb * fair_cubed,
+            'connectedDist': conn_dist.raw[i],
+            'connected': out['connected'],
+        }
+        for combo_name, bases in GENERATED_COMBOS:
+            # Masked combos are evaluated post-pass in evaluate_turn — their
+            # shifted base needs this turn's candidate max, unknown per tile.
+            if any(b in SHIFT_BASES for b in bases):
+                continue
+            if not all(_COMBO_AVAIL[r] for r in COMBO_REQUIRES[combo_name]):
+                continue
+            product = 1.0
+            for b in bases:
+                product *= base_fields[b]
+            out[combo_name] = product
+        return out, base_fields
 
     metric_vals: typing.Dict[str, typing.Dict[Tile, float]] = {}
+    per_tile_fields: typing.List[typing.Tuple[Tile, typing.Dict[str, float]]] = []
     for tile in candidates:
-        for name, val in tile_values(tile).items():
+        tile_out, tile_fields = tile_values(tile)
+        per_tile_fields.append((tile, tile_fields))
+        if tile_sink is not None:
+            tile_sink(tile, tile_out, tile_fields)
+        for name, val in tile_out.items():
             metric_vals.setdefault(name, {})[tile] = val
-    true_vals = tile_values(true_tile)
 
-    pred_xy = parse_xy(tf.predicted_general)
+    # Threshold-shifted floor masks: mask[tile] = max(0, base - T * turn_max).
+    # The cutoff is dynamic per turn — T is the empirical 1st-percentile floor
+    # of truth's score relative to that turn's candidate max (SHIFT_BASES).
+    shift_vals: typing.Dict[str, typing.Dict[Tile, float]] = {}
+    shift_turn: typing.Dict[str, float] = {}  # mask -> T * turn_max
+    for mask, (base, t_frac) in SHIFT_BASES.items():
+        if not all(_COMBO_AVAIL[r] for r in COMBO_BASE_REQUIRES[mask]):
+            continue
+        turn_max = max(f[base] for _t, f in per_tile_fields)
+        if turn_max <= 0:
+            continue
+        cutoff = t_frac * turn_max
+        shift_turn[mask] = cutoff
+        shift_vals[mask] = {}
+        for t, fields in per_tile_fields:
+            shift_vals[mask][t] = max(0.0, fields[base] - cutoff)
+    # Masks are metric rows of their own: their argmax plateau is the set of
+    # tiles above the corpus-derived floor the deployed pick multiplies by.
+    for mask, vals in shift_vals.items():
+        metric_vals[mask] = vals
+
+    def masked_combo_val(
+            fields: typing.Dict[str, float],
+            sh_fields: typing.Dict[str, float],
+            bases: typing.Tuple[str, ...]) -> float:
+        product = 1.0
+        for b in bases:
+            product *= sh_fields[b] if b in SHIFT_BASES else fields[b]
+        return product
+
+    # Masked combos weren't computable inside tile_values (they need the
+    # turn-level max); evaluate them now from the stored per-tile fields.
+    for combo_name, bases in GENERATED_COMBOS:
+        mask_bases = [b for b in bases if b in SHIFT_BASES]
+        if not mask_bases:
+            continue
+        if not all(_COMBO_AVAIL[r] for r in COMBO_REQUIRES[combo_name]):
+            continue
+        if any(m not in shift_vals for m in mask_bases):
+            continue
+        vals: typing.Dict[Tile, float] = {}
+        for t, fields in per_tile_fields:
+            vals[t] = masked_combo_val(
+                fields,
+                {m: shift_vals[m][t] for m in mask_bases},
+                bases)
+        metric_vals[combo_name] = vals
+
+    # Normalized-sum composites: term value / candidate turn max, weighted.
+    # A SHIFT_BASES term uses its own shifted value / shifted max, so a floor
+    # mask can also participate as an additive signal.
+    shifted_max: typing.Dict[str, float] = {
+        m: max(d.values()) for m, d in shift_vals.items()}
+    sum_maxes: typing.Dict[str, float] = {}
+    for _sname, terms in SUM_COMBOS:
+        for b, _w in terms:
+            if b in sum_maxes or b in SHIFT_BASES:
+                continue
+            sum_maxes[b] = max(f[b] for _t, f in per_tile_fields)
+
+    def sum_term_val(
+            b: str, fields: typing.Dict[str, float],
+            sh_at: typing.Callable[[str], float]) -> float | None:
+        """Normalized term value for one tile, or None when unusable."""
+        if b in SHIFT_BASES:
+            if b not in shifted_max or shifted_max[b] <= 0:
+                return None
+            return sh_at(b) / shifted_max[b]
+        if sum_maxes[b] <= 0:
+            return None
+        return fields[b] / sum_maxes[b]
+
+    for sname, terms in SUM_COMBOS:
+        if not all(_COMBO_AVAIL[r] for r in SUM_REQUIRES[sname]):
+            continue
+        vals = {}
+        for t, fields in per_tile_fields:
+            total = 0.0
+            for b, w in terms:
+                tv = sum_term_val(b, fields, lambda m: shift_vals[m][t])
+                if tv is None:
+                    tv = 0.0
+                total += w * tv
+            vals[t] = total
+        metric_vals[sname] = vals
+
+    true_vals, true_fields = tile_values(true_tile)
+    for mask, base_t in shift_turn.items():
+        true_vals[mask] = max(0.0, true_fields[SHIFT_BASES[mask][0]] - base_t)
+    for combo_name, bases in GENERATED_COMBOS:
+        mask_bases = [b for b in bases if b in SHIFT_BASES]
+        if not mask_bases or combo_name not in metric_vals:
+            continue
+        true_vals[combo_name] = masked_combo_val(
+            true_fields, true_vals, bases)
+    for sname, terms in SUM_COMBOS:
+        if sname not in metric_vals:
+            continue
+        true_vals[sname] = sum(
+            w * (sum_term_val(
+                    b, true_fields, lambda m: true_vals[m]) or 0.0)
+            for b, w in terms)
+
+    pred_xy = parse_xy(predicted_general)
     pred_dist: int | None = None
     pred_x = pred_y = -1
     pred_tile: Tile | None = None
@@ -816,12 +1135,29 @@ def evaluate_turn(
     # Per-metric value AT the live pick — the "how far off was the prediction
     # under this metric" comparator vs max_val (tile_values works on any tile,
     # so the pick still gets scored if reconstruction disagrees on candidacy).
-    pred_vals: typing.Dict[str, float] | None = (
-        tile_values(pred_tile) if pred_tile is not None else None)
+    pred_vals: typing.Dict[str, float] | None = None
+    if pred_tile is not None:
+        pred_vals, pred_fields = tile_values(pred_tile)
+        for mask, base_t in shift_turn.items():
+            pred_vals[mask] = max(
+                0.0, pred_fields[SHIFT_BASES[mask][0]] - base_t)
+        for combo_name, bases in GENERATED_COMBOS:
+            mask_bases = [b for b in bases if b in SHIFT_BASES]
+            if not mask_bases or combo_name not in metric_vals:
+                continue
+            pred_vals[combo_name] = masked_combo_val(
+                pred_fields, pred_vals, bases)
+        for sname, terms in SUM_COMBOS:
+            if sname not in metric_vals:
+                continue
+            pred_vals[sname] = sum(
+                w * (sum_term_val(
+                        b, pred_fields, lambda m: pred_vals[m]) or 0.0)
+                for b, w in terms)
 
     def base_row(metric: str) -> MetricRow:
         return MetricRow(
-            turn=tf.turn,
+            turn=turn,
             metric=metric,
             max_val=None,
             argmax_count=0,
@@ -833,7 +1169,7 @@ def evaluate_turn(
             true_in_argmax=None,
             true_rank=None,
             candidates=len(candidates),
-            valid_serialized=tf.valid_positions,
+            valid_serialized=valid_serialized,
             valid_loaded=valid_loaded,
             emg_sources=len(source_tiles),
             expected_dist=expected_dist,
@@ -863,44 +1199,6 @@ def evaluate_turn(
         outscoring = sum(1 for v in vals.values() if v > row.true_val)
         row.true_rank = outscoring / len(vals)
         rows.append(row)
-
-    # Top-fraction spawn-fairness slices: the raw weight plateau ties most
-    # candidates at the same max (useless as an argmax), so instead sort
-    # candidates by weight and grade the top X% slice as if it were the
-    # argmax set. hit% = truth inside the top slice; max_val = the top
-    # weight in the slice. Only emitted while spawn fairness is active —
-    # weights are all-zero otherwise and the slices would be arbitrary.
-    if sf_active:
-        sf_ranked = sorted(
-            candidates,
-            key=lambda t: sf_weights.raw[t.tile_index],
-            reverse=True)
-        for metric_name, frac in (
-                ('sf1/10', 0.1), ('sf1/5', 0.2), ('sf1/4', 0.25),
-                ('sf1/3', 1.0 / 3.0), ('sf1/2', 0.5)):
-            top_n = max(1, math.ceil(len(sf_ranked) * frac))
-            top_set = set(sf_ranked[:top_n])
-            row = base_row(metric_name)
-            # max_val = the top weight IN the slice (the slice's true max),
-            # not the cutoff weight at the boundary — reporting the cutoff
-            # made avg_max_score sit below avg_score_at_true, which is
-            # nonsense since truth always holds the max fairness weight.
-            row.max_val = sf_weights.raw[sf_ranked[0].tile_index]
-            row.argmax_count = len(top_set)
-            dists = [manhattan(t, true_tile) for t in top_set]
-            row.closest = min(dists)
-            row.furthest = max(dists)
-            row.argmax_avg = sum(dists) / len(dists)
-            row.true_val = sf_weights.raw[true_tile.tile_index]
-            row.pred_val = (
-                sf_weights.raw[pred_tile.tile_index]
-                if pred_tile is not None else None)
-            row.true_in_argmax = 1.0 if true_tile in top_set else 0.0
-            outscoring = sum(
-                1 for t in candidates
-                if sf_weights.raw[t.tile_index] > row.true_val)
-            row.true_rank = outscoring / len(candidates)
-            rows.append(row)
 
     pred_row = base_row('predicted')
     pred_row.argmax_count = 1
@@ -960,7 +1258,7 @@ def table_lines(
     lines = [
         '',
         f'=== {title} ===',
-        f'{"metric":<16} {"maxN":>6} {"closest":>8} {"furthest":>8} '
+        f'{"metric":<22} {"maxN":>6} {"closest":>8} {"furthest":>8} '
         f'{"avgD":>8} '
         f'{"maxVal":>9} {"trueVal":>9} {"trMx%":>6} '
         f'{"predVal":>9} {"trPr%":>6} {"hit%":>6} '
@@ -974,7 +1272,7 @@ def table_lines(
         true_max = pct_ratio(s['true_val'], s['max_val'])
         true_pred = pct_ratio(s['true_val'], s['pred_val'])
         lines.append(
-            f'{metric:<16} {fmt(s["argmax"]):>6} {fmt(s["closest"]):>8} '
+            f'{metric:<22} {fmt(s["argmax"]):>6} {fmt(s["closest"]):>8} '
             f'{fmt(s["furthest"]):>8} {fmt(s["avg_dist"]):>8} '
             f'{fmt(s["max_val"]):>9} {fmt(s["true_val"]):>9} '
             f'{fmt(true_max, 1):>6} '
@@ -1061,7 +1359,7 @@ def write_summary_xlsx(
     ws.title = 'general_prediction_summary'
     ws.append(headers)
     for col_idx, width in enumerate(
-            (9.8, 94.9, 14.0, 14.0, 16.2, 16.5, 15.0, 12.0, 14.8, 18.5, 15.2,
+            (9.8, 94.9, 22.0, 14.0, 16.2, 16.5, 15.0, 12.0, 14.8, 18.5, 15.2,
              18.5, 14.6, 15.0, 17.9, 14.0, 9.0, 6.0, 4.8), start=1):
         ws.column_dimensions[get_column_letter(col_idx)].width = width
 
@@ -1213,7 +1511,7 @@ def process_game(plan: GamePlan, args: Args, generals_events_repo: str) -> GameR
     error_turns = 0
     for tf in plan.qualifying:
         try:
-            rows.extend(evaluate_turn(plan, tf, true_xy, unverified, args.skip_precontact))
+            rows.extend(evaluate_turn(plan, tf, true_xy, unverified))
         except Exception:
             error_turns += 1
             logbook.error(
@@ -1269,16 +1567,16 @@ def write_outputs(games: typing.List[GameResult], skipped: typing.List[typing.Tu
 
     lines: typing.List[str] = [
         '=== PARAMETERS ===',
-        f'scan_root={args.scan_root}  min_emergences={args.min_emergences}  '
+        f'scan_root={args.scan_root}  extra={args.scan_extra}  '
+        f'min_emergences={args.min_emergences}  '
         f'min_valid_positions>{args.min_valid_positions}  '
-        f'second_half_after={args.second_half_after}  turn_stride={args.turn_stride}  '
-        f'skip_precontact={args.skip_precontact}',
+        f'second_half_after={args.second_half_after}  turn_stride={args.turn_stride}',
         f'games evaluated: {len(games)}   folders skipped: {len(skipped)}',
         '',
         '=== METRIC LEGEND ===',
     ]
     for metric in ALL_METRICS:
-        lines.append(f'  {metric:<16} {METRIC_DESCRIPTIONS[metric]}')
+        lines.append(f'  {metric:<22} {METRIC_DESCRIPTIONS[metric]}')
     lines += [
         '',
         'columns: closest/furthest/avgD = manhattan distance of the '
@@ -1400,17 +1698,19 @@ def parse_args(argv: typing.Sequence[str] | None) -> Args:
     p.add_argument('--game-filter', default='', help='substring filter on folder names')
     p.add_argument('--generals-events-repo', default='',
                    help='path to generals-events repo (default: run_config.txt value)')
-    p.add_argument('--skip-precontact', action='store_true',
-                   help='skip the expensive per-candidate-BFS precontact grid')
+    p.add_argument('--scan-extra', action='append', default=list(EXTRA_SCAN_ROOTS),
+                   help='extra grouped-log roots always merged into the scan '
+                        '(deduped by folder name); repeatable')
     p.add_argument('--strict', action='store_true',
                    help='re-raise per-turn reconstruction errors instead of logging+skipping')
     ns = p.parse_args(argv)
     return Args(
-        scan_root=ns.scan_root, out=ns.out, max_games=ns.max_games,
+        scan_root=ns.scan_root, scan_extra=ns.scan_extra, out=ns.out,
+        max_games=ns.max_games,
         min_emergences=ns.min_emergences, min_valid_positions=ns.min_valid_positions,
         second_half_after=ns.second_half_after, turn_stride=ns.turn_stride,
         game_filter=ns.game_filter, generals_events_repo=ns.generals_events_repo,
-        skip_precontact=ns.skip_precontact, strict=ns.strict)
+        strict=ns.strict)
 
 
 def main(argv: typing.Sequence[str] | None = None) -> int:
@@ -1441,12 +1741,15 @@ def main(argv: typing.Sequence[str] | None = None) -> int:
     scan_root = Path(args.scan_root) if args.scan_root else Path(cfg.get('grouped_folder', '.'))
     args.scan_root = str(scan_root)
     generals_events_repo = args.generals_events_repo or cfg.get('generals_events_repo', '')
+    scan_roots = [scan_root] + [Path(p) for p in args.scan_extra]
     if not scan_root.is_dir():
         LOGGER.error(f'scan root {scan_root} does not exist')
         return 2
 
-    folders = list_game_folders(scan_root, args)
-    LOGGER.info(f'scanning {len(folders)} recent folders under {scan_root}')
+    folders = list_game_folders(scan_roots, args)
+    LOGGER.info(
+        f'scanning {len(folders)} recent folders under '
+        + ' + '.join(str(r) for r in scan_roots))
 
     games: typing.List[GameResult] = []
     skipped: typing.List[typing.Tuple[str, str]] = []

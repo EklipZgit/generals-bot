@@ -17,11 +17,13 @@ from Gather.GatherCaptureGroupKnapsacker import (
     GroupedKnapsackPreGroupInput,
     GroupedKnapsackPreGroupItem,
     PlanSolver,
+    _get_tile_plan_option_objective_values,
     format_pre_group_input_for_test,
     solve_grouped_knapsack_pre_group_input,
     solve_grouped_knapsack_input,
     solve_tile_plan_options,
 )
+from Behavior.ArmyInterceptionModels import MIN_BLOCK_RESERVE_ARMY, ThreatBlockInfo
 from BehaviorAlgorithms.Flow.FlowDirectionFinderABC import FlowDirectionFinderABC
 from BehaviorAlgorithms.Flow.FlowGraphModels import FlowGraphMethod, IslandFlowNode, IslandMaxFlowGraph
 from BehaviorAlgorithms.Flow.NetworkXFlowDirectionFinder import NetworkXFlowDirectionFinder
@@ -37,6 +39,7 @@ from Strategy.CityContestationSafety import (
     get_predicted_city_army_reserve,
     get_safe_predicted_city_approaches,
     is_speculative_predicted_city,
+    is_undiscovered_predicted_city,
 )
 
 OUTPUT_KNAPSACK_TEST_REPRO_LOGS = False
@@ -58,6 +61,16 @@ CP_SAT_USE_SINGLE_WORKER: bool = False
 CP_SAT_USE_LINEARIZATION_NONE: bool = False
 CP_SAT_USE_BALANCED_PERFORMANCE: bool = False
 CP_SAT_USE_AGGRESSIVE_SPEED: bool = False
+
+# Tests/test_Expansion.py::ExpansionTests.test_should_solve_expansion_cpsat_knapsack_quickly:
+# live xUwXxTT5O t200+ regressed to ~0.2s CP-SAT solves because deep gather/capture
+# prefix enumeration feeds ~750 options (~16K tile-mutex pairs) per turn vs the old
+# ~150. Exact pruning (infeasible weight, duplicate footprints, subset dominance)
+# only removes a fraction of genuinely pareto-diverse entries, so each MCKP group
+# is additionally capped at this many survivors, keeping cheapest + top-objective +
+# densest representation - the solver only ever picks one option per group anyway.
+# Raise toward ~15 if plan quality visibly drops.
+KNAPSACK_TILE_PLAN_OPTIONS_PER_GROUP_LIMIT: int = 7
 
 
 def _get_cp_sat_config():
@@ -347,10 +360,15 @@ class ArmyFlowExpanderV2:
         self.army_override_matrix: MapMatrixInterface[int] | None = None
         """If set, per-tile army amounts read from this matrix instead of tile.army during lookup table generation."""
         self.negative_tiles: TileSet | None = None
-        self.threat_blocking_tiles: typing.Dict[Tile, typing.Any] | None = None
+        self.threat_blocking_tiles: typing.Dict[Tile, ThreatBlockInfo] | None = None
         self.constrained_flow_paths: list[Path] | None = None
         self.enemy_attack_path_tiles: set[Tile] | None = None
         self.debug_fake_escape_usage_by_island: dict[int, int] = {}
+        # Tests/test_Expansion.py::ExpansionTests.test_should_solve_expansion_cpsat_knapsack_quickly:
+        # recorded so tests can assert the knapsack feed stayed small without
+        # scraping logs (live xUwXxTT5O fed ~780 options into CP-SAT per turn).
+        self.last_knapsack_options_before_prune: int = 0
+        self.last_knapsack_options_after_prune: int = 0
 
     @property
     def flow_graph_data(self):
@@ -448,7 +466,7 @@ class ArmyFlowExpanderV2:
             cutoffTime: float | None = None,
             additional_options: typing.List[typing.Any] | None = None,
             army_override_matrix: MapMatrixInterface[int] | None = None,
-            threatBlockingTiles: typing.Dict[Tile, typing.Any] | None = None,
+            threatBlockingTiles: typing.Dict[Tile, ThreatBlockInfo] | None = None,
             constrainedFlowPaths: list[Path] | None = None,
             enemyAttackPathTiles: set[Tile] | None = None,
     ) -> FlowExpansionPlanOptionCollection:
@@ -526,6 +544,8 @@ class ArmyFlowExpanderV2:
             self._postprocess_flow_stream_gather_capture_lookup_pairs(lookup_tables)
         self.last_lookup_tables = lookup_tables
 
+        # These leafMoves are frontier expansion edge candidates used as plan-construction inputs.
+        # They are unrelated to the gather-tree leaf-ordering value funcs used after a gather forest is built.
         if leafMoves is not None:
             with self.perf_timer.begin_move_event('V2 phase3.5 add edge extensions'):
                 additional_options = additional_options.copy()
@@ -1227,9 +1247,13 @@ class ArmyFlowExpanderV2:
                 )
 
             # Explore upstream neighbors
+            routed_friendly = False
             for edge in current_node.flow_from:
                 src = edge.source_flow_node
                 src_island = src.island
+
+                if src_island.team == self.team:
+                    routed_friendly = True
 
                 if src_island.unique_id in visited:
                     continue
@@ -1250,6 +1274,38 @@ class ArmyFlowExpanderV2:
 
                 visited.add(src_island.unique_id)
                 heapq.heappush(frontier, (-heuristic, src_island.unique_id, src, total_upstream_army))
+
+            # Tests/test_Expansion.py::test_should_expand_into_enemy_land_down_attack_line_not_east_neutrals
+            # Routed provenance (flow_from) is not guaranteed to reach a gatherable
+            # friendly island: the solver can forward demand-saturation flow through a
+            # NEUTRAL transit island back into friendly land (live u3LANpceP t73 routed
+            # 366@(9,6) -> 604@(8,6) -> 592@(7,6)), so the border's upstream chain
+            # dead-ends on a non-friendly node while the real army (e.g. the general)
+            # sits one corridor over and is physically gatherable. When no routed
+            # friendly inflow exists, the stream also walks border_islands — mirroring
+            # the physical-adjacency fallback that _build_downstream_stream already
+            # applies on the capture side. Nodes that do have routed friendly inflow
+            # keep their solver-provenance stream unchanged.
+            # border_islands is strictly tile-adjacent (TileIslandBuilder.debug_verify_all_islands).
+            if flow_lookup is not None and not routed_friendly:
+                for neighbor_island in current_node.island.border_islands:
+                    if neighbor_island.unique_id in visited:
+                        continue
+                    if neighbor_island.team != self.team:
+                        continue
+                    # Gather moves flow from the neighbour INTO the current island; if
+                    # that direction is threat-blocked it is not a usable source.
+                    if self._is_blocked_by_threat_blocking_tiles(neighbor_island, current_node.island):
+                        continue
+                    neighbor_node = flow_lookup.get(neighbor_island.unique_id)
+                    if neighbor_node is None:
+                        continue
+                    heuristic = neighbor_island.sum_army / max(neighbor_island.tile_count, 1)
+                    visited.add(neighbor_island.unique_id)
+                    heapq.heappush(
+                        frontier,
+                        (-heuristic, neighbor_island.unique_id, neighbor_node, upstream_army + neighbor_island.sum_army),
+                    )
 
         return stream
 
@@ -1770,14 +1826,28 @@ class ArmyFlowExpanderV2:
     def _is_hard_negative_tile(self, tile: Tile) -> bool:
         if self.negative_tiles is None or tile not in self.negative_tiles:
             return False
-        return self.threat_blocking_tiles is None or tile not in self.threat_blocking_tiles
+        return self._is_blocking_tile_reserved_from_expansion(tile)
+
+    def _is_blocking_tile_reserved_from_expansion(self, tile: Tile) -> bool:
+        # Tests/test_ArmyInterception.py::test_should_delay_a_move_to_guarantee_intercept
+        # (live 1DYwJ6vgp t337): a tile pinned by blocking_tile_info with a real
+        # reserve cannot be an expansion source - a blocking tile moved whole off
+        # its reservation (the a57 on 15,11 was spent on an EXP punch through an
+        # unblocked destination while it was supposed to hold the 15,12 approach
+        # and cover the enemy's commit tiles). Sub-threshold reserves stay free:
+        # the BotDefense split funnel and offenseNegativeTileSet treat
+        # < MIN_BLOCK_RESERVE_ARMY the same way (cannot justify holding).
+        if not self.threat_blocking_tiles:
+            return True
+        block_info = self.threat_blocking_tiles.get(tile, None)
+        return block_info is None or block_info.amount_needed_to_block >= MIN_BLOCK_RESERVE_ARMY
 
     def _get_hard_negative_tiles(self) -> TileSet | None:
         if self.negative_tiles is None:
             return None
         if not self.threat_blocking_tiles:
             return self.negative_tiles
-        return set(tile for tile in self.negative_tiles if tile not in self.threat_blocking_tiles)
+        return set(tile for tile in self.negative_tiles if self._is_blocking_tile_reserved_from_expansion(tile))
 
     def _compute_target_contributions(
         self,
@@ -2101,7 +2171,8 @@ class ArmyFlowExpanderV2:
                 i += 1
 
                 speculative_city = is_speculative_predicted_city(tile)
-                if speculative_city:
+                unconfirmed_city = is_undiscovered_predicted_city(tile)
+                if unconfirmed_city:
                     # Tests/test_CityGather.py::CityGatherTests.test_should_take_nearby_city_instead_of_attacking_predicted_city_through_cave
                     # A contest against an undiscovered isTempFogPrediction city
                     # is only allowed through an approach that is already inside
@@ -2109,6 +2180,16 @@ class ArmyFlowExpanderV2:
                     # same-team targets nearby; otherwise the whole lookup is
                     # rejected back to the last safe entry (earlier scouting /
                     # prefix captures are preserved).
+                    # UnitTests/test_FlowExpansion.py::FlowExpansionUnitTests.test_shouldnt_flow_through_unconfirmed_wall_break_into_predicted_enemy_city
+                    # The same approach gate applies to any undiscovered
+                    # player-owned predicted city (is_undiscovered_predicted_city):
+                    # a wall-break-predicted city whose enemy ownership was
+                    # confirmed only from the enemy side (emergence/fog-land
+                    # resolution) is not proven reachable from our side.
+                    # get_safe_predicted_city_approaches still allows fog
+                    # approaches whose connected region contains observed
+                    # enemy land - a real wall break we have proof of - and
+                    # only blocks approaches surrounded by unobserved fog.
                     safe_approaches = get_safe_predicted_city_approaches(self.map, tile)
                     viable_approaches = set(tile.movable) & safe_approaches & prefix_tiles
                     if len(viable_approaches) == 0:
@@ -2133,6 +2214,16 @@ class ArmyFlowExpanderV2:
 
                     if island.team == self.target_team:
                         # Enemy island capture
+                        # UnitTests/test_FlowExpansion.py::FlowExpansionUnitTests.test_shouldnt_flow_through_unconfirmed_wall_break_into_predicted_enemy_city
+                        # Enemy cities keep growing +1 per 2 turns while the
+                        # route walks to them, so a flow may only count the
+                        # capture when it can still pay the grown defense:
+                        # charge half the number of moves used to reach the
+                        # city on top of its current army. The gather-side half
+                        # of the same growth window is already charged by
+                        # _get_effective_gathered_army_for_capture_entry.
+                        if tile.isCity:
+                            current_army_cost += current_turn // 2
                         base_capture_value = ITERATIVE_EXPANSION_EN_CAP_VAL
                     else:
                         # Neutral island capture
@@ -2431,21 +2522,38 @@ class ArmyFlowExpanderV2:
             #   1. flow_from edges — the army MinCostFlow actually routed toward this island.
             #   2. physical friendly adjacency (border_islands) restricted to islands the upstream
             #      stream already selected (friendlyContributionsByIslandId), and ONLY when this node
-            #      received no routed flow of its own (empty flow_from). Side-feeding friendly chains
-            #      that feed a captured neutral corridor (e.g. (3,2)-(3,1)-(3,0)) are spatially
-            #      gatherable but were not routed by MinCostFlow, so they have no flow_from edge. Without
-            #      this channel their army never reaches the gather lookup and the corridor plan is
-            #      starved of the army needed to push through the neutrals into the enemy. Restricting to
-            #      flow-less nodes keeps normal flow-routed gathering (and its plan values) unchanged.
+            #      received no usable routed flow of its own (no friendly flow_from source). Side-feeding
+            #      friendly chains that feed a captured neutral corridor (e.g. (3,2)-(3,1)-(3,0)) are
+            #      spatially gatherable but were not routed by MinCostFlow, so they have no flow_from
+            #      edge. Without this channel their army never reaches the gather lookup and the
+            #      corridor plan is starved of the army needed to push through the neutrals into the
+            #      enemy. Restricting to nodes without usable routed friendly inflow keeps normal
+            #      flow-routed gathering (and its plan values) unchanged.
             #      border_islands is strictly tile-adjacent (TileIslandBuilder.debug_verify_all_islands).
             # UnitTests/test_FlowExpansion_*.py::test_builds_flow_plan_gathering_through_neutral_border_crossings
+            # Tests/test_Expansion.py::test_should_expand_into_enemy_land_down_attack_line_not_east_neutrals
+            # "No usable routed inflow" covers NON-EMPTY-but-non-friendly flow_from too: the solver
+            # can push demand-saturation supply through a NEUTRAL transit island back into friendly
+            # land (live u3LANpceP t73 routed 366@(9,6) -> 604@(8,6) -> 592@(7,6)), which dead-ended
+            # the gather walk on a node that cannot deliver army while physically adjacent friendly
+            # islands went unused. 'Usable' mirrors the gather filter below: same team and containing
+            # at least one tile owned by as_player.
             gather_source_nodes: list[IslandFlowNode] = [edge.source_flow_node for edge in node_bfs.flow_from]
-            if not node_bfs.flow_from:
-                seen_gather_source_ids: set[int] = set()
+            has_usable_routed_friendly = any(
+                edge.source_flow_node.island.team == self.team
+                and any(tile.player == as_player for tile in edge.source_flow_node.island.tile_set)
+                for edge in node_bfs.flow_from
+            )
+            if not has_usable_routed_friendly:
+                seen_gather_source_ids: set[int] = {src.island.unique_id for src in gather_source_nodes}
                 for neighbor_island in node_bfs.island.border_islands:
                     if neighbor_island.unique_id in seen_gather_source_ids:
                         continue
                     if neighbor_island.unique_id not in friendlyContributionsByIslandId:
+                        continue
+                    # The routed channel inherits the solver's threat-edge exclusions;
+                    # physical neighbours need the same check applied explicitly.
+                    if self._is_blocked_by_threat_blocking_tiles(neighbor_island, node_bfs.island):
                         continue
                     seen_gather_source_ids.add(neighbor_island.unique_id)
                     gather_source_nodes.append(friendlyContributionsByIslandId[neighbor_island.unique_id].flow_node)
@@ -2651,6 +2759,49 @@ class ArmyFlowExpanderV2:
 
         delayed_city_growth_penalty = active_enemy_city_count * (gather_entry.turns // 2)
         return gather_entry.gathered_army - delayed_city_growth_penalty
+
+    # Tests/test_Expansion.py::ExpansionTests.test_should_capture_enemy_threat_adjacent_to_vacated_tile:
+    # Prices a flow entry's enemy-recapture exposure for the grouped knapsack.
+    # The tile set is reconstructed the same way the capture/gather lookup
+    # tables ordered it - capture islands contribute their army-ordered prefix
+    # (tiles_by_army order is the stream's capture order) and gather islands
+    # their low-army tail (gather entries consume reversed(tiles_by_army)).
+    # The plan-final tile is the deepest capture of the last target island and
+    # its remaining army is effective_gathered - required + 1: required_army
+    # counts a +1 win-by-1 margin on the final capture that stays on the tile
+    # rather than being spent.
+    def _get_flow_entry_recapture_penalty(self, enriched: EnrichedFlowTurnsEntry) -> float:
+        gather_entry = enriched.gather_entry
+        capture_entry = enriched.capture_entry
+        plan_tiles: set[Tile] = set()
+        for node in gather_entry.included_friendly_flow_nodes:
+            island = node.island
+            if gather_entry.incomplete_friendly_island_id == island.unique_id:
+                used = island.tile_count - gather_entry.incomplete_friendly_tile_count
+                plan_tiles.update(island.tiles_by_army[island.tile_count - used:])
+            else:
+                plan_tiles.update(island.tile_set)
+        for node in capture_entry.included_target_flow_nodes:
+            island = node.island
+            if capture_entry.incomplete_target_island_id == island.unique_id:
+                used = island.tile_count - capture_entry.incomplete_target_tile_count
+                plan_tiles.update(island.tiles_by_army[:used])
+            else:
+                plan_tiles.update(island.tile_set)
+        final_tile: Tile | None = None
+        if len(capture_entry.included_target_flow_nodes) > 0:
+            last_island = capture_entry.included_target_flow_nodes[-1].island
+            if capture_entry.incomplete_target_island_id == last_island.unique_id:
+                used = last_island.tile_count - capture_entry.incomplete_target_tile_count
+                if used > 0:
+                    final_tile = last_island.tiles_by_army[used - 1]
+            elif last_island.tile_count > 0:
+                final_tile = last_island.tiles_by_army[-1]
+        remaining = 0
+        if final_tile is not None:
+            effective_gathered = self._get_effective_gathered_army_for_capture_entry(capture_entry, gather_entry)
+            remaining = max(0, effective_gathered - capture_entry.required_army + 1)
+        return ExpandUtils.get_enemy_recapture_penalty(self.map, plan_tiles, final_tile, remaining, self.map.player_index)
 
     def _find_minimum_gather_support(
         self,
@@ -2917,20 +3068,38 @@ class ArmyFlowExpanderV2:
                         f"turns={total_turns} econ={opt.econValue:.2f} plan={opt}")
                 continue
 
+            # Tests/test_Expansion.py::ExpansionTests.test_should_capture_enemy_threat_adjacent_to_vacated_tile:
+            # Price enemy-recapture exposure into the solver input so an
+            # option that vacates/captures a tile next to an enemy stack that
+            # can efficiently recapture it loses its group slot to an equally
+            # priced safe option. Only the wrapper value is adjusted -
+            # opt.econValue stays raw because option objects are shared and
+            # reused across multiple expansion passes (a stored penalty would
+            # accumulate), and postPathEvalFunction re-applies the same fresh
+            # penalty when the plan is selected downstream.
+            recapture_penalty = ExpandUtils.get_tile_plan_recapture_penalty(self.map, opt, self.map.player_index)
+            penalized_econ = opt.econValue - recapture_penalty
+            if penalized_econ <= 0:
+                if self.log_debug:
+                    logbook.info(
+                        f"External option skipped non-positive penalized econ: type={type(opt).__name__} "
+                        f"turns={total_turns} econ={opt.econValue:.2f} penalty={recapture_penalty:.2f} plan={opt}")
+                continue
+
             # Get tile set for conflict detection
             tile_set = frozenset(opt.tileList)
-            external_value = int(1000 * opt.econValue) - total_turns
+            external_value = int(1000 * penalized_econ) - total_turns
             if self.log_debug:
                 logbook.info(
                     f"External option converted: group={group_id} type={type(opt).__name__} "
-                    f"turns={total_turns} value={external_value} econ={opt.econValue:.2f} "
-                    f"density={opt.econValue / max(total_turns, 1):.3f} "
+                    f"turns={total_turns} value={external_value} econ={penalized_econ:.2f} "
+                    f"penalty={recapture_penalty:.2f} density={penalized_econ / max(total_turns, 1):.3f} "
                     f"tiles={sorted((t.x, t.y) for t in tile_set)} plan={opt}")
 
             external_options.append(ExternalPlanOption(
                 plan=opt,
                 turns=total_turns,
-                econ_value=opt.econValue,
+                econ_value=penalized_econ,
                 tile_set=tile_set,
                 group_id=group_id
             ))
@@ -2963,6 +3132,147 @@ class ArmyFlowExpanderV2:
                 return True
 
         return False
+
+    def _prune_tile_plan_options_for_knapsack(
+            self,
+            options: list[GenericTilePlanOption],
+            option_groups: list[int],
+            turn_budget: int,
+            freed_turn_price: float,
+            value_multiple: int
+    ) -> list[GenericTilePlanOption]:
+        """
+        Greedily prune the tile-plan knapsack option feed before it reaches the solver.
+
+        Tests/test_Expansion.py::ExpansionTests.test_should_solve_expansion_cpsat_knapsack_quickly:
+        live xUwXxTT5O t200+ regressed from ~0.01s to ~0.2s CP-SAT solves per turn
+        because deep gather/capture prefix enumeration feeds ~750 options producing
+        ~16K tile-mutex pairs, where the old input was ~150 options. Layers applied
+        in order:
+
+        1. Infeasible: weight > turn_budget can never be chosen by the solver.
+        2. Non-positive objective can never raise the maximized sum.
+        3. Identical tile footprints are pure duplicates - keep the best objective
+           (then cheapest) for each distinct tile set.
+        4. Per-group dominance: option a dominates b when a costs no more turns,
+           scores at least as well, and uses a subset of b's tiles. Any solution
+           containing b can swap in a - same MCKP group, strictly fewer tile
+           conflicts, no worse weight or objective - so b is provably never
+           optimal. Externals are exempt: their plan semantics (intercepts etc.)
+           outlive the econ objective this ranks by.
+        5. Greedy per-group cap at KNAPSACK_TILE_PLAN_OPTIONS_PER_GROUP_LIMIT:
+           keeps the two cheapest survivors (slack fillers for a nearly-spent
+           budget), the top objectives (the deep drives the solver usually
+           actually picks), and the densest value-per-turn entries (efficient
+           mid-range plans).
+
+        Objective values are computed on the unpruned set so freed-turn excess
+        pricing baselines match what an unpruned solver feed would see.
+
+        @param options: tile-plan options in item order.
+        @param option_groups: parallel MCKP group id per option.
+        @param turn_budget: turn weight budget the solver enforces.
+        @param freed_turn_price: econ price per excess turn for the objective.
+        @param value_multiple: integer scaling for objective coefficients.
+        @return: the surviving option list (subset of options, order preserved).
+        """
+        # UnitTests/test_FlowExpansion.py::test_should_use_all_of_your_fucking_army_what_the_actual_fucking_fuck:
+        # when freed-turn pricing is active every option doubles as a potential
+        # *baseline* (shortest same-army-source alternative) in
+        # _get_tile_plan_option_objective_values. Dropping any option - even a
+        # solver-infeasible one - rewrites the survivors' objective coefficients,
+        # which provably changes the chosen plan (a 129->121 infeasible-only
+        # prune moved this test's gather off by one army). Early boards where the
+        # price is nonzero have small feeds anyway; the pathological explosion
+        # only happens on developed boards where the price has already phased
+        # out, so gate the whole prune on it.
+        if freed_turn_price > 0.0:
+            return options
+        objective_values: list[int] = _get_tile_plan_option_objective_values(options, value_multiple, freed_turn_price)
+        is_external: list[bool] = [isinstance(option.item, ExternalPlanOption) for option in options]
+        tile_set_keys: list[frozenset[Tile]] = [frozenset(option.tileSet) for option in options]
+        keep: list[bool] = [True] * len(options)
+
+        for index, option in enumerate(options):
+            if option.length > turn_budget:
+                keep[index] = False
+            elif objective_values[index] <= 0:
+                keep[index] = False
+
+        # Identical physical footprints produce identical conflicts; only the
+        # best scoring variant can ever be worth picking.
+        best_index_by_tile_set: dict[frozenset[Tile], int] = {}
+        for index, option in enumerate(options):
+            if not keep[index] or is_external[index]:
+                continue
+            key = tile_set_keys[index]
+            previous = best_index_by_tile_set.get(key)
+            if previous is None:
+                best_index_by_tile_set[key] = index
+                continue
+            if (objective_values[index], -option.length) > (objective_values[previous], -options[previous].length):
+                keep[previous] = False
+                best_index_by_tile_set[key] = index
+            else:
+                keep[index] = False
+
+        group_member_indices: dict[int, list[int]] = {}
+        for index in range(len(options)):
+            if keep[index] and not is_external[index]:
+                group_member_indices.setdefault(option_groups[index], []).append(index)
+
+        for member_indices in group_member_indices.values():
+            member_indices.sort(key=lambda i: options[i].length)
+            for b_pos in range(len(member_indices)):
+                b = member_indices[b_pos]
+                if not keep[b]:
+                    continue
+                b_objective = objective_values[b]
+                b_set = tile_set_keys[b]
+                for a in member_indices[:b_pos]:
+                    # a precedes b in weight order, so a.length <= b.length.
+                    if not keep[a]:
+                        continue
+                    if (objective_values[a] >= b_objective
+                            and tile_set_keys[a] <= b_set
+                            and (objective_values[a] > b_objective
+                                 or options[a].length < options[b].length
+                                 or len(tile_set_keys[a]) < len(b_set))):
+                        keep[b] = False
+                        break
+
+        for member_indices in group_member_indices.values():
+            survivors = [i for i in member_indices if keep[i]]
+            if len(survivors) <= KNAPSACK_TILE_PLAN_OPTIONS_PER_GROUP_LIMIT:
+                continue
+            survivors.sort(key=lambda i: (options[i].length, -objective_values[i]))
+            # Tests/test_Expansion.py::ExpansionTests.test_should_solve_expansion_cpsat_knapsack_quickly:
+            # survivors within a group are mutually exclusive anyway (same tiles),
+            # so the solver only ever wants the best-value plan it can afford per
+            # group: keep the two cheapest entries (slack fillers when the budget
+            # is nearly spent), the top objectives (the deep drives the solver
+            # usually actually picks - UnitTests/test_FlowExpansion.py::
+            # test_should_not_attack_with_general_first_when_could_easily_spend_
+            # everything_in_one_round dies when they are stride-dropped), and the
+            # densest value-per-turn entries (efficient mid-range plans).
+            kept: set[int] = set(survivors[:2])
+            for i in sorted(survivors, key=lambda i: (-objective_values[i], options[i].length)):
+                if len(kept) >= KNAPSACK_TILE_PLAN_OPTIONS_PER_GROUP_LIMIT - 2:
+                    break
+                kept.add(i)
+            for i in sorted(survivors, key=lambda i: (-objective_values[i] / max(options[i].length, 1), options[i].length)):
+                if len(kept) >= KNAPSACK_TILE_PLAN_OPTIONS_PER_GROUP_LIMIT:
+                    break
+                kept.add(i)
+            for i in survivors:
+                if i not in kept:
+                    keep[i] = False
+
+        kept_options = [option for index, option in enumerate(options) if keep[index]]
+        logbook.info(
+            f'Knapsack tile-plan option prune: {len(options)} -> {len(kept_options)} '
+            f'options (budget={turn_budget}, groups={len(group_member_indices)})')
+        return kept_options
 
     def _solve_grouped_knapsack(
         self,
@@ -3043,6 +3353,15 @@ class ArmyFlowExpanderV2:
         # produce duplicate tile captures and must also be treated as conflicts.
         target_island_sets: list[frozenset[int]] = []
         item_tile_sets: list[frozenset[int]] = []
+        # Tests/test_Expansion.py::ExpansionTests.test_should_flow_edge_2_to_close_neutral_not_march_8_tiles_to_8_2:
+        # per-item army-source metadata for freed-turn excess-length pricing in the
+        # tile-plan objective. The key identifies the friendly army pool the option
+        # draws from (deepest upstream gather island, or the border friendly island
+        # when nothing is gathered upstream); army_spents is how much of that pool
+        # the option deploys, so only same-pool alternatives that spend comparable
+        # army can serve as each other's shortest-plan baseline.
+        army_source_keys: list[int | None] = []
+        army_spents: list[float] = []
         # Track which items are external options (index -> True)
         is_external_item: dict[int, bool] = {}
 
@@ -3077,11 +3396,19 @@ class ArmyFlowExpanderV2:
                              f"with {len(lookup_table.enriched_capture_entries)} entries. Group {group_idx} has {len(group_subsets[group_idx])} lookup tables.")
 
             for enriched in lookup_table.enriched_capture_entries:
+                # Tests/test_Expansion.py::ExpansionTests.test_should_capture_enemy_threat_adjacent_to_vacated_tile:
+                # Solver-side enemy-recapture exposure, same model as the
+                # option-level penalty postPathEvalFunction applies: entries
+                # that leave plan tiles next to enemy 3+ stacks (or end next
+                # to a stack bigger than their remaining army) lose solver
+                # value so an equally-priced safe entry wins instead.
+                recapture_penalty = self._get_flow_entry_recapture_penalty(enriched)
+                penalized_econ = enriched.capture_entry.econ_value - recapture_penalty
                 items.append(enriched)
                 groups.append(group_idx)
                 weights.append(enriched.turns)
-                values.append(int(1000 * enriched.capture_entry.econ_value) - enriched.turns)
-                econ_values.append(enriched.capture_entry.econ_value)
+                values.append(int(1000 * penalized_econ) - enriched.turns)
+                econ_values.append(penalized_econ)
                 friendly_island_sets.append(frozenset(
                     n.island.unique_id for n in enriched.gather_entry.included_friendly_flow_nodes
                 ))
@@ -3096,6 +3423,22 @@ class ArmyFlowExpanderV2:
                     )
                     for tile in node.island.tile_set
                 ))
+                # Army source for freed-turn excess-length pricing: the deepest
+                # upstream gather island is where this plan's marching stack
+                # originates; when the gather chain is empty the border friendly
+                # island itself supplies the capture army.
+                gather_flow_nodes = enriched.gather_entry.included_friendly_flow_nodes
+                if len(gather_flow_nodes) > 0:
+                    army_source_island: TileIsland | None = gather_flow_nodes[-1].island
+                    army_spent = min(army_source_island.sum_army, enriched.gather_entry.gathered_army)
+                else:
+                    army_source_island = self.island_builder.tile_islands_by_unique_id.get(
+                        lookup_table.border_pair.friendly_island_id)
+                    army_spent = (
+                        min(army_source_island.sum_army, enriched.capture_entry.required_army)
+                        if army_source_island is not None else 0)
+                army_source_keys.append(army_source_island.unique_id if army_source_island is not None else None)
+                army_spents.append(float(army_spent))
                 if diag_lookup:
                     logbook.warning(
                         f"FE_DIAG_MKCP_ITEM {self._diag_border_pair_anchor(lookup_table.border_pair)}: "
@@ -3126,6 +3469,24 @@ class ArmyFlowExpanderV2:
                 target_island_sets.append(frozenset())
                 item_tile_sets.append(frozenset(tile.tile_index for tile in ext_opt.tile_set))
                 is_external_item[idx] = True
+                # Army source for freed-turn excess-length pricing: the island of
+                # the plan's first move source tile (the pool it departs). A move
+                # always sends army-1, so that is the plan's draw from the pool
+                # capped by pool size. Tiles with no island key on the tile index
+                # itself so alternatives from the same tile still compare.
+                ext_first_move = ext_opt.plan.get_first_move()
+                ext_source_island: TileIsland | None = (
+                    self.island_builder.tile_island_lookup.raw[ext_first_move.source.tile_index]
+                    if ext_first_move is not None else None)
+                if ext_source_island is not None:
+                    army_source_keys.append(ext_source_island.unique_id)
+                    army_spents.append(float(min(ext_source_island.sum_army, ext_first_move.source.army - 1)))
+                elif ext_first_move is not None:
+                    army_source_keys.append(-ext_first_move.source.tile_index - 1)
+                    army_spents.append(float(ext_first_move.source.army - 1))
+                else:
+                    army_source_keys.append(None)
+                    army_spents.append(0.0)
                 if self.log_debug:
                     logbook.warning(
                         f"FE_DIAG_MKCP_EXTERNAL group={ext_opt.group_id} weight={ext_opt.turns} "
@@ -3244,10 +3605,42 @@ class ArmyFlowExpanderV2:
                             self.map.tiles_by_index[tile_index]
                             for tile_index in item_tile_sets[index]
                         },
-                        econValue=econ_values[index])
+                        econValue=econ_values[index],
+                        army_source_key=army_source_keys[index],
+                        army_spent=army_spents[index])
                     for index, item in enumerate(items)
                 ]
 
+                # Tests/test_Expansion.py::ExpansionTests.test_should_flow_edge_2_to_close_neutral_not_march_8_tiles_to_8_2:
+                # econ price per *excess* queue turn a plan occupies vs the
+                # shortest same-army-source alternative that spends comparable
+                # army (see GatherCaptureGroupKnapsacker._get_tile_plan_option_objective_values),
+                # scaled by the 85th-percentile owned tile army. On an early
+                # board of 1s a freed queue turn immediately funds fresh general
+                # production (and earlier enemy-land army sinking), so short
+                # plans that spend all their army can outbid slightly-higher-econ
+                # long ones; on a developed board (pct85 >= 3) large stacks make
+                # the queue turn itself the resource and the price phases out.
+                # Linear between: pct85=1 -> 0.45, pct85=3 -> 0.
+                ownedArmies: list[int] = sorted(
+                    tile.army
+                    for tile in self.map.players[self.map.player_index].tiles)
+                pct85Army: int = ownedArmies[min(len(ownedArmies) - 1, int(0.85 * len(ownedArmies)))] if len(ownedArmies) > 0 else 0
+                freedTurnPrice: float = 0.45 * max(0.0, min(1.0, (3.0 - pct85Army) / 2.0))
+                if self.log_debug:
+                    logbook.info(f'Grouped knapsack freed-turn price={freedTurnPrice:.3f}/turn (pct85 owned tile army={pct85Army})')
+                # Tests/test_Expansion.py::ExpansionTests.test_should_solve_expansion_cpsat_knapsack_quickly:
+                # dominance + greedy-cap prune keeps the solver feed near its old
+                # ~150-option scale on boards where prefix enumeration explodes.
+                with self.perf_timer.begin_move_event('prune_tile_plan_options'):
+                    self.last_knapsack_options_before_prune = len(tile_plan_options)
+                    tile_plan_options = self._prune_tile_plan_options_for_knapsack(
+                        tile_plan_options,
+                        groups,
+                        turn_budget,
+                        freedTurnPrice,
+                        ITERATIVE_EXPANSION_EN_CAP_VAL)
+                    self.last_knapsack_options_after_prune = len(tile_plan_options)
                 tile_plan_result = solve_tile_plan_options(
                     options=tile_plan_options,
                     turn_budget=turn_budget,
@@ -3255,6 +3648,7 @@ class ArmyFlowExpanderV2:
                     value_multiple=ITERATIVE_EXPANSION_EN_CAP_VAL,
                     perf_timer=self.perf_timer,
                     cp_sat_config=_get_cp_sat_config(),
+                    freed_turn_price=freedTurnPrice,
                 )
                 chosen_items = tile_plan_result.chosen_items
                 max_value = tile_plan_result.max_value
@@ -3481,7 +3875,7 @@ class ArmyFlowExpanderV2:
             # the buffer cannot be bypassed by tile reordering.
             unsafe_predicted_city: Tile | None = None
             for cap_tile in capping:
-                if not is_speculative_predicted_city(cap_tile):
+                if not is_undiscovered_predicted_city(cap_tile):
                     continue
                 safe_approaches = get_safe_predicted_city_approaches(self.map, cap_tile)
                 viable_approaches = set(cap_tile.movable) & safe_approaches & (gathing | capping)

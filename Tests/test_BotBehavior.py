@@ -1,13 +1,19 @@
 import logbook
+import random
+import typing
+from unittest.mock import patch
 
 import SearchUtils
 from BotModules.BotStateQueries import BotStateQueries
 from Directives import Timings
+from Gather.GatherCapturePlan import GatherCapturePlan
 from MapMatrix import MapMatrix
 from Path import Path
 from Sim.GameSimulator import GameSimulatorHost
 from Strategy.WinConditionAnalyzer import WinCondition
 from TestBase import TestBase
+from bot_ek0x45 import EklipZBot
+from base.client.map import MapBase
 from base.client.tile import Tile, TILE_FOG
 from BotModules.BotCombatOps import BotCombatOps
 from BotModules.BotTimings import BotTimings
@@ -3537,3 +3543,168 @@ whoever has less extra troops will always get ahead
         self.begin_capturing_logging()
         winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=50)
         self.assertNoFriendliesKilled(map, general)
+
+    def test_should_defend_against_obvious_incoming_all_in(self):
+        """Bot must defend its general at 6,11 against the enemy's obvious consolidated all-in
+        marching down through 13,5 -> 9,9 -> 6,9 (live game aPkc59Y4X, turns 400-441)."""
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_defend_against_obvious_incoming_all_in___aPkc59Y4X---0--400.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_defend_against_obvious_incoming_all_in___aPkc59Y4X---0--400.truemap.txtmap'
+        # pin the RNG so the shuffled tile adjacency order is stable between runs
+        previousRandomState = random.getstate()
+        self.addCleanup(random.setstate, previousRandomState)
+        random.seed(0)
+        previousMapRandomization = MapBase.DO_NOT_RANDOMIZE
+        self.addCleanup(setattr, MapBase, 'DO_NOT_RANDOMIZE', previousMapRandomization)
+        MapBase.DO_NOT_RANDOMIZE = False
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 400, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=400)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 41 turns after turn 400
+        # simHost.queue_player_moves_str(general.player, '4,8->4,9->5,9  5,10->5,9->6,9->7,9->7,8  6,7->7,7  7,8->8,8->9,8  9,9->9,8->10,8->10,7->11,7->11,6->12,6  11,17->11,16->11,15  6,16->7,16->7,15->8,15  8,16->8,15  12,6->12,5->12,6  8,15->9,15  11,9->11,8->11,7->11,6  12,6->13,6  11,15->10,15  12,12->12,13->12,14  12,9->12,8  12,14->11,14->10,14  10,15->10,14->9,14  6,11->6,10->6,9  none  9,14->10,14->11,14')  # replay line for Human.exe
+        simHost.queue_player_moves_str(1, '20,2->20,3->19,3->18,3->18,4  19,5->18,5->18,4->17,4  17,3->17,4->16,4  16,2->16,3->16,4->16,5  12,2->12,3->13,3  13,1->13,2->13,3->13,4  9,1->10,1->11,1->11,2->11,3->12,3->13,3->13,4->13,5  16,5->15,5->14,5->13,5->13,6->13,7->12,7->12,8->12,9->11,9->10,9->9,9->8,9->7,9->6,9->6,10->6,11')  # replay moves: zzd_bot release
+        # proof: feed the a6/a4 stacks into the general via the 6,10 north and 6,12 south
+        # entries and park blockers on the scripted corridor (7,9 / 9,9). General survives.
+        # simHost.queue_player_moves_str(general.player, '4,8->4,9->5,9->6,9->6,10->6,11  5,6->6,6->6,7->6,8->6,9->6,10->6,11  4,11->4,12->5,12->6,12->6,11  3,12->4,12->5,12->6,12->6,11  7,7->7,8->7,9  8,12->8,11->7,11->6,11  5,14->5,13->5,12->6,12->6,11  12,10->12,9->11,9->10,9->9,9  10,7->10,8->10,9->9,9  9,6->10,6  none  none  none  none  none  none  none')  # proof
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=41)
+        self.assertNoFriendliesKilled(map, general)
+
+    def test_should_take_enemy_land_instead_of_end_of_round_city(self):
+        """
+        At t345 (5 moves left in the round) the live bot committed its 54-stack
+        to a gather-capture of the neutral C48 at 9,8 — 11,10->10,10 then parked
+        on the gather for the rest of the cycle — while a 5-enemy-tile push
+        south (11,10->11,11->...) was available. Enemy land beats an end-of-round
+        neutral city: it denies enemy income, keeps the stack advancing into
+        contested territory, and the city's production only starts next cycle.
+
+        Fixture note: (12,10) is a mountain in these maps (a1 in the raw live
+        dump) so the pruned gather tree is the same ~4-turn a54 march the live
+        bot committed to. With the original a1 the sim's gather kept an eastern
+        tail the live gather did not (live-only gather state like the previous
+        turn's expansion_plan is not serialized), producing a 9-turn city plan
+        that never entered the 5-turn knapsack and could not reproduce the bug.
+        """
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        previousMapRandomization = MapBase.DO_NOT_RANDOMIZE
+        self.addCleanup(setattr, MapBase, 'DO_NOT_RANDOMIZE', previousMapRandomization)
+        MapBase.DO_NOT_RANDOMIZE = True
+        mapFile = 'GameContinuationEntries/should_take_enemy_land_instead_of_end_of_round_city___8rl7QQlMn---0--345.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_take_enemy_land_instead_of_end_of_round_city___8rl7QQlMn---0--345.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 345, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=345)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 345
+        # simHost.queue_player_moves_str(general.player, '11,10->10,10  none  10,10->10,11  6,8->6,9  3,6->4,6  10,11->10,12->10,13->9,13->9,14->10,14->10,15  3,3->3,4  18,3->17,3  3,4->3,5  17,3->16,3->16,4->15,4->15,5  18,5->17,5->16,5->15,5->14,5->13,5->12,5->11,5')  # replay line for Human.exe
+        simHost.queue_player_moves_str(1, '5,8->5,9->6,9->7,9  13,20->14,20  5,15->4,15  11,20->11,19->10,19->10,18  4,20->5,20->6,20->7,20  10,18->10,17->10,16->10,15  7,20->7,19->7,18  5,17->6,17->7,17->7,18->8,18  8,17->8,18->9,18  8,20->9,20->9,19->9,18')  # replay moves: zzd_bot release
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+        checkedTurns: typing.List[int] = []
+
+        def assert_expansion_decision() -> None:
+            """Check the selected plan and move together, before the next decision."""
+            turn = simHost.sim.turn
+            decidedMoves = bot.history.move_history.get(turn, [])
+            decidedMove = decidedMoves[-1] if decidedMoves else None
+            self.assertIsNotNone(decidedMove, f'bot returned no move on turn {turn}')
+            selectedOption = bot.expansion_plan.selected_option
+            targetTile: Tile | None = None
+            if isinstance(selectedOption, GatherCapturePlan):
+                targetTile = selectedOption.gather_target
+            elif selectedOption is not None and selectedOption.tail is not None:
+                targetTile = selectedOption.tail.tile
+            logbook.info(
+                f'end-of-round replay t{turn}: option={selectedOption} target={targetTile} move={decidedMove}')
+            self.assertFalse(
+                targetTile is not None and targetTile.isCity and targetTile.player == -1,
+                f't{turn} committed to an end-of-round neutral city: {selectedOption}')
+            if turn == 345:
+                pushedSouth = any(
+                    m.source.x == 11 and m.source.y == 10 and m.dest.x == 11 and m.dest.y == 11
+                    for m in decidedMoves)
+                self.assertTrue(
+                    pushedSouth,
+                    f't{turn} main stack did not push into enemy land: {decidedMoves}')
+            checkedTurns.append(turn)
+
+        simHost.run_between_turns(assert_expansion_decision)
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=5)
+        self.assertTrue(set(range(345, 350)).issubset(checkedTurns))
+        self.assertNoFriendliesKilled(map, general)
+
+    def test_should_commit_to_recapture_or_forward_rally(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_commit_to_recapture_or_forward_rally___6MUtL8Xax---5--344.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_commit_to_recapture_or_forward_rally___6MUtL8Xax---5--344.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 344, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=344)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        # On this >1000-tile FFA map the live bot carries intergeneral_analysis across
+        # throttled turns, but a resumed game cannot serialize it. Force one initial
+        # rebuild, then restore the live throttle for the actual replayed turns.
+        originalInitialize = EklipZBot.initialize_from_map_for_first_time
+
+        def initializeWithIntergeneralRebuild(bot: EklipZBot, initMap: MapBase) -> None:
+            originalInitialize(bot, initMap)
+            bot.is_lag_massive_map = False
+
+        with patch.object(EklipZBot, 'initialize_from_map_for_first_time', initializeWithIntergeneralRebuild):
+            simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        simHost.get_bot(general.player).is_lag_massive_map = map.rows * map.cols > 1000
+        # replay moves for the 30 turns after turn 344
+        simHost.queue_player_moves_str(0, '24,21->24,20->23,20  none  none  none  25,7->25,8->25,9->26,9->26,10->26,11  27,10->27,11  28,10->28,11  29,10->29,11->28,11->27,11->26,11->25,11->24,11->24,12->24,13->25,13->25,12  23,13->22,13->22,12->21,12  20,13->20,14->20,15  21,13->21,14->21,15  21,12->21,11')  # replay moves: even ledges
+        simHost.queue_player_moves_str(2, '25,23->25,22->24,22->24,21->24,20->23,20->23,21->23,22->24,22->25,22->25,21->26,21  26,25->26,24->26,23->26,22->26,21  26,20->26,21  27,25->27,24->28,24  29,24->28,24->28,23->28,22  29,22->28,22->28,21->27,21->27,20->27,19->27,18  6,15->6,14->6,13->6,12')  # replay moves: Concubinary
+        simHost.queue_player_moves_str(3, '14,8->15,8  none  none  none  none  none  none  none  15,8->14,8->13,8->13,7  none  none  none  none  none  none  none  8,14->9,14->10,14->10,13->10,12->10,11->10,10->10,9->11,9->12,9->13,9->14,9')  # replay moves: cmdtu
+        simHost.queue_player_moves_str(4, 'none  none  5,31->5,30->4,30->3,30->3,31  none  none  3,31->3,30  5,31->5,30->4,30->3,30->2,30->2,29->2,28->3,28->3,27->3,26  4,27->4,26  9,26->8,26->7,26->6,26->5,26->4,26->3,26->3,25->2,25->2,24->2,23->2,22')  # replay moves: Aleph2033
+        # simHost.queue_player_moves_str(general.player, '9,9->10,9  14,9->15,9->15,8  16,6->17,6  21,6->20,6  14,12->13,12  10,9->10,10  17,6->18,6  none  18,6->18,7->18,8->17,8  none  6,5->5,5  17,8->17,9->17,10->17,9->17,8->16,8->15,8  5,5->6,5->6,6  5,8->5,9z  7,6->8,6  15,8->14,8->14,7->13,7  6,6->6,7  none  14,10->14,9')  # replay line for Human.exe
+        # proof: once the enemy commits to the city, marching the 16,6 city stack straight down
+        # the 18,x corridor recaptures 15,8 shortly after the enemy abandons it.
+        # simHost.queue_player_moves_str(general.player, 'none  none  none  16,6->17,6->18,6->18,7->18,8->17,8->16,8->15,8')
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=15)
+        self.assertNoFriendliesKilled(map, general)
+
+        city158 = map.At(15, 8)
+        forwardStacks: typing.List[Tile] = [
+            tile for tile in map.get_all_tiles()
+            if tile.player == general.player
+            and not tile.isGeneral
+            and tile.army >= 20
+            and abs(tile.x - 11) + abs(tile.y - 11) <= 1
+        ]
+        recaptureRallyStacks: typing.List[Tile] = [
+            tile for tile in map.get_all_tiles()
+            if tile.player == general.player
+            and not tile.isGeneral
+            and not tile.isCity
+            and tile.army >= 20
+            and abs(tile.x - 13) + abs(tile.y - 9) <= 1
+        ]
+        moveLines: typing.List[str] = []
+        for turn in range(344, 359):
+            decidedMoves = bot.history.move_history.get(turn, [])
+            decidedMove = decidedMoves[-1] if decidedMoves else None
+            moveLines.append(f't{turn}:{decidedMove}')
+
+        self.assertTrue(
+            city158.player == general.player or len(forwardStacks) > 0 or len(recaptureRallyStacks) > 0,
+            'within 15 moves the bot must either recapture 15,8, commit a large stack to the '
+            'enemy-general/city attack near 11,11, or rally a large recapture stack near 13,9. '
+            f'city15,8={city158} forwardStacks={[str(t) for t in forwardStacks]} '
+            f'recaptureRallyStacks={[str(t) for t in recaptureRallyStacks]} moves={" | ".join(moveLines)}')

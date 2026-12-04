@@ -39,6 +39,11 @@ class BotSerialization:
         if f'bot_stealth_cannot_kill_counter' in resume_data:
             bot.stealth_all_in_cannot_kill_counter = int(resume_data[f'bot_stealth_cannot_kill_counter'])
 
+        # ECONOMY_README.md 'Efficiency cutoff': restore last round's gather-efficiency
+        # floor so resumed games judge conduit efficiency with the same bar.
+        if f'bot_flow_gather_efficiency_cutoff' in resume_data and bot.flow_analyzer is not None:
+            bot.flow_analyzer.efficiency_cutoff = float(resume_data[f'bot_flow_gather_efficiency_cutoff'])
+
         if f'bot_is_all_in_army_advantage' in resume_data:  # ={self.is_all_in_army_advantage}')
             bot.is_all_in_army_advantage = BotStateQueries.parse_bool(bot, resume_data[f'bot_is_all_in_army_advantage'])
         if f'bot_is_winning_gather_cyclic' in resume_data:  # ={self.is_all_in_army_advantage}')
@@ -113,6 +118,21 @@ class BotSerialization:
             bot.last_move = BotSerialization.convert_string_to_move(bot, resume_data[f'bot_last_move'])
         else:
             bot.last_move = None
+        # UnitTests/test_GatherLeafMoveTracking.py::test_last_leaf_gather_move_survives_txtmap_round_trip:
+        # Restore the behavior-affecting gather-branch continuation but not the transient candidate list.
+        # The one-shot skip prevents the first post-resume init from treating that necessarily empty
+        # transient list as evidence that a non-gather move displaced the continuation.
+        if f'bot_last_leaf_gather_move' in resume_data:
+            bot.last_leaf_gather_move = BotSerialization.convert_string_to_move(bot, resume_data[f'bot_last_leaf_gather_move'])
+        else:
+            bot.last_leaf_gather_move = None
+        bot.last_leaf_moves.clear()
+        bot.skip_leaf_gather_move_update_for_resume = True
+
+        # UnitTests/test_ArmyTrackerEmergence.py::First25SpawnEliminationTests - restore the accumulation cursor
+        # with the per-player combat losses so a pre-turn-50 resume cannot double-count the same update.
+        if 'First25AnnihilatedArmyLastTurn' in resume_data:
+            bot.armyTracker.first25_annihilated_army_last_turn = int(resume_data['First25AnnihilatedArmyLastTurn'])
 
         for player in bot._map.players:
             char = PLAYER_CHAR_BY_INDEX[player.index]
@@ -123,8 +143,30 @@ class BotSerialization:
                 bot.armyTracker.emergenceLocationMap[bot.targetPlayer][bot.targetPlayerExpectedGeneralLocation] = 5
             if f'{char}ValidGeneralPos' in resume_data:
                 bot.armyTracker.valid_general_positions_by_player[player.index] = BotSerialization.convert_string_to_bool_map_matrix_set(bot, resume_data[f'{char}ValidGeneralPos'])
+            # Soft-elimination state round-trips with the candidate set; absent
+            # on legacy fixtures (empty set / re-enabled, matching rehydrate).
+            if f'{char}SoftGenElim' in resume_data:
+                bot.armyTracker.soft_eliminated_general_tiles_by_player[player.index] = BotSerialization.convert_string_to_tile_set(bot, resume_data[f'{char}SoftGenElim'])
+            if resume_data.get(f'{char}SoftGenElimDisabled', '0') == '1':
+                bot.armyTracker.general_soft_elimination_disabled.add(player.index)
             if f'{char}TilesEverOwned' in resume_data:
                 bot.armyTracker.tiles_ever_owned_by_player[player.index] = BotSerialization.convert_string_to_tile_set(bot, resume_data[f'{char}TilesEverOwned'])
+            if f'{char}InitialExpansionTileCount' in resume_data:
+                bot.armyTracker.initial_expansion_tile_counts[player.index] = int(resume_data[f'{char}InitialExpansionTileCount'])
+            if f'{char}InitialExpansionTileCountTurn' in resume_data:
+                bot.armyTracker.initial_expansion_tile_count_turns[player.index] = int(resume_data[f'{char}InitialExpansionTileCountTurn'])
+            if f'{char}First25AnnihilatedArmy' in resume_data:
+                bot.armyTracker.first25_annihilated_army_by_player[player.index] = int(resume_data[f'{char}First25AnnihilatedArmy'])
+            # Tests/test_ArmyTracker.py::ArmyTrackerTests.test_should_weight_large_first_emergence_toward_expansion_center:
+            # the large-first-emergence flood is a one-time evidence-construction
+            # event. Restore its marker so post-resume emergence re-limiting does
+            # not layer the small-radius frontier flood back over that evidence.
+            if resume_data.get(f'{char}LargeFirstEmergenceWeighted', '0') == '1':
+                bot.armyTracker.large_first_emergence_weighted_players.add(player.index)
+            if f'{char}LargeFirstEmergenceWeightedTurn' in resume_data:
+                weightedTurn = int(resume_data[f'{char}LargeFirstEmergenceWeightedTurn'])
+                if weightedTurn > 0:
+                    bot.armyTracker.large_first_emergence_weighted_turns[player.index] = weightedTurn
             if f'{char}UneliminatedEmergences' in resume_data:
                 bot.armyTracker.uneliminated_emergence_events[player.index] = BotSerialization.convert_string_to_tile_int_dict(bot, resume_data[f'{char}UneliminatedEmergences'])
             if f'{char}UneliminatedEmergenceCityPerfectInfo' in resume_data:

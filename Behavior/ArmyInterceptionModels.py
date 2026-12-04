@@ -49,6 +49,16 @@ class ThreatValueInfo(object):
         return str(self)
 
 
+# Tests/test_FFA.py (xWQU8BpAX, t368/t419-450 thrash): a reservation of fewer than
+# this many army cannot justify splitting or holding a marching stack - the threat
+# it answers is trivially weak, and post-selection splits of oblivious picks are
+# what created the endless half-bleed/rejoin oscillation. Used by BotDefense's
+# split funnel (splits + suppressions + synth) and ArmyInterceptor's coverage
+# blocks, and by the offense-negative injection in bot_ek0x45 so non-defense
+# planners skip held tiles entirely.
+MIN_BLOCK_RESERVE_ARMY: int = 8
+
+
 class ThreatBlockInfo(object):
     __slots__ = (
         'tile',

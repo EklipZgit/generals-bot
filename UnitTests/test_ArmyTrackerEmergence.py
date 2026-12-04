@@ -103,3 +103,169 @@ gTiles=1
 
         self.assertEqual(17, result)
         calcMock.assert_called_once_with(player, 53)
+
+    def test_records_initial_expansion_once_at_first_real_city_transition(self) -> None:
+        """The first cityCount 1->2 transition snapshots tile count and turn exactly once."""
+        map, tracker = self._load_small_map()
+        enemy = map.players[5]
+        enemy.lastCityCount = 1
+        enemy.cityCount = 2
+        enemy.tileCount = 17
+        map.turn = 133
+
+        self.assertTrue(tracker._record_initial_expansion_tile_count(enemy))
+        self.assertEqual(17, tracker.initial_expansion_tile_counts[5])
+        self.assertEqual(133, tracker.initial_expansion_tile_count_turns[5])
+
+        enemy.tileCount = 18
+        map.turn = 134
+        self.assertFalse(tracker._record_initial_expansion_tile_count(enemy))
+        self.assertEqual(17, tracker.initial_expansion_tile_counts[5])
+        self.assertEqual(133, tracker.initial_expansion_tile_count_turns[5])
+
+    def test_does_not_record_initial_expansion_for_friendly_or_non_transition_player(self) -> None:
+        """Friendly players and enemies outside the exact 1->2 transition are ignored."""
+        map, tracker = self._load_small_map()
+        friendly = map.players[0]
+        friendly.lastCityCount = 1
+        friendly.cityCount = 2
+        friendly.tileCount = 20
+        self.assertFalse(tracker._record_initial_expansion_tile_count(friendly))
+        self.assertEqual(0, tracker.initial_expansion_tile_counts[0])
+
+        enemy = map.players[5]
+        enemy.lastCityCount = 2
+        enemy.cityCount = 3
+        enemy.tileCount = 30
+        self.assertFalse(tracker._record_initial_expansion_tile_count(enemy))
+        self.assertEqual(0, tracker.initial_expansion_tile_counts[5])
+
+    def test_initial_expansion_neutral_evidence_only_counts_after_first_city_turn(self) -> None:
+        """A pre-first-city neutral scouting cannot disprove later fog capture; a post-turn one can."""
+        map, tracker = self._load_small_map()
+        tracker.initial_expansion_tile_count_turns[5] = 100
+        candidate = Tile(1, 1)
+        candidate.discovered = True
+        candidate.visible = False
+        candidate.player = -1
+        candidate.lastSeen = 99
+
+        self.assertTrue(tracker._can_be_initial_expansion_land(5, candidate, set()))
+
+        candidate.lastSeen = 100
+        self.assertFalse(tracker._can_be_initial_expansion_land(5, candidate, set()))
+
+    def test_initial_expansion_cities_are_leaf_budget_not_pass_through_land(self) -> None:
+        """No city can be pre-city pass-through land, regardless of its current owner."""
+        map, tracker = self._load_small_map()
+        tracker.initial_expansion_tile_count_turns[5] = 100
+        candidate = Tile(1, 1)
+        candidate.isCity = True
+        candidate.player = 5
+
+        self.assertFalse(tracker._can_be_initial_expansion_land(5, candidate, {candidate}))
+
+    def test_large_first_emergence_fog_includes_scouted_hidden_land(self) -> None:
+        """Terrain discovery is not ownership certainty once a tile returns to fog."""
+        map, tracker = self._load_small_map()
+        candidate = Tile(1, 1)
+        candidate.discovered = True
+        candidate.discoveredAsNeutral = True
+        candidate.visible = False
+        candidate.player = -1
+
+        self.assertTrue(tracker._can_traverse_large_first_emergence_fog(5, candidate, False))
+
+        candidate.visible = True
+        candidate.player = 0
+        self.assertFalse(tracker._can_traverse_large_first_emergence_fog(5, candidate, False))
+
+        candidate.player = 5
+        self.assertTrue(tracker._can_traverse_large_first_emergence_fog(5, candidate, False))
+
+
+class First25SpawnEliminationTests(TestBase):
+    """Small-state coverage for turn-50 spawn elimination from first-25 expansion evidence."""
+    __slots__ = ()
+
+    def _build_ffa_start_map(self, player_count: int = 4) -> tuple[MapBase, Tile]:
+        """Build a tiny FFA map whose (0,0) spawn candidate has only one liberty."""
+        width = 8
+        height = 8
+        grid = [[Tile(x, y, tileIndex=y * width + x) for x in range(width)] for y in range(height)]
+        grid[1][0].isMountain = True
+        grid[1][0]._recalc_derived()
+
+        generalCoords = [(7, 7), (0, 0), (7, 0), (0, 7)]
+        for playerIdx, (x, y) in enumerate(generalCoords[:player_count]):
+            tile = grid[y][x]
+            tile.player = playerIdx
+            tile.isGeneral = True
+            tile.army = 1
+            tile._recalc_derived()
+
+        map = self.get_test_map(grid, turn=50, player_index=0, num_players=player_count)
+        for tile in map.get_all_tiles():
+            tile.visible = False
+            tile.discovered = False
+            tile._recalc_derived()
+        for playerIdx in range(1, player_count):
+            map.generals[playerIdx] = None
+            map.players[playerIdx].general = None
+        return map, map.At(7, 7)
+
+    def test_ffa_turn50_start_limits_all_enemies_and_counts_annihilated_army(self) -> None:
+        """FFA enemies all get the turn-50 start bound; paired combat losses repair missing land count."""
+        map, _ = self._build_ffa_start_map()
+        tracker = ArmyTracker(map)
+        tileCounts = [25, 25, 20, 25]
+        for playerIdx, tileCount in enumerate(tileCounts):
+            player = map.players[playerIdx]
+            player.tileCount = tileCount
+            player.cityCount = 1
+            player.score = 51 if tileCount == 25 else 45
+
+        # Pre-fix this value is neither tracked nor consumed: p2's 20 visible tiles must become
+        # effectively 25 once five army were annihilated in player combat during the first 25.
+        tracker.first25_annihilated_army_by_player[2] = 5
+
+        tracker.perf_timer.begin_move(50)
+        tracker.scan_movement_and_emergences(None, 50, None)
+
+        oneLibertySpawn = map.At(0, 0)
+        for enemyIdx in (1, 2, 3):
+            self.assertFalse(
+                tracker.valid_general_positions_by_player[enemyIdx][oneLibertySpawn],
+                f'p{enemyIdx} should eliminate the one-liberty spawn at turn 50')
+
+    def test_first25_paired_combat_losses_are_counted_once_for_both_players(self) -> None:
+        """Equal negative army deltas on two opposing players are player-combat evidence, once per turn."""
+        map, _ = self._build_ffa_start_map()
+        tracker = ArmyTracker(map)
+        map.turn = 10
+        for playerIdx in (1, 2):
+            map.players[playerIdx].expectedScoreDelta = 1
+            map.players[playerIdx].actualScoreDelta = -2
+        map.players[3].expectedScoreDelta = 1
+        map.players[3].actualScoreDelta = 1
+
+        tracker._record_first25_player_combat_losses()
+        tracker._record_first25_player_combat_losses()
+
+        self.assertEqual([0, 3, 3, 0], tracker.first25_annihilated_army_by_player)
+
+    def test_first25_unpaired_army_loss_is_not_counted_as_player_combat(self) -> None:
+        """A one-sided loss can be neutral-city spend, not proof of a player army collision."""
+        map, _ = self._build_ffa_start_map()
+        tracker = ArmyTracker(map)
+        map.turn = 10
+        map.players[1].expectedScoreDelta = 1
+        map.players[1].actualScoreDelta = -2
+        map.players[2].expectedScoreDelta = 1
+        map.players[2].actualScoreDelta = 1
+        map.players[3].expectedScoreDelta = 1
+        map.players[3].actualScoreDelta = 1
+
+        tracker._record_first25_player_combat_losses()
+
+        self.assertEqual([0, 0, 0, 0], tracker.first25_annihilated_army_by_player)

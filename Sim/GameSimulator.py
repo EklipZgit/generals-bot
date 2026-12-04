@@ -65,7 +65,13 @@ def generate_player_map(player_index: int, map_raw: MapBase) -> MapBase:
 
         tile = map.tiles_by_index[idx]
         if hasVision:
-            map.update_visible_tile(realTile.x, realTile.y, realTile.tile, realTile.army, realTile.isCity, realTile.isGeneral, is_desert=realTile.isDesert)
+            # Tests/test_ArmyTracker.py::ArmyTrackerTests.test_small_gather_adj_to_fog_should_not_double_gather_from_fog -
+            # when the sim's ground-truth map was built from a bot-vision txtmap, belief-state fog general pins can be
+            # present as tile=TILE_FOG + isGeneral + a claimed player. Copying isGeneral onto a fog-typed tile creates a
+            # revealed-fog 'general' whose owner is -1, which registers at generals[-1] (slot 15) and crashes
+            # update_reachable's players[genIdx] write. A fog-typed tile cannot be a real general, so drop the flag.
+            map.update_visible_tile(realTile.x, realTile.y, realTile.tile, realTile.army, realTile.isCity,
+                                    realTile.isGeneral and realTile.tile >= 0, is_desert=realTile.isDesert)
             if realTile.isMountain:
                 tile.tile = TILE_MOUNTAIN
                 tile.isMountain = True
@@ -480,7 +486,11 @@ class GameSimulator(object):
                 # if tile in self.tiles_updated_this_cycle:
                 playerHasVision = (not tile.isNeutral and self.teams[tile.player] == self.teams[player.index]) or any(filter(lambda adj: not adj.isNeutral and self.teams[adj.player] == self.teams[player.index], tile.adjacents))
                 if playerHasVision:
-                    player.map.update_visible_tile(tile.x, tile.y, tile.tile, tile.army, tile.isCity, tile.isGeneral)
+                    # Owned tiles must send the player index (the server diff value), not tile.tile:
+                    # Tile.player.setter only syncs .tile when tile.visible, which is never true on the
+                    # sim map, so post-load captures leave .tile stale (TILE_EMPTY/old owner) and the
+                    # vision map would mark owned tiles neutral - silently disabling emergences.
+                    player.map.update_visible_tile(tile.x, tile.y, tile.player if tile.player >= 0 else tile.tile, tile.army, tile.isCity, tile.isGeneral)
                 else:
                     self._send_player_lost_vision_of_tile(player, tile)
 
@@ -756,6 +766,16 @@ class GameSimulatorHost(object):
         """If a player takes longer to move than this, and a debugger is not attached, then the players move will be discarded and an error logged. Does not include the first 12 turns."""
 
         self._between_turns_funcs: typing.List[typing.Callable] = []
+
+        self._expected_moves_list: list[
+            Tile | typing.Tuple[Tile | typing.Iterable[Tile] | None, Tile | typing.Iterable[Tile] | None] | None] | None = None
+        self._expected_moves_index: int = 0
+        self._expected_moves_player: int = -1
+        self._expected_moves_prev_dest: Tile | None = None
+        self._expected_moves_last_asserted_turn: int = -1
+
+        self._no_low_value_gather_min_value: int = 1
+        self._no_low_value_gather_player: int = -1
 
         self.forced_afk_players: typing.List[int] = []
         if afkPlayers is not None:
@@ -1253,15 +1273,152 @@ class GameSimulatorHost(object):
             srcStr, destStr = move.split('->')
             srcTile, moveHalf = self.get_player_tile_from_move_str(player, srcStr)
             destTile, _ = self.get_player_tile_from_move_str(player, destStr)
-            assert srcTile.x == actualMove.source.x
-            assert srcTile.y == actualMove.source.y
-            assert destTile.x == actualMove.dest.x
-            assert destTile.y == actualMove.dest.y
+            actualStr = f'{actualMove.source.x},{actualMove.source.y}->{actualMove.dest.x},{actualMove.dest.y}'
+            assert srcTile.x == actualMove.source.x and srcTile.y == actualMove.source.y \
+                and destTile.x == actualMove.dest.x and destTile.y == actualMove.dest.y, \
+                f'expected move {move} but bot made {actualStr}'
 
     def assert_last_move_not_none(self, player: int):
         pObj = self.sim.players[player]
         actualMove = pObj.move_history[-1]
         assert actualMove is not None
+
+    def set_move_assertions(
+            self,
+            move_assertions: list[
+                Tile | typing.Tuple[Tile | typing.Iterable[Tile] | None, Tile | typing.Iterable[Tile] | None] | None],
+            player: int = -1) -> None:
+        """
+        Asserts the move a player submits each sim turn, raising AssertionError on the first turn the bot
+        diverges so test failures surface at the exact turn play went wrong rather than at end-state asserts
+        many turns later.
+
+        Each list element corresponds to one sim turn, in order, starting with the first turn after this is
+        called:
+
+        - `None` skips that turn's assertion entirely (and breaks the bare-tile chain described below - the
+          next bare tile will not assert a source since position is unknown).
+        - A bare `Tile` asserts the move's dest is that tile. When the previous element resolved to a concrete
+          destination tile, the move's source is also asserted to be that tile - so a route of consecutive
+          hops can be written as a flat sequence of tiles: `[a, b, c]` asserts a move ending at `a`, then
+          `a->b`, then `b->c`.
+        - A tuple `(expectedSource, expectedDest)` asserts whichever side is not `None`. `None` on a side
+          means that side is unconstrained, and an iterable of `Tile`s on a side means any of those tiles is
+          acceptable (use when more than one correct destination/source exists for a turn, eg after a
+          cancelled move may set the stack back a tile).
+
+        The asserted move is the one the bot submitted for the turn (`sim.moves`), evaluated before the turn
+        resolves, so a move that is subsequently cancelled by a mutual attack still counts as having been
+        chosen.
+
+        @param move_assertions: per-turn expected moves as described above.
+        @param player: the player whose moves are asserted; defaults to the map player.
+        """
+        if player == -1:
+            player = self.sim.sim_map.player_index
+        self._expected_moves_list = list(move_assertions)
+        self._expected_moves_index = 0
+        self._expected_moves_player = player
+        self._expected_moves_prev_dest: Tile | None = None
+        self._expected_moves_last_asserted_turn: int = -1
+        self.run_between_turns(self._assert_next_expected_move)
+
+    def _assert_next_expected_move(self) -> None:
+        """Per-turn check registered by set_move_assertions."""
+        if self._expected_moves_list is None or self._expected_moves_index >= len(self._expected_moves_list):
+            return
+        if self.sim.turn == self._expected_moves_last_asserted_turn:
+            # run_between_turns funcs get one extra invocation after the game ends on the final turn.
+            return
+        expected = self._expected_moves_list[self._expected_moves_index]
+        self._expected_moves_index += 1
+        self._expected_moves_last_asserted_turn = self.sim.turn
+        if expected is None:
+            self._expected_moves_prev_dest = None
+            return
+        actualMove: Move | None = self.sim.moves[self._expected_moves_player]
+        if isinstance(expected, Tile):
+            expectedSource = self._expected_moves_prev_dest
+            expectedDest: Tile | typing.Iterable[Tile] | None = expected
+            self._expected_moves_prev_dest = expected
+        else:
+            expectedSource, expectedDest = expected
+            self._expected_moves_prev_dest = expectedDest if isinstance(expectedDest, Tile) else None
+
+        expectedStr = f'{self._expected_side_str(expectedSource)}->{self._expected_side_str(expectedDest)}'
+        if actualMove is None:
+            raise AssertionError(
+                f'turn {self.sim.turn}: expected player {self._expected_moves_player} move {expectedStr} '
+                f'but no move was made')
+        if not self._expected_side_matches(expectedSource, actualMove.source) \
+                or not self._expected_side_matches(expectedDest, actualMove.dest):
+            raise AssertionError(
+                f'turn {self.sim.turn}: expected player {self._expected_moves_player} move {expectedStr} '
+                f'but got {actualMove.source.x},{actualMove.source.y}->{actualMove.dest.x},{actualMove.dest.y}')
+
+    def _expected_side_matches(
+            self,
+            expected: Tile | typing.Iterable[Tile] | None,
+            actual: Tile) -> bool:
+        if expected is None:
+            return True
+        if isinstance(expected, Tile):
+            return expected.x == actual.x and expected.y == actual.y
+        return any(t.x == actual.x and t.y == actual.y for t in expected)
+
+    @staticmethod
+    def _expected_side_str(expected: Tile | typing.Iterable[Tile] | None) -> str:
+        if expected is None:
+            return '?'
+        if isinstance(expected, Tile):
+            return f'{expected.x},{expected.y}'
+        return '{' + '|'.join(f'{t.x},{t.y}' for t in expected) + '}'
+
+    def include_assert_no_low_value_gather_crossings(
+            self,
+            minValue: int = 1,
+            player: int = -1) -> None:
+        """
+        Asserts the given player's submitted move never lands ONTO a friendly tile with
+        army <= minValue, raising AssertionError on the first turn it happens.
+
+        Rationale: a gather chain that consolidates correctly walks each path tile exactly
+        once, tail-first, so every hop lands on an ungathered tile (army > minValue). A move
+        that lands on a friendly tile already drained to <= minValue means the chain was
+        walked out of order - a nearer segment was pre-gathered and is now being re-crossed
+        late by the consolidating stack, which spends extra turns re-walking drained tiles
+        instead of pulling them while they still had army. Either the tiles should have been
+        pulled immediately, or left alone entirely.
+
+        The asserted move is the one the bot submitted for the turn (sim.moves), evaluated
+        before the turn resolves - the same snapshot set_move_assertions checks.
+
+        @param minValue: the friendly-army ceiling that counts as 'already drained'. Default
+            1 = never land on a friendly tile with <= 1 army; pass 2 to additionally forbid
+            landing on friendly 2s.
+        @param player: the player whose moves are asserted; defaults to the map player.
+        """
+        if player == -1:
+            player = self.sim.sim_map.player_index
+        self._no_low_value_gather_min_value = minValue
+        self._no_low_value_gather_player = player
+        self.run_between_turns(self._assert_no_low_value_gather_crossing)
+
+    def _assert_no_low_value_gather_crossing(self) -> None:
+        """Per-turn check registered by include_assert_no_low_value_gather_crossings."""
+        move: Move | None = self.sim.moves[self._no_low_value_gather_player]
+        if move is None:
+            return
+        destTile = self.sim.sim_map.GetTile(move.dest.x, move.dest.y)
+        if destTile.isNeutral \
+                or not self.sim.sim_map.is_tile_on_team_with(destTile, self._no_low_value_gather_player) \
+                or destTile.army > self._no_low_value_gather_min_value:
+            return
+        raise AssertionError(
+            f'turn {self.sim.turn}: player {self._no_low_value_gather_player} move '
+            f'{move.source.x},{move.source.y}->{move.dest.x},{move.dest.y} lands on friendly tile '
+            f'{destTile.x},{destTile.y} with army {destTile.army} (<= {self._no_low_value_gather_min_value}); '
+            f'the segment should have been pulled tail-first immediately or left ungathered entirely')
 
     def get_player_tile_from_move_str(self, player: int, move_str: str) -> typing.Tuple[Tile, bool]:
         """
@@ -1357,3 +1514,4 @@ class GameSimulatorHost(object):
     def reset_move_queue(self):
         self.move_queue = [[] for player in self.sim.players]
         self.sim.moves = [None for player in self.sim.players]
+

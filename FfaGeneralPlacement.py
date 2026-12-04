@@ -155,6 +155,14 @@ class _NoInfoPackResult:
     placed_count: int
 
 
+@dataclass(slots=True)
+class FillableComponentData:
+    """Component labels and sizes over tiles that can plausibly hold unseen player land."""
+    capacity_by_tile: typing.Dict[Tile, int]
+    component_id_by_tile: typing.Dict[Tile, int]
+    size_by_component_id: typing.Dict[int, int]
+
+
 class FfaGeneralPlacement:
     """
     Joint per-player predicted-general placement for original FFA maps.
@@ -781,19 +789,36 @@ class FfaGeneralPlacement:
             and not tile.isNotPathable
             and (tile.player == -1 or tile.isTempFogPrediction))
 
-    def _label_fillable_components(self, map: MapBase) -> typing.Dict[Tile, int]:
+    def label_fillable_component_data(
+            self,
+            map: MapBase,
+            treat_unconfirmed_fog_cities_as_walls: bool = False
+    ) -> FillableComponentData:
         """
         One O(map) pass labelling every 4-connected component of fillable tiles
-        over tile.movable adjacency. Returns tile -> size of the fillable
-        component containing it; non-fillable tiles are absent from the result.
-        A candidate's capacity is its component size (the candidate itself
-        counts), i.e. how much contiguous unseen land a general spawning there
-        could hold without bleeding into space we can see.
+        over tile.movable adjacency. Non-fillable tiles are absent from the
+        component/capacity maps. A candidate's capacity is its component size
+        (the candidate itself counts), i.e. how much contiguous unseen land a
+        general spawning there could hold without bleeding into space we can see.
+        When treat_unconfirmed_fog_cities_as_walls is True, speculative fog-city
+        guesses do not open the wall they claim to occupy; this prevents an
+        incorrect guess from validating its own expansion capacity.
         """
+        def isFillable(tile: Tile) -> bool:
+            if (treat_unconfirmed_fog_cities_as_walls
+                    and tile.isTempFogPrediction
+                    and tile.isCity
+                    and not tile.discovered):
+                return False
+            return self._is_no_info_fillable(tile)
+
         capacityByTile: typing.Dict[Tile, int] = {}
+        componentIdByTile: typing.Dict[Tile, int] = {}
+        sizeByComponentId: typing.Dict[int, int] = {}
         visited: typing.Set[Tile] = set()
+        nextComponentId = 0
         for seed in map.get_all_tiles():
-            if seed in visited or not self._is_no_info_fillable(seed):
+            if seed in visited or not isFillable(seed):
                 continue
             component: typing.List[Tile] = []
             stack = [seed]
@@ -802,14 +827,24 @@ class FfaGeneralPlacement:
                 tile = stack.pop()
                 component.append(tile)
                 for neighbor in tile.movable:
-                    if neighbor in visited or not self._is_no_info_fillable(neighbor):
+                    if neighbor in visited or not isFillable(neighbor):
                         continue
                     visited.add(neighbor)
                     stack.append(neighbor)
             size = len(component)
+            sizeByComponentId[nextComponentId] = size
             for tile in component:
                 capacityByTile[tile] = size
-        return capacityByTile
+                componentIdByTile[tile] = nextComponentId
+            nextComponentId += 1
+        return FillableComponentData(
+            capacity_by_tile=capacityByTile,
+            component_id_by_tile=componentIdByTile,
+            size_by_component_id=sizeByComponentId)
+
+    def _label_fillable_components(self, map: MapBase) -> typing.Dict[Tile, int]:
+        """Return tile -> fillable-component capacity using the shared component labelling."""
+        return self.label_fillable_component_data(map).capacity_by_tile
 
     def _compute_no_info_fill_eliminations(
             self,

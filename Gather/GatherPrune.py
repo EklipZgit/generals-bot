@@ -25,6 +25,19 @@ def get_tree_moves(
         limit: int = 10000,
         pop: bool = False
 ) -> typing.List[Move]:
+    """
+    Pops leaf GatherTreeNodes off the forest in valueFunc priority order and returns
+    each popped node's move toward its toGather.
+
+    IMPORTANT: valueFunc only controls the ORDER the in-tree leaves move in. It does
+    NOT decide gather-plan membership - the gather set was already fixed by forest
+    construction (build_mst/PCST/knapsack/max-set) and the prune_mst_* calls
+    upstream. A leaf that loses priority stays in this forest, so this func cannot
+    by itself remove or protect it. The chosen leaf still determines the move
+    played now and can affect future board state/replanning indirectly. To stop a
+    tile being in the gather plan, change tree membership/prune economics, not
+    this ordering.
+    """
     if len(gathers) == 0:
         logbook.info("get_tree_moves... len(gathers) == 0?")
         return []
@@ -80,6 +93,8 @@ def get_tree_move(
         valueFunc: typing.Callable[[Tile, typing.Tuple], typing.Tuple | None],
         pop: bool = False
 ) -> typing.Union[None, Move]:
+    # Same ordering-only caveat as get_tree_moves: valueFunc picks WHICH leaf moves
+    # first; it cannot exclude a tile from the gather set (that's tree membership).
     moves = get_tree_moves(gathers, valueFunc, pop=pop, limit=1)
     if moves:
         return moves[0]
@@ -434,6 +449,8 @@ def prune_mst_to_army_with_values(
         preferPrune: typing.Set[Tile] | None = None,
         allowNegative: bool = True,
         pruneLargeTilesFirst: bool = False,
+    additionalIncrementDelayTurns: int = 0,
+    skipCityIncrementTiles: typing.Set[Tile] | None = None,
 ) -> typing.Tuple[int, int, typing.List[GatherTreeNode]]:
     """
     Prunes bad nodes from an MST. Does NOT prune empty 'root' nodes (nodes where fromTile is none).
@@ -450,6 +467,8 @@ def prune_mst_to_army_with_values(
     @param gatherTreeNodeLookupToPrune: Optionally, also prune tiles out of this dictionary when pruning the tree nodes, if provided.
     @param invalidMoveFunc: func(GatherTreeNode) -> bool, return true if you want a leaf GatherTreeNode to always be pruned. By emptyVal, if none is passed, then gather nodes that begin at an enemy tile or that are 1's will always be pruned as invalid.
     @param pruneLargeTilesFirst: if True (emptyVal), then largest tiles will be pruned first allowing this prune to be used to maximize leaving tiles for offense if possible.
+    @param additionalIncrementDelayTurns: turns before the additionalIncrement city/cities begin incrementing against the gather.
+    @param skipCityIncrementTiles: city/general tiles whose normal increment must be ignored because ownership is expected to change before the gather completes.
 
     @return: gatherTurns, gatherValue, rootNodes
     """
@@ -462,16 +481,18 @@ def prune_mst_to_army_with_values(
 
     turnIncFactor = (1 + turn) & 1
 
-    cityCounter = SearchUtils.Counter(0 - additionalIncrement)
+    cityCounter = SearchUtils.Counter(0)
     cityGatherDepthCounter = SearchUtils.Counter(0)
     citySkipTiles = set()
+    if skipCityIncrementTiles is None:
+        skipCityIncrementTiles = set()
     for n in rootNodes:
-        if (n.tile.isCity or n.tile.isGeneral) and not n.tile.isNeutral:
+        if (n.tile.isCity or n.tile.isGeneral) and not n.tile.isNeutral and n.tile not in skipCityIncrementTiles:
             if teams[n.tile.player] == [searchingPlayer]:
                 citySkipTiles.add(n.tile)
 
     def cityCounterAddFunc(node: GatherTreeNode):
-        if (node.tile.isGeneral or node.tile.isCity) and not node.tile.isNeutral and node.tile not in citySkipTiles:
+        if (node.tile.isGeneral or node.tile.isCity) and not node.tile.isNeutral and node.tile not in citySkipTiles and node.tile not in skipCityIncrementTiles:
             if teams[node.tile.player] == teams[searchingPlayer]:
                 cityCounter.add(1)
                 # each time we add one of these we must gather all the other cities in the tree first too so we lose that many increment turns + that
@@ -492,7 +513,7 @@ def prune_mst_to_army_with_values(
         for child in node.children:
             setCountersToPruneCitiesRecurse(child)
 
-        if (node.tile.isCity or node.tile.isGeneral) and not node.tile.isNeutral:
+        if (node.tile.isCity or node.tile.isGeneral) and not node.tile.isNeutral and node.tile not in skipCityIncrementTiles:
             if teams[node.tile.player] == teams[searchingPlayer]:
                 cityGatherDepthCounter.add(0 - node.trunkDistance)
                 cityCounter.add(-1)
@@ -514,6 +535,23 @@ def prune_mst_to_army_with_values(
     def getCurrentCityIncAmount(gatherTurnsLeft: int) -> int:
         cityIncrementAmount = (cityCounter.value * (gatherTurnsLeft - turnIncFactor)) // 2  # +1 here definitely causes it to under-gather
         cityIncrementAmount -= cityGatherDepthCounter.value // 2
+        # Tests/test_Defense.py::DefenseTests.test_should_commit_to_dead_city_recapture_gather_with_city_increment:
+        # a doomed-city gather is racing a city that only starts incrementing for the enemy AFTER
+        # the inbound capture completes. Delay the artificial hostile incrementer by that capture
+        # time so pruning keeps exactly the deeper tiles needed for the post-capture growth instead
+        # of treating the still-friendly city as a positive incrementer for the whole gather.
+        additionalIncrementTurns = gatherTurnsLeft
+        if additionalIncrementDelayTurns > 0:
+            additionalIncrementTurns = max(0, additionalIncrementTurns - additionalIncrementDelayTurns)
+            # Tests/test_Defense.py::DefenseTests.test_should_commit_to_dead_city_recapture_gather_with_city_increment:
+            # the delayed doomed-city increment is a simple post-capture growth budget: one
+            # additional army is required for every two gather turns after the capture turn.
+            # Do not apply the current-turn parity discount here - that made an 8-turn gather
+            # against a 2-turn incoming capture charge only 2 growth instead of the required 3,
+            # pruned one tile too many, and the final city attack landed short.
+            cityIncrementAmount -= (additionalIncrement * additionalIncrementTurns) // 2
+        else:
+            cityIncrementAmount += ((0 - additionalIncrement) * (additionalIncrementTurns - turnIncFactor)) // 2
         return cityIncrementAmount
 
     def untilFunc(node: GatherTreeNode, _, turnsLeft: int, curValue: int):

@@ -1,11 +1,13 @@
-﻿import logbook
+import logbook
 import time
 import typing
+from unittest.mock import patch
 
 import Gather
 from BotModules.BotCityOps import BotCityOps
 from BehaviorAlgorithms import FlowExpansion
 from Path import Path
+from Models.Move import Move
 from Sim.GameSimulator import GameSimulatorHost
 from Strategy.OpponentTracker import OpponentTracker
 from TestBase import TestBase
@@ -18,6 +20,7 @@ class CityGatherTests(TestBase):
 
         # bot.info_render_centrality_distances = True
         bot.info_render_city_priority_debug_info = True
+        bot.info_render_neutral_city_scores = True
         # bot.info_render_general_undiscovered_prediction_values = True
         bot.info_render_gather_values = True
         FlowExpansion.SHOULD_LOG_DEBUG_BY_DEFAULT = False
@@ -2250,3 +2253,88 @@ class CityGatherTests(TestBase):
         self.assertGreater(
             map.GetTile(12, 0).army, 5,
             'the city capture should arrive heavy (full stack leaves ~12), not dribble in halves and land with 2')
+
+    def test_should_not_take_city_with_incoming_threat(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_take_city_with_incoming_threat___u3LANpceP---1--308.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_take_city_with_incoming_threat___u3LANpceP---1--308.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 308, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=308)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 308
+        simHost.queue_player_moves_str(0, '2,3->2,4->2,5->3,5  3,4->3,5->4,5  4,4->4,5->5,5->5,6->6,6  0,14->0,13->0,12->1,12  9,8->9,9->8,9->8,10->7,10->6,10->5,10->4,10->3,10->3,9->2,9  1,12->2,12->2,11->3,11')  # replay moves: zzd_bot release
+        # simHost.queue_player_moves_str(general.player, '14,1->14,2  11,2->12,2  12,3->12,2->13,2->14,2->14,3->15,3->16,3->16,4  15,12->14,12->13,12->13,11->13,10->14,10  15,10->14,10->14,9  17,10->17,9->16,9->15,9->14,9->14,8  13,8->14,8  13,5->14,5->14,6  15,5->15,6')  # replay line for Human.exe
+        # proof
+        # simHost.queue_player_moves_str(general.player, 'none none none none none none none none none none none none')  # any line that ignores 16,4 passes; assert only pins the non-capture
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        # Repro from Human.exe-1v1-2026-11-19_12-20-38---u3LANpceP turn 308: the bot
+        # committed to neutral city 16,4 (45 army, ~46 spent) while DangerAnalyzer
+        # estimated a ~49-army enemy attack on general 12,3 landing in ~22 turns
+        # ('ALLOW neut cities DESPITE danger 49 in 22 > 22'). It captured 16,4 at
+        # t317, the enemy then rolled 7,6(a73) -> 8,6(a70) -> 9,6(a67) -> 9,5(a64)
+        # into the general and the game was lost ~t348. Two stacked causes: (1) the
+        # gate only compared bare risk vs post-city defense and never charged the ~46
+        # army spent on the city (requiredDefenseArmy 93 vs gatherable 56 was computed
+        # but ignored), and (2) BotDefense wiped is_blocking_neutral_city_captures
+        # after the city check each turn, so was_allowing_neutral_cities_last_turn
+        # could never see a blocked turn and permanently granted hackToEnsureCity=30
+        # vs large enemies - the t305-t307 'bypassing' blocks were erased from memory
+        # before t308 re-evaluated.
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=12)
+        self.assertNoFriendliesKilled(map, general)
+
+        self.assertOwned(-1, map.At(16, 4), 'should not take neutral city 16,4 while a ~49-army threat is inbound on the general - the capture cost ~46 army and the bot died to the attack it could not defend')
+
+    def test_should_play_useful_move_when_ffa_city_capture_gather_fails(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_play_useful_move_when_ffa_city_capture_gather_fails___kJ8A40DYd---5--217.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_play_useful_move_when_ffa_city_capture_gather_fails___kJ8A40DYd---5--217.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 217, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=217)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 30 turns after turn 217
+        simHost.queue_player_moves_str(0, '18,11->17,11->16,11->16,12->16,13->16,14->17,14->18,14->19,14->20,14->20,15->20,16->19,16  none  none  none  25,14->26,14->26,15  none  24,22->23,22->22,22->21,22->21,21->22,21->22,20->22,19->22,18->22,19->23,19->24,19->25,19')  # replay moves: Mr.Cosby
+        simHost.queue_player_moves_str(3, '4,21->4,20  3,20->2,20->1,20  none  none  4,15->3,15->3,16->4,16->4,17->4,18->4,19->3,19->3,18->2,18->1,18->1,19->0,19  none  none  none  none  none  none  none  none  2,24->2,25->3,25->4,25->5,25->6,25')  # replay moves: agds
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        def assert_bot_made_a_move_this_turn() -> None:
+            """Between-turns hook: the FFA city branch must never consume the whole turn."""
+            turn: int = simHost.sim.turn
+            decidedMoves: typing.List[Move] = bot.history.move_history.get(turn, [])
+            decidedMove: Move | None = decidedMoves[-1] if len(decidedMoves) > 0 else None
+            self.assertIsNotNone(
+                decidedMove,
+                f'bot returned no move on turn {turn} while FFA ECONOMY city priority was active')
+
+        simHost.run_between_turns(assert_bot_made_a_move_this_turn)
+
+        self.begin_capturing_logging()
+        # txtmaps do not serialize the transient FFA city-priority decision, and the
+        # current board evaluates it as inactive before the bot picker runs. Force the
+        # live turn-217 policy state so this test exercises the same branch that idled
+        # the live game; the behavioral assertion remains about the bot move pipeline,
+        # not about whether neutral-city priority should have activated here.
+        with patch('BotModules.BotFfaEndgame._neutral_city_priority_active', return_value=True):
+            winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=5)
+        self.assertNoFriendliesKilled(map, general)
+
+        # Repro from Human.exe-ffa-2026-12-02_12-52-34---kJ8A40DYd turn 217: FFA
+        # ECONOMY neutral-city priority ran after expansion had already selected the
+        # city capture 17,3 -> 18,3. Its fresh capture_cities call could not build the
+        # preferred gather to city 18,0, so bot_ek0x45 deliberately returned None
+        # instead of falling through to the already-selected useful city/expansion move.
+        # The hook above is the behavioral assertion: this mode-specific failure must
+        # not consume the entire turn while any useful move exists.
+        self.assertGreater(
+            len([m for m in simHost.sim.players[general.player].move_history if m is not None]), 0,
+            'bot should submit at least one useful move while FFA ECONOMY city priority cannot complete its preferred capture')

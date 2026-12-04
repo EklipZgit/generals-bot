@@ -1084,6 +1084,12 @@ class ArmyInterceptorV2:
                 max_limit - dist
                 if dist < UNREACHABLE_DISTANCE and dist <= max_limit
                 else -1)
+        diag_source_summary = ','.join(
+            f'{t.x},{t.y}a{t.army}b{bfs_dist[t.tile_index]}'
+            for t in candidate_sources)
+        logbook.error(
+            f'INTV2DIAG @{interception.target_tile} limits={choke_limits} '
+            f'fullmask={full_path_mask} sources=[{diag_source_summary}]')
         return ChokeBudgetBuildResult(
             matrix=ChokeBudgetMatrix(budget=bfs_dist),
             candidate_sources=candidate_sources)
@@ -1317,6 +1323,9 @@ class ArmyInterceptorV2:
             for _ in range(max_depth + 1)
         ]
 
+        logbook.error(
+            f'INTV2POS @{interception.threats[0].path.start.tile} '
+            f'numPos={num_positions} pos={positions_by_turn[:10]}')
         frontier: list[V2WaveState] = []
         for source_index, source in enumerate(candidate_sources):
             # A source the choke budget never reached can produce no
@@ -1432,6 +1441,17 @@ class ArmyInterceptorV2:
                                     euclid_dist))
                             if _cache_threat_gate:
                                 edge_gate_cache[edge_key] = gate_accepted
+                        if (
+                            tile.x in (4, 5, 6)
+                            and 1 <= tile.y <= 8
+                            and next_tile.x in (4, 5, 6)
+                            and 1 <= next_tile.y <= 8
+                        ):
+                            logbook.error(
+                                f'INTV2GATE {tile}->{next_tile} '
+                                f'td{cur_threat_dist}->{next_threat_dist} '
+                                f'curT={cur_dist_tuple} '
+                                f'acc={gate_accepted}')
                         if not gate_accepted:
                             continue
                     new_state = V2WaveState(
@@ -1562,6 +1582,24 @@ class ArmyInterceptorV2:
             states_by_depth,
             choke_search_depths,
             max_depth)
+        diag_choke_parts = []
+        for diag_choke, diag_sdepth in choke_search_depths.items():
+            diag_per_depth = []
+            for diag_d in range(1, min(diag_sdepth, len(states_by_depth) - 1) + 1):
+                diag_states = states_by_depth[diag_d].get(diag_choke.tile_index)
+                if diag_states:
+                    diag_per_depth.append(
+                        f'd{diag_d}['
+                        + ','.join(
+                            f'{candidate_sources[s.source_index].x},'
+                            f'{candidate_sources[s.source_index].y}'
+                            for s in diag_states)
+                        + ']')
+            diag_choke_parts.append(
+                f'{diag_choke.x},{diag_choke.y}:{"|".join(diag_per_depth)}')
+        logbook.error(
+            f'INTV2WAVE @{interception.target_tile} '
+            + ' '.join(diag_choke_parts))
         # Ownership/damage scoring used to pick a handful of sources;
         # every candidate source now participates in one shared wave,
         # so the scores are reported as zeros for shadow diagnostics.
@@ -3357,7 +3395,14 @@ class ArmyInterceptorV2:
                             f'{source_tile}->{tail_tile} due to blocker '
                             f'{tile_hold} and split army {blocker_army}')
                         break
-                    if enemy_army_left > 0:
+                    # Tests/test_Defense.py::DefenseTests.test_should_split_certified_intercept_to_hold_other_enemy_branch
+                    # and Tests/test_Defense.py::DefenseTests.test_should_not_split_intercept_army_and_should_retake_cities
+                    # (turn 423, replay 8lCA7C85i): port of the V1 fix - split when the block covers a threat
+                    # from a different enemy stack (the OTHER branch) or when the intercepted stack survives.
+                    covers_unresolved_threat = enemy_army_left > 0 or any(
+                        covered.path.start.tile != context.interception.threats[0].path.start.tile
+                        for covered in tile_hold.threats)
+                    if covers_unresolved_threat:
                         move_half_flags[node_index] = True
                         split_forced = True
                         blocker_army = blocker_army // 2
@@ -3507,6 +3552,20 @@ class ArmyInterceptorV2:
             threat_base = threat_info.threat.path.start.tile.army
             if tiles_at_dist:
                 for threat_next in tiles_at_dist:
+                    # Port of V1's fix for
+                    # Tests/test_ArmyInterception.py::test_should_delay_a_move_to_guarantee_intercept
+                    # (live 1DYwJ6vgp t337): an enemy next-move onto one of their
+                    # own army-1 tiles is a waste move back down their own
+                    # 1-trail - it must not count toward the 'every enemy next
+                    # move' coverage check (nor toward the split-safety army
+                    # check below).
+                    if (
+                        threat_next.army == 1
+                        and context.team_ids[threat_next.player]
+                        == context.team_ids[
+                            threat_info.threat.threatPlayer]
+                    ):
+                        continue
                     if (
                         context.team_ids[threat_next.player]
                         == context.team_ids[
@@ -3529,10 +3588,18 @@ class ArmyInterceptorV2:
             and len(us_nexts) > 1
             and threat_nexts.issubset(us_nexts)
         ):
-            if not allow_split:
-                should_delay = True
+            # Port of V1's fix for
+            # Tests/test_ArmyInterception.py::test_should_delay_a_move_to_guarantee_intercept
+            # (live 1DYwJ6vgp t337): delay when the full stack beats every
+            # branch comfortably; otherwise fall back to the split hedge so
+            # both halves can engage. Full-stack delay keeps every option open
+            # for the reveal; pre-committing a half onto a guessed tile only
+            # pays off when waiting is too weak to win the slam.
+            if source_tile.army < first_threat.path.start.tile.army:
+                should_split = allow_split
+                should_delay = not should_split
             else:
-                should_split = True
+                should_delay = True
         if should_delay:
             should_split = False
         return should_delay, should_split
@@ -3774,22 +3841,49 @@ class ArmyInterceptorV2:
 
         # Scenario 3: closest middle-tile chase fallback.
         if worst_case == 1000 and closest_index >= 0:
+            # Mirrors V1's closest middle-tile fallback
+            # (test_should_not_split_intercept_army_and_should_retake_cities): the old version
+            # advanced the enemy by the approach-turn manhattan gap and declared a catch without
+            # checking our stack could walk that distance in the same turns - certifying same-speed
+            # tail chases a receding threat can never lose. The honest model scans forward for the
+            # earliest enemy path node reachable in time (manhattan is a lower bound), and requires
+            # the option's own path to be directionally consistent - the path tail must be at
+            # least as close to the collision tile as the frozen approach tile, else the option
+            # marches away from the fight it claims (6,5->7,5 vs 2,5->2,6..4,7 in that test).
+            # When the enemy's projected path ends mid-scan (e.g. it reached the target city 8,7
+            # in that test's 7,9->8,7 threat), it does not vanish - a captured city garrisons in
+            # place - so the scan keeps counting enemy turns while holding the enemy at its final
+            # node. Our stack still has to cover the real remaining manhattan distance to that
+            # node; the model only grants the catch when we could actually have walked there.
             fallback_index = closest_index
             extra_enemy_moves = 0
+            feasible_catch = False
+            closest_tile = tiles[closest_index]
+            tail_tile = tiles[path_last_index]
             while (
-                extra_enemy_moves < closest_manhattan
-                and fallback_index + 1 <= enemy_last_index
+                not feasible_catch
+                and closest_index + extra_enemy_moves < turns_left_in_cycle
             ):
-                fallback_index += 1
+                if fallback_index < enemy_last_index:
+                    fallback_index += 1
                 extra_enemy_moves += 1
-            fallback_turn = closest_index + extra_enemy_moves
-            best_case = fallback_turn
-            worst_case = fallback_turn
-            turns_left = turns_left_in_cycle - fallback_turn
-            friendly_army = closest_friendly
-            enemy_physical = enemy_prefix[fallback_index]
-            enemy_intercept_index = fallback_index
-            enemy_index = fallback_index + 1
+                required_friendly_moves = (
+                    abs(closest_tile.x - enemy_tiles[fallback_index].x)
+                    + abs(closest_tile.y - enemy_tiles[fallback_index].y))
+                tail_friendly_moves = (
+                    abs(tail_tile.x - enemy_tiles[fallback_index].x)
+                    + abs(tail_tile.y - enemy_tiles[fallback_index].y))
+                if required_friendly_moves <= extra_enemy_moves and tail_friendly_moves <= required_friendly_moves:
+                    feasible_catch = True
+            if feasible_catch:
+                fallback_turn = closest_index + extra_enemy_moves
+                best_case = fallback_turn
+                worst_case = fallback_turn
+                turns_left = turns_left_in_cycle - fallback_turn
+                friendly_army = closest_friendly
+                enemy_physical = enemy_prefix[fallback_index]
+                enemy_intercept_index = fallback_index
+                enemy_index = fallback_index + 1
 
         # Advance the enemy to the worst-case intercept turn (or its path end
         # when no intercept was ever found). This must accumulate like V1's

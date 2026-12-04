@@ -1,3 +1,5 @@
+from unittest.mock import patch
+
 from BoardAnalyzer import BoardAnalyzer
 from CityAnalyzer import CityAnalyzer
 from Sim.GameSimulator import GameSimulatorHost
@@ -12,6 +14,7 @@ class CityAnalyzerTests(TestBase):
 
         bot.info_render_centrality_distances = True
         bot.info_render_city_priority_debug_info = True
+        bot.info_render_neutral_city_scores = True
         # bot.info_render_general_undiscovered_prediction_values = True
 
         return bot
@@ -273,3 +276,116 @@ class CityAnalyzerTests(TestBase):
         self.assertIsNone(winner)
 
         self.assertOwned(-1, playerMap.GetTile(10, 5), 'should not capture indefensible city, just all-in instead, realistically')
+
+    def test_should_not_take_contested_neutral_city_on_enemy_frontline(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_take_contested_neutral_city_on_enemy_frontline___1DYwJ6vgp---0--614.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_take_contested_neutral_city_on_enemy_frontline___1DYwJ6vgp---0--614.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 614, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=614)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 614
+        simHost.queue_player_moves_str(1, '7,2->8,2->9,2  7,5->8,5->9,5->9,4->9,3->9,2  8,0->8,1->8,2->9,2->10,2->11,2->12,2->13,2->13,3->13,4->13,5->13,6->13,7->12,7->12,8->12,9->11,9->11,10->11,11')  # replay moves: zzd_bot release
+        # proof: correct behavior is to never send army into the contested 11,10 neutral city. The enemy
+        # is as close to it as we are (enemy tiles within 2 of the city, ~84 army stack arrives t631-638)
+        # so even a successful capture is unholdable; in the live game the enemy took it at t638 with 85
+        # army. The enemy replay stack cannot reach the city inside the 10 turn window, so the assert
+        # below only measures whether WE commit troops to it.
+        # simHost.queue_player_moves_str(general.player, 'none  none  none  none  none  none  none  none  none  none')
+        # simHost.queue_player_moves_str(general.player, '11,12->11,11->11,10  3,17->3,16->3,15->3,14->3,13->4,13->5,13  17,16->17,15->17,14  5,13->6,13  17,14->17,13  6,13->6,12  17,13->16,13  6,12->7,12  16,13->16,12  7,12->8,12  18,12->17,12->16,12->15,12->14,12->14,11->14,10->14,9->13,9')  # replay line for Human.exe (the bug: marches down col 11 and captures 11,10 at t616)
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=10)
+        self.assertIsNone(winner)
+        self.assertNoFriendliesKilled(map, general)
+
+        contestedCity = self.get_player_tile(11, 10, simHost.sim, general.player)
+        self.assertTrue(contestedCity.isNeutral, 'bot must not capture the contested 11,10 neutral city on the enemy frontline - it is as close to the enemy as to us and cannot be held')
+
+    def test_loop_exploitability__factor_applies_to_city_distance_scoring(self):
+        # the 11,10 city on this fixture is a textbook abusable loop: a mountain wall separates it
+        # from our defensive posture, so the enemy captures it and then loops the wall at our general.
+        trueMapFile = 'GameContinuationEntries/should_not_take_contested_neutral_city_on_enemy_frontline___1DYwJ6vgp---0--614.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 614, fill_out_tiles=True)
+
+        analyzer = CityAnalyzer(map, general)
+        boardAnalysis = BoardAnalyzer(map, general)
+        boardAnalysis.rebuild_intergeneral_analysis(enemyGeneral)
+
+        analyzer.re_scan(boardAnalysis)
+
+        contested = map.GetTile(11, 10)
+        score = analyzer.city_scores[contested]
+        self.assertGreater(score.loop_exploitability, 100, 'the 11,10 loop is horrific (gen pair alone: 4*16 - 9 = 55, x3 weighted)')
+        self.assertGreater(score.loop_exploitability_factor, 4.0, 'exploitability 165 -> factor 197/32 ~= 6.16')
+        self.assertGreater(score.distance_from_player_general, 30, 'true dist 9 inflated ~6x')
+        self.assertGreater(score.general_distances_ratio, 2.0, 'ratio must read as much closer to enemy than to us')
+
+    def test_loop_exploitability__cache_reuse_and_invalidation(self):
+        # loop analysis is expensive-ish (~1ms/city); it must only recompute when map pathability
+        # changes (city captures / discovered ownership flips -> reset_reachability), not every scan.
+        trueMapFile = 'GameContinuationEntries/should_not_take_contested_neutral_city_on_enemy_frontline___1DYwJ6vgp---0--614.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 614, fill_out_tiles=True)
+
+        analyzer = CityAnalyzer(map, general)
+        boardAnalysis = BoardAnalyzer(map, general)
+        boardAnalysis.rebuild_intergeneral_analysis(enemyGeneral)
+
+        analyzer.re_scan(boardAnalysis)
+        contested = map.GetTile(11, 10)
+        self.assertIn(contested, analyzer._loop_analysis_cache)
+        firstResult = analyzer._loop_analysis_cache[contested]
+        self.assertGreater(len(analyzer.new_loop_analyses), 0, 'fresh analysis turn must queue render data')
+
+        analyzer.re_scan(boardAnalysis)
+        self.assertIs(analyzer._loop_analysis_cache[contested], firstResult, 'unchanged pathability must reuse cached loop analysis')
+        self.assertEqual(0, len(analyzer.new_loop_analyses), 'cache-hit scans produce no fresh render data')
+
+        analyzer.reset_reachability()
+        self.assertEqual(0, len(analyzer._loop_analysis_cache), 'pathability change must invalidate the loop cache')
+
+        analyzer.re_scan(boardAnalysis)
+        self.assertIsNot(analyzer._loop_analysis_cache[contested], firstResult, 'invalidated cache must recompute')
+        self.assertGreater(len(analyzer.new_loop_analyses), 0, 'recomputed analysis re-queues render data')
+
+    def test_loop_detector_should_not_throw_on_disconnected_fog(self):
+        # Live ffa 6MUtL8Xax t409-t420: LoopDetector._walk_downhill crashed every turn
+        # ('no downhill neighbor at 17,15 (dist 4) toward 14,14') because fog-converted
+        # TILE_OBSTACLE predictions flipped passability outside the generals' reachable
+        # flood, where update_reachable's pathable-count proxy could not see the change
+        # and the cached distance matrices went stale. The unit-level contract test is
+        # UnitTests/test_LoopDetector.py::test_passability_flip_outside_reachable_flood__invalidates_distance_matrices;
+        # this sim smoke exercises re_scan/loop analysis/fog-conversion lifecycles on the
+        # real dense endgame fog state - any analyzer crash propagates out of run_sim.
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/loop_detector_should_not_throw_on_disconnected_fog___6MUtL8Xax---5--420.txtmap'
+        trueMapFile = 'GameContinuationEntries/loop_detector_should_not_throw_on_disconnected_fog___6MUtL8Xax---5--420.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 420, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=420)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        # Tests/test_BotBehavior.py::test_should_commit_to_recapture_or_forward_rally (same game):
+        # on this >1000-tile FFA map the live bot carries intergeneral_analysis across
+        # throttled turns, but a resumed game cannot serialize it. Force one initial
+        # rebuild, then restore the live throttle for the actual replayed turns.
+        originalInitialize = EklipZBot.initialize_from_map_for_first_time
+
+        def initializeWithIntergeneralRebuild(bot: EklipZBot, initMap: MapBase) -> None:
+            originalInitialize(bot, initMap)
+            bot.is_lag_massive_map = False
+
+        with patch.object(EklipZBot, 'initialize_from_map_for_first_time', initializeWithIntergeneralRebuild):
+            simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        simHost.get_bot(general.player).is_lag_massive_map = map.rows * map.cols > 1000
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=12)
+        self.assertNoFriendliesKilled(map, general)

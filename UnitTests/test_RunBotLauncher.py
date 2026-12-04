@@ -384,6 +384,45 @@ Write-Output "HISTORICAL|$(Get-HistoricalBotsRoot)"
         self.assertEqual(markers.get('PATH'), [self.path_bot])
         self.assertEqual(markers.get('HISTORICAL'), [self.hist_root])
 
+    def test_terminal_tab_functions_persist_after_initial_command(self) -> None:
+        """The NoExit shell must retain dot-sourced run-bot functions after the startup command ends."""
+        fake_run_bot = os.path.join(self.fake_repo, 'run-bot.ps1')
+        with open(fake_run_bot, 'w', encoding='utf-8') as file_handle:
+            file_handle.write(
+                'function Test-RunBotPersistenceMarker {\n'
+                "    Write-Output 'INNER_COMMAND_RAN|True'\n"
+                '}\n')
+        script = f"""
+{self._load_functions_prelude()}
+function wt {{
+    $encodedIndex = [Array]::IndexOf($args, '-EncodedCommand') + 1
+    Write-Output "ENCODED|$($args[$encodedIndex])"
+}}
+Start-RunBotWindowsTerminalTab -WindowName 'ScopeTest' -Command 'Test-RunBotPersistenceMarker'
+"""
+        markers = self._markers(self._run_pwsh(script))
+        encoded_command = markers['ENCODED'][0]
+        followup_input = (
+            '$markerCommand = Get-Command Test-RunBotPersistenceMarker -ErrorAction SilentlyContinue\n'
+            "if ($null -eq $markerCommand) { Write-Output 'PERSISTED|False' } else { Write-Output 'PERSISTED|True' }\n"
+            'exit\n')
+        proc = subprocess.run(
+            ['pwsh', '-NoProfile', '-NoExit', '-EncodedCommand', encoded_command],
+            input=followup_input,
+            capture_output=True,
+            text=True,
+            timeout=30)
+        child_result = PwshResult(returncode=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
+        _LOG.info(
+            'persistent tab pwsh rc={}\nstdout:\n{}\nstderr:\n{}',
+            child_result.returncode,
+            child_result.stdout,
+            child_result.stderr)
+        self.assertEqual(child_result.returncode, 0, f'pwsh exited {child_result.returncode}: {child_result.stderr}')
+        child_markers = self._markers(child_result)
+        self.assertEqual(child_markers.get('INNER_COMMAND_RAN'), ['True'])
+        self.assertEqual(child_markers.get('PERSISTED'), ['True'])
+
     def _temp_launch_script(self, simulate_played: bool, arguments: str = '') -> str:
         """Builds a pwsh payload that runs Run-BotOnce with all launch effects stubbed.
 

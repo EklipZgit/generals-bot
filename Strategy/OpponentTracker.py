@@ -80,8 +80,12 @@ class FogGatherQueue(object):
             self.gatherable_length += numTiles
 
     def append(self, tileSize: int):
+        # Tests/test_ArmyTracker.py::ArmyTrackerTests.test_should_not_assume_absurd_fog_city:
+        # vision-lost tiles can arrive with army <= _gather_amt_max (e.g. a 0-army fog
+        # tile on an empty queue), which skipped get_or_create_count and left
+        # _gather_amts too short to index. Always size the list for the index.
+        self.get_or_create_count(tileSize)
         if tileSize > self._gather_amt_max:
-            self.get_or_create_count(tileSize)
             self._gather_amt_max = tileSize
 
         self._gather_amts[tileSize] += 1
@@ -95,7 +99,10 @@ class FogGatherQueue(object):
             return
 
         self._gather_amt_max += 1
-        self.gatherable_length += self._gather_amts[1]
+        # tests (test_should_not_assume_absurd_fog_city): a queue containing only
+        # bucket-0 entries (e.g. a 0-army vision-lost tile) has len(_gather_amts)==1,
+        # so index 1 is out of range; get_count is bounds-checked and returns 0.
+        self.gatherable_length += self.get_count(1)
 
         self.get_or_create_count(self._gather_amt_max)
         # does not produce i = 0

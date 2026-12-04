@@ -21,6 +21,16 @@ if typing.TYPE_CHECKING:
 
 class BotTimings:
     @staticmethod
+    def get_aggression_threshold(turn: int) -> int:
+        """Tests/test_FFA.py::FFATests.test_should_target_brutongaster_adjacent_to_general_t50
+        and test_should_kill_charles_iii_open_general_t80: the 'actively attacking us' bar
+        scales with turn - early captures are far more meaningful than identical ones late.
+        ~10 points per captured tile: one tile taken inside round 1 (t<25), two inside
+        round 2, N inside round N already read as war, ramping to the historical flat 120
+        bar by ~t250."""
+        return 120 if turn >= 250 else (turn // 25 + 1) * 10 - 1
+
+    @staticmethod
     def is_player_aggressive(bot: EklipZBot, player: int, turnPeriod: int = 50) -> bool:
         if player in bot._map.teammates:
             return False
@@ -31,7 +41,7 @@ class BotTimings:
         if pObj.leftGame:
             return False
 
-        if pObj.aggression_factor > 120:
+        if pObj.aggression_factor > BotTimings.get_aggression_threshold(bot._map.turn):
             return True
 
         return False

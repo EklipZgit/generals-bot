@@ -263,7 +263,11 @@ function Start-RunBotWindowsTerminalTab {
         $commandLines += '}'
     }
 
-    $scriptText = '& { ' + ([string]::Join('; ', $commandLines)) + ' }'
+    # UnitTests/test_RunBotLauncher.py::test_terminal_tab_functions_persist_after_initial_command
+    # -EncodedCommand must execute these statements at the shell's top level. Wrapping
+    # them in `& { ... }` makes the dot-sourced Run-* functions local to that temporary
+    # script block, so they vanish when -NoExit returns to the prompt after Ctrl+C.
+    $scriptText = [string]::Join('; ', $commandLines)
     $encodedScriptText = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($scriptText))
     Write-Output $encodedScriptText
     $wtArguments = @(

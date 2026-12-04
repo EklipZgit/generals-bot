@@ -1,0 +1,59 @@
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+          M              M                   M    M    M         M
+     M         M                   M    M                   C49  M    b2   M         M
+                                   M              b1   b1   b1   b1   b1             M
+               C47       M         M    b1   b1   M    b1   bG16 M    b1
+          a1                       C46  b1   b1   b1   b1   b4   M    b1   M    C45  M    M
+          a1                  M    b1   b1   b1   b1   M    b1   b1   b1             M
+M         a1   a1   M              b1   b1        C42       b1   M    b2                  M
+               a1        M              M    M         M         M    b2
+M              a1             a1   M    M              M    M    b1   b1
+M         C42  a1   M         a1   M    a1        M              C45  b1   b1
+     M    a2   a1   C46       a1   a1   a1   M    C45       M    b1   b1        M
+C49  a2   a2   a1   a1   a1   a1   a1   a1   a1                  b1   b1
+a2   aG12 a1   a1   a1   a1   a2   a1   a1        M         M    b1   b1   b1   M         M
+a2   M    a2   a1   a1        M    a1   a1        M              b1   M    M    M    M    M
+a1   a1   a1                  M    M                             M    M
+          a1                            M
+M         M         M                   M              M    M                             M
+M    M         C45       M         M                                       M
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+turn=73
+player_index=1
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=0
+mode=1v1
+aUsername=zzd_bot release
+aStars=74
+aScore=61
+aTiles=43
+aStandingArmy=18
+aCityCount=1
+aGeneral=1,12
+aDead=False
+aLeftGame=False
+aLeftGameTurn=-1
+aAggressionFactor=0
+aDelta25Tiles=42
+aDelta25Score=48
+aCityGainedTurn=0
+aCityLostTurn=0
+aLastSeenMoveTurn=0
+aKnowsKingLocation=False
+bUsername=Human.exe
+bStars=77
+bScore=62
+bTiles=41
+bStandingArmy=21
+bCityCount=1
+bGeneral=12,3
+bDead=False
+bLeftGame=False
+bLeftGameTurn=-1
+bAggressionFactor=0
+bDelta25Tiles=40
+bDelta25Score=49
+bCityGainedTurn=0
+bCityLostTurn=0
+bLastSeenMoveTurn=73
+bKnowsKingLocation=False

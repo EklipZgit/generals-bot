@@ -2962,3 +2962,219 @@ setting bestInterceptTable[dist 1]:
                 self.assertNoFriendliesKilled(map, general)
 
                 self.assertTileDifferentialGreaterThan(-5, simHost, 'cuz we shouldnt get completely fucked here if we just split')
+
+    def test_should_intercept_threat_with_bigger_end_of_round_option(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_intercept_threat_with_bigger_end_of_round_option___8rl7QQlMn---0--368.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_intercept_threat_with_bigger_end_of_round_option___8rl7QQlMn---0--368.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 368, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=368)
+
+        # Weaken the 13,5 garrison (as though it already moved off the path) and grow the
+        # marching stack: with the fixture's 81-garrison the enemy's general path costs more
+        # than the 25-stack carries, so it never surfaces as a positive-value fastestThreat and
+        # no interception is ever offered. These writes MUST come before simHost construction:
+        # sim_map IS this map object, and the player's map seeds its visible tiles from it at
+        # construction - mutating afterwards leaves the bot's view stale (81 vs true 15, i.e.
+        # army 'vanishing' on the first vision update). 13,5 and 10,15 are both visible to the
+        # bot (own tile / discovered city), so the view matches truth either way; rawMap is
+        # written too so the same holds if fixture visibility ever changes (set_map_vision
+        # copies non-visible tiles into the player's map). The fog-map 'Nd|Mu' delta-ledger
+        # lines in the log reconcile the fixture's serialized expectation vs the mutated
+        # reality - they are accounting noise, not state corruption.
+        map.GetTile(13, 5).army = 15
+        rawMap.GetTile(13, 5).army = 15
+        map.GetTile(10, 15).army = 35
+        rawMap.GetTile(10, 15).army = 35
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 10 turns after turn 368
+        # simHost.queue_player_moves_str(general.player, '13,5->12,5->11,5  14,8->14,9  11,5->11,6  16,9->15,9  11,6->11,7->10,7  15,9->14,9->14,10->13,10')  # replay line for Human.exe
+        # The enemy's real power is the ~25-stack parked on their 10,15 city (the live-game
+        # 'threat' was a phantom minted off stationary b3/b1 fog tiles - that class of source is
+        # now suppressed in DangerAnalyzer). March the real stack down the attack path the
+        # city-safety analyzer modeled so there is a genuine moving kill threat to intercept,
+        # then keep the live-game gather replay queued behind it.
+        simHost.queue_player_moves_str(1, '10,15->10,14->11,14->11,13->11,12->11,11->11,10->12,10->13,10->13,9->13,8->13,7->13,6->13,5->14,5  9,20->9,19->9,18->10,18  6,16->6,15->7,15->8,15->9,15->10,15  10,18->10,17->10,16')  # replay moves: zzd_bot release + real stack attack
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        # Assert the premise the asserts below depend on: the weakened garrison and the grown
+        # stack actually made it into the sim AND match what the bot sees, so a fixture or
+        # vision-rule change can't silently turn this into a no-threat / divergent-state sim.
+        self.assertEqual(15, simHost.sim.sim_map.GetTile(13, 5).army,
+                         'the weakened 13,5 garrison must be in the sim - with 81 the enemy '
+                         'general path stays negative and no interception is ever offered')
+        self.assertEqual(35, simHost.sim.sim_map.GetTile(10, 15).army,
+                         'the grown 10,15 attack stack must be in the sim')
+        self.assertEqual(simHost.sim.sim_map.GetTile(13, 5).army, playerMap.GetTile(13, 5).army,
+                         '13,5 is visible to the bot - its view must match the true map')
+        self.assertEqual(simHost.sim.sim_map.GetTile(10, 15).army, playerMap.GetTile(10, 15).army,
+                         '10,15 is visible to the bot - its view must match the true map')
+
+        # Record each committed defense-intercept move (the 'def int move against' info line is
+        # emitted only when the intercept branch actually commits, not when it defers).
+        # The real stack marches 10,15->14,5 at our general over these turns, so the FIRST
+        # interception decision must come from the big end-of-round options - the 16,8 merge
+        # route or the 13,5 stack - never the short per-turn-value tap out of 14,8 that the
+        # live game wasted on a phantom threat. Subsequent commits are the same plan executing
+        # (the merged army walks 15,8->14,8->14,9...), so only the first commit is asserted.
+        interceptMoves = []
+        # Also directly exercise the defense-intercept fallback selection: when the expansion
+        # plan's selected_option is not an intercept, get_defense_path_option_from_options_if_available
+        # walks intercept_options itself. The live bug lived there - it ranked options by
+        # econValue/turns and picked the short tap. Force that path and assert its choice.
+        fallbackChoices = []
+
+        def record_interception_moves():
+            # sim.moves holds this turn's just-decided queued move; moves_history[-1] would be
+            # the previous turn's executed move, which does not pair with this turn's info lines.
+            mv = simHost.sim.moves[general.player]
+            if mv is not None:
+                tookIntercept = False
+                for line in bot.viewInfo.infoLines:
+                    if 'def int move against' in line and 'DEFERRED' not in line:
+                        tookIntercept = True
+                        break
+                if tookIntercept:
+                    interceptMoves.append((simHost.sim.turn, mv.source.x, mv.source.y, mv.dest.x, mv.dest.y))
+
+            threat = bot.dangerAnalyzer.fastestThreat
+            if threat is None or bot.expansion_plan is None:
+                return
+            plan = bot.intercept_plans.get(threat.path.start.tile, None)
+            if plan is None or len(plan.intercept_options) < 2:
+                return
+            if len(fallbackChoices) > 0:
+                return
+            sources = {opt.path.start.tile for opt in plan.intercept_options.values() if opt.path is not None and opt.path.start is not None}
+            if map.At(14, 8) not in sources or map.At(16, 8) not in sources:
+                return
+            saved = bot.expansion_plan.selected_option
+            bot.expansion_plan.selected_option = None
+            try:
+                interceptPath, interceptingOption = BotDefense.get_defense_path_option_from_options_if_available(bot, plan, threat)
+            finally:
+                bot.expansion_plan.selected_option = saved
+            if interceptPath is not None:
+                fallbackChoices.append((simHost.sim.turn, interceptPath.start.tile.x, interceptPath.start.tile.y))
+
+        simHost.run_between_turns(record_interception_moves)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=13)
+        self.assertNoFriendliesKilled(map, general)
+
+        self.assertGreater(len(interceptMoves), 0, 'expected at least one committed interception while the real stack marches 10,15->14,5')
+        turn, sourceX, sourceY, destX, destY = interceptMoves[0]
+        self.assertIn(
+            (sourceX, sourceY),
+            [(16, 8), (13, 5)],
+            f't{turn} first intercept move {sourceX},{sourceY}->{destX},{destY} should come from the '
+            f'16,8 merge route or the 13,5 stack (highest end-of-round value), not a short per-turn-value tap')
+
+        self.assertGreater(len(fallbackChoices), 0, 'expected the fallback intercept-option selection to run against the marching stack threat')
+        turn, fbX, fbY = fallbackChoices[0]
+        self.assertIn(
+            (fbX, fbY),
+            [(16, 8), (13, 5)],
+            f't{turn} fallback intercept selection picked {fbX},{fbY} - should be the 16,8 merge route or '
+            f'the 13,5 stack (highest end-of-round value), not the short per-turn-value tap out of 14,8')
+
+    def test_should_delay_a_move_to_guarantee_intercept(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_delay_a_move_to_guarantee_intercept___1DYwJ6vgp---0--337.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_delay_a_move_to_guarantee_intercept___1DYwJ6vgp---0--337.truemap.txtmap'
+
+        # Live game (1DYwJ6vgp t337): b30 sat on our 14,10 with a [14a 4t] kill path
+        # 14,10->14,11->14,12->15,12->16,12 against our aG7. Our a57 at 15,11 is 2 tiles
+        # (diagonal) from the threat, so it can cover BOTH enemy commit tiles next turn
+        # (15,10 and 14,11) but cannot reach them both this turn. The correct play is to
+        # DELAY one move (do something else useful, e.g. 6,13->6,12), see where the enemy
+        # commits, and then slam it - or chase it if it retreats through 14,9. Instead the
+        # bot moved 15,11->15,10 immediately (an EXP path punching through 14,10), the
+        # enemy slipped past via 14,11, and the stack chased one step behind the whole way
+        # while the enemy torched the territory. The last assert pair (own 15,10 AND 14,11
+        # at the end) is what catches the 'didn't delay' 2-move misbehavior.
+        for enPath, numMovesToAssertCaughtTheEnemyArmyAfter, maxEconDifferentialByThisManyMoves, proofMoves in [
+            ('14,10->14,9->10,9->10,13->12,13->12,14->15,14->15,12->16,12', 13, 5,
+             '6,13->6,12  15,11->15,10->14,10->14,9->10,9->10,13->12,13->12,14->15,14->15,12->16,12'),
+            ('14,10->14,7->17,7->17,8->18,8->18,14->17,14', 15, 7,
+             '6,13->6,12  15,11->15,10->14,10->14,7->17,7->17,8->18,8->18,14->17,14'),
+            # there's no actual threat against our general here
+            ('14,10->14,7->17,7->17,8->18,8->18,12->16,12', 15, 5,
+             '6,13->6,12  15,11->15,10->14,10->14,7->17,7->17,8->18,8->18,12->16,12'),
+            # should wait then immediately catch it
+            ('14,10->15,10->15,12->16,12', 2, -1, '6,13->6,12  15,11->15,10'),
+            # should wait then immediately catch it
+            ('14,10->14,14->11,14->11,11', 2, -1, '6,13->6,12  15,11->14,11'),
+            # should wait then immediately split to catch the split
+            ('14,10->15,10z->15,12->16,12', 2, -1, '6,13->6,12  15,11->15,10'),
+            # should wait then immediately split to catch the split
+            ('14,10->14,14->11,14->11,11', 2, -1, '6,13->6,12  15,11->14,11'),
+            # should chase it once it turns around for a move, capturing tiles the whole
+            # time which should catch up on econ differential as it retraverses its own tiles
+        ]:
+            with self.subTest(enPath=enPath):
+                map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 337, fill_out_tiles=True)
+
+                rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=337)
+
+                self.enable_search_time_limits_and_disable_debug_asserts()
+                simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+                simHost.queue_player_moves_str(enemyGeneral.player, enPath)
+                # proof
+                # simHost.queue_player_moves_str(general.player, proofMoves)
+                bot = self.get_debug_render_bot(simHost, general.player)
+                playerMap = simHost.get_player_map(general.player)
+
+                # Per-turn econ check: once the delayed intercept has played out
+                # (delay move + commit move), every remaining turn must capture a
+                # tile we did not own. A turn that captures nothing is only
+                # acceptable when it blocks enemy captures with an intercept worth
+                # more than the cap - and the final econ differential assert below
+                # then verifies that trade actually paid off. Each offending turn
+                # is recorded with its move so failures name the exact turns.
+                ownedBefore = {t for t in map.tiles_by_index if t.player == general.player}
+                nonCapTurns: list[str] = []
+
+                def track_capture_turns():
+                    if len(simHost.sim.moves_history) == 0:
+                        return
+                    turn = simHost.sim.turn
+                    mv = simHost.sim.moves_history[-1][general.player]
+                    ownedNow = {t for t in map.tiles_by_index if t.player == general.player}
+                    gained = [t for t in ownedNow if t not in ownedBefore]
+                    ownedBefore.clear()
+                    ownedBefore.update(ownedNow)
+                    if len(simHost.sim.moves_history) <= 2:
+                        return
+                    if mv is None:
+                        nonCapTurns.append(f't{turn} no move submitted')
+                    elif len(gained) == 0:
+                        nonCapTurns.append(f't{turn} {mv.source.x},{mv.source.y} -> {mv.dest.x},{mv.dest.y} captured nothing')
+
+                simHost.run_between_turns(track_capture_turns)
+
+                self.begin_capturing_logging()
+                winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=numMovesToAssertCaughtTheEnemyArmyAfter)
+                self.assertIsNone(winner)
+                self.assertNoFriendliesKilled(map, general)
+
+                # catches the 'didn't delay' 2-move misbehavior: if we move the 57 stack
+                # immediately instead of waiting for the enemy to commit, it slips through
+                # 14,11 or keeps 15,10 and we don't own both tiles at the end.
+                self.assertOwned(general.player, playerMap.GetTile(15, 10))
+                self.assertOwned(general.player, playerMap.GetTile(14, 11))
+
+                self.assertEqual(
+                    [], nonCapTurns,
+                    'turns after the opening that captured nothing (each should have '
+                    'captured a tile, or been an intercept blocking enemy captures worth '
+                    'more than the cap): ' + '; '.join(nonCapTurns))
+
+                tileDiff = self.get_tile_differential(simHost)
+                self.assertGreaterEqual(tileDiff, maxEconDifferentialByThisManyMoves,
+                                        f'expected tile differential >= {maxEconDifferentialByThisManyMoves} after {numMovesToAssertCaughtTheEnemyArmyAfter} moves, found {tileDiff}')

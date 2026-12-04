@@ -1,0 +1,166 @@
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+          M              M         M    M                   M         M              M    M    M    M    M         M         M              M
+     M    a1   a1   M    M                   M         M    h1   h1   h1   M    M    M         M    C48            M    M    M         M    M
+M    a1   a1   a1   a1   a1   g4   aG21 a1        M         h1   h1   h1   M    h1   hG18 M    h1   h1   h1   M                   C49
+a1   a1   C47  M    a1   a1   g1   g1   a1   a1        M    h1   h1   h1   h1   h1   h1   h1   h1        h1   h15  M         M    M
+C48  M         M    M         M    g1   a1                  h1        M         h1   M                   M    b1                  b1
+M         M                        g1   g1             M              C47       h1   h1        M         b1   b1   b1   b1   b1   b1             M
+          M    M                        g1   M    C48            M                   h1   h1        M    b1   b1   M              M         M
+     M    M    M                   M    g1        M    M                             b1   b1   b1   b1   b1   b1   M
+               C48            M         g1             M                   M                        M    b1   b1   M
+                    M    M              g1   M                   M                             M         bG2  b37  b1   M    M    M
+                              M    M    g1   M         M                   M    M                   b2   b1   b1                       M
+                    C47                 g1        g1   g1   g1   M         M    M                             b1        M         M         M    M
+               M    g1   gC20 g1   g1   g1   g1   g1   M              M                             M         C47                 M
+                    g1   g1   g1   g1   g1        g1   g1   g1   g1   g1   g1                  M    M                   C48
+                    g1   g1   g1   g1        g1   g1   g1   C48            g1   g1             C48  M    M         M                        M    M
+M                                  g1   g1   g1   M    g1   gG6  M              g1                                           M              M
+M         M                                  g1        M    g1   g1   g1        M    M                        M         f1   M         C43       M
+     M    M                   M              M    M         g1   M         M         M    M                   M         f1   C47  M              M
+     C41                                                         M         C47            f1   f1   f1   f1             f1                  M
+     e1   e1   e1   e1   e1   M    M                   M         M    M                                  fC4  f1   f1   f1        M    M
+          e1   e1   C48  e1   M    e2   e1                                                M    M    M    f1   f1   f1   f1   f1   f1   f1        C47
+e1   e1   e1   e1   e1   e1   M    e2   e1   M    M    M         M                             f1   f1   f1   M    f1   f1   M    f1   f1   f1
+     e1   e1   C47  e1   e1   e2   e2   e4        M                                       M         M    f1   M         f1        f1   f1   f1
+M    M    e1   M    e1   e2   e2   M                                  M    M                             M    M    f1   f1   f1   f1   f16  f1   M
+M    e1   e1   e1   e1   e1   eG19 M                   M                                  C43       M    f1   f1   f1             C48  fG2  f1
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+turn=80
+player_index=1
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=7
+mode=ffa
+aUsername=YezzzOnYou
+aStars=44
+aScore=36
+aTiles=16
+aStandingArmy=20
+aCityCount=1
+aGeneral=7,2
+aDead=False
+aLeftGame=False
+aLeftGameTurn=-1
+aAggressionFactor=0
+aDelta25Tiles=13
+aDelta25Score=20
+aCityGainedTurn=0
+aCityLostTurn=2
+aLastSeenMoveTurn=0
+aKnowsKingLocation=False
+bUsername=Human.exe
+bStars=56
+bScore=63
+bTiles=25
+bStandingArmy=38
+bCityCount=1
+bGeneral=21,9
+bDead=False
+bLeftGame=False
+bLeftGameTurn=-1
+bAggressionFactor=0
+bDelta25Tiles=14
+bDelta25Score=47
+bCityGainedTurn=0
+bCityLostTurn=0
+bLastSeenMoveTurn=80
+bKnowsKingLocation=False
+cUsername=bhigger
+cStars=44
+cScore=0
+cTiles=0
+cStandingArmy=0
+cCityCount=0
+cDead=True
+cLeftGame=False
+cLeftGameTurn=-1
+cAggressionFactor=0
+cDelta25Tiles=-8
+cDelta25Score=-16
+cCityGainedTurn=0
+cCityLostTurn=2
+cLastSeenMoveTurn=0
+cKnowsKingLocation=False
+dUsername=willAttack
+dStars=39
+dScore=0
+dTiles=0
+dStandingArmy=0
+dCityCount=0
+dDead=True
+dLeftGame=False
+dLeftGameTurn=-1
+dAggressionFactor=0
+dDelta25Tiles=-1
+dDelta25Score=-14
+dCityGainedTurn=0
+dCityLostTurn=2
+dLastSeenMoveTurn=0
+dKnowsKingLocation=False
+eUsername=egykth
+eStars=41
+eScore=62
+eTiles=35
+eStandingArmy=27
+eCityCount=1
+eGeneral=6,24
+eDead=False
+eLeftGame=False
+eLeftGameTurn=-1
+eAggressionFactor=0
+eDelta25Tiles=22
+eDelta25Score=46
+eCityGainedTurn=0
+eCityLostTurn=2
+eLastSeenMoveTurn=0
+eKnowsKingLocation=False
+fUsername=Davidazullo2525
+fStars=40
+fScore=61
+fTiles=42
+fStandingArmy=19
+fCityCount=2
+fGeneral=27,24
+fDead=False
+fLeftGame=True
+fLeftGameTurn=842
+fAggressionFactor=0
+fDelta25Tiles=35
+fDelta25Score=45
+fCityGainedTurn=77
+fCityLostTurn=74
+fLastSeenMoveTurn=0
+fKnowsKingLocation=False
+gUsername=01272617
+gStars=56
+gScore=80
+gTiles=53
+gStandingArmy=27
+gCityCount=2
+gGeneral=12,15
+gDead=False
+gLeftGame=False
+gLeftGameTurn=-1
+gAggressionFactor=0
+gDelta25Tiles=42
+gDelta25Score=64
+gCityGainedTurn=0
+gCityLostTurn=80
+gLastSeenMoveTurn=0
+gKnowsKingLocation=False
+hUsername=CharlesIII
+hStars=20
+hScore=58
+hTiles=27
+hStandingArmy=31
+hCityCount=1
+hGeneral=17,2
+hDead=False
+hLeftGame=False
+hLeftGameTurn=-1
+hAggressionFactor=60
+hDelta25Tiles=21
+hDelta25Score=42
+hCityGainedTurn=0
+hCityLostTurn=2
+hLastSeenMoveTurn=78
+hKnowsKingLocation=False

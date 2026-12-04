@@ -41,7 +41,7 @@ class GatherCapturePlan(TilePlanInterface):
         @param gatherCapturePoints: The weighted-by-gather/capture-matrices value of the gather. Different from econValue, which is the expected econ payoff of using this gather/capture plan.
         @param gatherTurns: The total number of turns this gather plan spends GATHERING (not capturing). DONT just set this to the same thing as turnsTotalInclCap.
         @param requiredDelay: You'd usually not delay a gather unless it involved multiple cities capturing something.
-        @param minValueFunc: The move selection function for prioritizing leaf move order. Default is simply delaying cities as first priority and second priority the furthest tiles from our general.
+        @param minValueFunc: Leaf-move ordering func used only when materializing/popping moves from rootNodes. Despite the legacy value_func name, this is not plan valuation and does not affect which tiles the plan gathers; rootNodes membership is fixed before this func is used.
         @param friendlyCityCount: leave None to auto-calculate.
         @param enemyCityCount: leave None to auto-calculate.
         @param asPlayer: defaults to the map.player_index player if not provided.
@@ -71,12 +71,14 @@ class GatherCapturePlan(TilePlanInterface):
         self._tileList: typing.List[Tile] | None = None
         self._tileSet: typing.Set[Tile] | None = None
         self._map: MapBase = map
+        # Legacy name: value_func is the leaf-move ordering func used to materialize moves,
+        # not economic valuation or gather-plan membership.
         self.value_func: typing.Callable[[Tile, typing.Tuple], typing.Tuple | None] = minValueFunc
         self.has_more_moves: bool = len(rootNodes) > 0
         self.approximate_capture_tiles: typing.Set[Tile] = set()
         self._move_list: typing.List[Move] | None = None
 
-        if not self.value_func:  # emptyVal value func, gathers based on cityCount then distance from general
+        if not self.value_func:  # emptyVal leaf-ordering func for move materialization only
             frPlayers = map.get_teammates(asPlayer)
 
             def default_value_func(currentTile, currentPriorityObject):

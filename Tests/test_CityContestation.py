@@ -1818,3 +1818,25 @@ class CityContestationTests(TestBase):
         self.assertNoFriendliesKilled(map, general)
 
         self.assertOwnedXY(3, 17, 'bot must capture green city 3,17 (6 army) with the adjacent 11-army tile at 4,17 in a single turn - it is trivially capturable and contesting green cities is the 1v1-winning play')
+
+    def test_should_hold_both_cities_with_rear_army(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_hold_both_cities_with_rear_army___Ptog4aZpD---1--777.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_hold_both_cities_with_rear_army___Ptog4aZpD---1--777.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 777, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=777)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 14 turns after turn 777
+        simHost.queue_player_moves_str(0, '9,11->9,12->8,12->7,12->6,12->5,12->5,13->5,14->4,14->3,14->2,14->2,13->1,13->1,12')  # replay moves: zzd_bot release
+        # simHost.queue_player_moves_str(general.player, '8,3->9,3->8,3->7,3->7,4->8,4->8,5->9,5  3,7->3,8->3,9->2,9->2,10->2,11->1,11->1,12')  # replay line for Human.exe
+        # proof: keep the first replay move, then gather from the rear to meet the dive and retake both cities.
+        # simHost.queue_player_moves_str(general.player, '8,3->9,3  2,6->2,7->3,7->3,8->3,9->2,9->2,10->2,11->1,11->1,12->1,13->2,13  3,15->3,14  none')
+        self.begin_capturing_logging()
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=14)
+        self.assertNoFriendliesKilled(map, general)
+        for city in (map.At(2, 13), map.At(3, 14)):
+            with self.subTest(city=city):
+                self.assertOwned(general.player, city)

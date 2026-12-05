@@ -3303,7 +3303,7 @@ class ArmyInterceptorV2:
                 context,
                 source_tile)
             context.city_skip_by_source[source_tile_index] = city_skip
-        if city_skip:
+        if city_skip or source_tile in context.interception.excluded_source_tiles:
             return V2NativeCandidateEval(
                 candidate=candidate,
                 tile_indices=tile_indices,

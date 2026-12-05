@@ -811,6 +811,7 @@ class ArmyInterceptionUnitTests(TestBase):
 
         bot.info_render_intercept_data = True
         bot.info_render_board_analysis_choke_widths = True
+        bot.info_render_intergeneral_analysis_chokes = True
         bot.info_render_army_emergence_values = False
         bot.army_interceptor.log_debug = True
         bot.army_interceptor.use_v2_interception = self.use_v2_interception

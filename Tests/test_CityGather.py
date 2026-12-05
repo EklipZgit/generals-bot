@@ -1870,14 +1870,6 @@ class CityGatherTests(TestBase):
         self.assertNoFriendliesKilled(map, general)
         self.assertOwned(general.player, expectedCity)
 
-# 14f 38p 6s
-# 21f 36p 6s
-# 28f 32p
-# 30f 44p 9s
-# 32f 41p 9s (after removing prioFunc from get_tree_move and switching to MaxHeap and friends)
-# 40f, 39p 8s after redoing neutral city gather safety calculations
-# 43f, 43p, 9s
-
     def test_should_be_able_to_capture_city(self):
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
         mapFile = 'GameContinuationEntries/should_be_able_to_capture_city___x6Be5D1mh---0--200.txtmap'
@@ -2338,3 +2330,14 @@ class CityGatherTests(TestBase):
         self.assertGreater(
             len([m for m in simHost.sim.players[general.player].move_history if m is not None]), 0,
             'bot should submit at least one useful move while FFA ECONOMY city priority cannot complete its preferred capture')
+
+# 14f 38p 6s
+# 21f 36p 6s
+# 28f 32p
+# 30f 44p 9s
+# 32f 41p 9s (after removing prioFunc from get_tree_move and switching to MaxHeap and friends)
+# 40f, 39p 8s after redoing neutral city gather safety calculations
+# 43f, 43p, 9s
+# 47f 52p pre max-set generation fixes
+# 45f 54p after max-set generation dominance/prio fixes
+# 49f 45p 9ig 26-12-04 after max-set generation dominance/prio fixes

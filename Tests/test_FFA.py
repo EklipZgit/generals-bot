@@ -2942,3 +2942,161 @@ class FFATests(TestBase):
         self.assertLessEqual(firstCommitTurn, 82, 'the clear kill commits at t80 - committing only at t85+ let his counterattack land in live play')
         self.assertTrue(simHost.sim.players[7].dead, 'CharlesIII must be dead - his open general is a clear kill we always take')
         self.assertNoFriendliesKilled(map, general)
+
+    def test_should_survive_punpun_while_all_in_against_teal(self):
+        """Keep our general against punpun while WCA goes all-in against teal."""
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_survive_punpun_while_all_in_against_teal___5zTeOtJaA---2--278.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_survive_punpun_while_all_in_against_teal___5zTeOtJaA---2--278.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 278, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=278)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 10 turns after turn 278
+        simHost.queue_player_moves_str(1, '22,15->23,15->24,15->24,14->24,13->24,12->24,11->24,10->24,9')  # replay moves: punpun enthusiast
+        # simHost.queue_player_moves_str(general.player, '18,11->19,11->19,10->19,9  22,5->22,6  20,7->20,8  19,9->19,10->19,11->19,12')  # replay line for Human.exe
+        simHost.queue_player_moves_str(3, 'none  none  13,9->13,10->13,11->13,12->13,13->13,14->13,15->13,16->13,17')  # replay moves: 23456789
+        simHost.queue_player_moves_str(5, '19,24->19,23  none  19,23->19,22  none  19,22->19,21  none  19,21->19,20  none  19,20->19,19')  # replay moves: HX_1204
+        # proof: bring the stack across row 11 to cut off punpun before he hits the general.
+        # simHost.queue_player_moves_str(general.player, '18,11->24,11  none  none  none  none')
+        self.get_debug_render_bot(simHost, general.player)
+
+        self.begin_capturing_logging()
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=10)
+        self.assertNoFriendliesKilled(map, general)
+
+    def test_should_keep_targeting_general_threat_over_border_nibbler(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_keep_targeting_general_threat_over_border_nibbler___SJKGAbdh7---3--172.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_keep_targeting_general_threat_over_border_nibbler___SJKGAbdh7---3--172.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 172, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=172)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 10 turns after turn 172
+        simHost.queue_player_moves_str(0, 'none  11,10->12,10->12,9->12,8->12,7->12,6')  # replay moves: daydayupp
+        simHost.queue_player_moves_str(1, '18,3->18,2->18,1->18,0->17,0->16,0->15,0->15,1->14,1->14,2->14,3')  # replay moves: Dan
+        simHost.queue_player_moves_str(2, 'none  none  none  none  none  none  none  none  none  1,12->1,13')  # replay moves: ylekdjdjjwjdkfh
+        # simHost.queue_player_moves_str(general.player, '7,24->7,25  13,24->13,23  7,26->8,26->8,25  10,23->9,23  8,25->9,25  4,26->3,26  16,23->15,23->15,22->14,22')  # replay line for Human.exe
+        simHost.queue_player_moves_str(4, '11,20->11,21->10,21')  # replay moves: xyd001
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        # green (p2, ylekdjdjjwjdkfh) captured 8,23->9,23->9,24->9,25->8,25->7,25 in turns 167-172 -
+        # every tile within ~2 euclid of our general at 7,24, ending ADJACENT to it - while yellow
+        # (p4, xyd001) only nibbled distant row-19/20 border tiles. The live game locked yellow at
+        # t176 purely on raw aggression count (262 vs 182) even though green is the lethal threat
+        # that knows where our general is. Assert the target stays green the whole window.
+        targetByTurn = []
+
+        def record_target():
+            targetByTurn.append((simHost.sim.turn, bot.targetPlayer))
+
+        simHost.run_between_turns(record_target)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=8)
+        self.assertNoFriendliesKilled(map, general)
+
+        for turn, target in targetByTurn:
+            self.assertEqual(2, target, f'bot must keep targeting green (p2) the whole window - flipped to p{target} at t{turn}')
+
+        # proof that the general front is the correct fight: smashing green back off 7,25/8,25
+        # keeps the general alive easily; there is no world where yellow is the priority.
+        # simHost.queue_player_moves_str(general.player, '7,24->7,25  8,25->7,25  7,26->8,26->8,25')  # proof
+
+    def test_should_not_abandon_general_defense_for_ffa_endgame_attack(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_abandon_general_defense_for_ffa_endgame_attack___6CJki3e__P---3--322.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_abandon_general_defense_for_ffa_endgame_attack___6CJki3e__P---3--322.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 322, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=322)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 10 turns after turn 322
+        simHost.queue_player_moves_str(0, '22,18->21,18  29,19->29,18->28,18->27,18->26,18->25,18->24,18->24,19->24,20->24,21')  # replay moves: sdghgdsyhf
+        # simHost.queue_player_moves_str(general.player, '5,21->6,21->6,20->6,19->6,18->7,18->8,18')  # replay line for Human.exe
+        simHost.queue_player_moves_str(6, '3,22->4,22->4,21->4,20->5,20->5,21->6,21  none  none  6,21->7,21->7,22')  # replay moves: ano_
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        # Capture the bot's per-turn endgame decision AND the final dispatched move at the
+        # place_move boundary so the assertions can pin both targeting and general-defense.
+        placedMoves: list[FfaEndgamePlacedMove] = []
+        botHost = simHost.bot_hosts[general.player]
+        originalPlaceMoveFunc = botHost.place_move_func
+
+        def recordPlacedMove(source: Tile, dest: Tile, move_half: bool = False) -> None:
+            placedMoves.append(FfaEndgamePlacedMove(
+                sourceX=source.x, sourceY=source.y,
+                destX=dest.x, destY=dest.y,
+                destPreOwner=dest.player, destIsCity=dest.isCity, moveHalf=move_half))
+            originalPlaceMoveFunc(source, dest, move_half)
+
+        botHost.place_move_func = recordPlacedMove
+
+        observations: dict[int, FfaEndgameTurnObservation] = {}
+
+        def watchEndgameDecisions() -> None:
+            turn = simHost.sim.turn
+            if turn in observations:
+                return
+            placed = placedMoves.pop(0) if placedMoves else None
+            decision = BotFfaEndgame.get_state(bot).decision
+            observations[turn] = FfaEndgameTurnObservation(
+                turn=turn,
+                mode=decision.mode.name,
+                targetPlayer=decision.target_player,
+                reason=decision.reason,
+                isAllInLosing=bot.is_all_in_losing,
+                p7Alive=True,
+                moveSource=(placed.sourceX, placed.sourceY) if placed is not None else None,
+                moveDest=(placed.destX, placed.destY) if placed is not None else None,
+                moveDestPreOwner=placed.destPreOwner if placed is not None else None,
+                moveDestIsCity=placed.destIsCity if placed is not None else False,
+                moveHalf=placed.moveHalf if placed is not None else False)
+
+        simHost.run_between_turns(watchEndgameDecisions)
+
+        # ano_ (p6) marches a visible 140-stack 3,22->4,22->4,21->4,20->5,20->5,21->6,21 straight
+        # at our general (6,21, 123 army) while our 53-army city sits at 5,21. In the live game the
+        # FFA endgame RETALIATE branch - which preempts EVERY defense branch with threat=None and an
+        # empty defense set - reinforced the general and then drained it 6,21->6,20->6,19->6,18
+        # chasing red, stripping the general to 1 army the turn before purple walked in. Purple's
+        # aggression spikes to 1123 vs red's 125 once he reaches our general's doorstep, yet the
+        # retaliation latch stayed glued to red (p0). Defense of the general trivially holds here:
+        # 123 + 53 reinforcement vs a 140 attacker that must chew through intervening tiles.
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=8)
+        self.assertNoFriendliesKilled(map, general)
+
+        ordered = [observations[t] for t in sorted(observations)]
+        self.assertGreater(len(ordered), 0, 'bot never produced an endgame decision')
+        # purple (p6) is the attacker marching on our general with a visible 140-stack; once he
+        # steps inside the general proximity radius his aggression spikes to 1123 vs red's 125
+        # and retaliation must re-latch to him. The first decision may still hold the stale red
+        # latch (purple has not yet crossed inside), but every decision after must target purple.
+        for obs in ordered[1:]:
+            self.assertEqual(
+                6, obs.targetPlayer,
+                f't{obs.turn}: endgame target must be ano_ (p6), the aggressor marching on our general '
+                f'(aggro 1123 vs red 125), not sdghgdsyhf (p0)')
+        # the bot must never drain the general tile while purple's lethal stack is inbound:
+        # no move may source from 6,21 during the attack window (correct defense is
+        # reinforce-and-hold: general 123 + city 53 beats the 140 stack only as a wall).
+        for obs in ordered:
+            if obs.moveSource is None:
+                continue
+            self.assertNotEqual(
+                (6, 21), obs.moveSource,
+                f't{obs.turn}: must not move army OFF the general 6,21 while purple lethal '
+                f'attack is inbound - draining the wall is how the live game died')
+
+        # proof: reinforce and hold - purple splats on the wall and the general never even gets hit
+        # simHost.queue_player_moves_str(general.player, '5,21->6,21')  # proof

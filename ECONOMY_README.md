@@ -153,6 +153,22 @@ army ungathered (see orphaning above). Both effects let an even opponent catch
 up. Winning is what makes the trade asymmetry acceptable - we can afford
 inefficient trades because their production can't replace what they lose.
 
+### Defense slack is real slack
+
+If the current defense gather can be completed before the threat arrives, the
+difference is real scheduling slack: defense must remain delayed so expansion,
+attack routes, and city recapture can keep using those moves. In particular, a
+large tile is not "required" for immediate defense merely because the most
+efficient pruned gather happens to use it. Before forcing that tile to move
+now, the defense evaluation must be able to show that the remaining gather
+tiles cannot meet the threat inside the deadline without it. Reversing a
+forward/attacking army for a defense that a nearer adequate gather can still
+complete with slack is the same move-loss as any other inefficient retreat.
+
+An economy-defense gather targets the connected defensive structure around
+our general and the cities it protects. Keep the general in that structure
+when limiting its city targets so its garrison is not treated as a source.
+
 ### The +25 real-economy threshold
 
 When ahead by at least 25 **real** economy (per the swing accounting above -

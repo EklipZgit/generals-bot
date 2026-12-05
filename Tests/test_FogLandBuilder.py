@@ -1023,3 +1023,4 @@ class FogLandBuilderTests(TestBase):
             added = fogTilesByTurn[turnIdx] - fogTilesByTurn[turnIdx - 1]
             self.assertLessEqual(len(removed), 2, f'teal fog land churned off {sorted(removed)} between capture {turnIdx - 1} and {turnIdx} with no new information')
             self.assertLessEqual(len(added), 3, f'teal fog land teleported in {sorted(added)} between capture {turnIdx - 1} and {turnIdx} with no new information')
+

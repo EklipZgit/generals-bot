@@ -48,6 +48,33 @@ class CityOwnershipTransfer:
         return CityOwnershipTransfer(int(player_raw), int(turn_raw), int(army_raw))
 
 
+@dataclass(slots=True)
+class RecaptureLine:
+    """
+    A connected chain of enemy-believed tiles that are all closer to our general than to the
+    enemy general (per intergeneral_analysis aMap/bMap) and are NOT near the predicted inbound
+    enemy attack path. Detected only on army bonus turns and persisted unchanged until the next
+    army bonus turn: the enemy attacks down the corridor with their largest tiles, so lines of
+    small tiles off that corridor will not be reinforced/weaponized this round and should be
+    recaptured out to at least the intergeneral midpoint (the closer-to-us portion) before
+    round end. Tiles are ordered nearest-to-our-general first.
+    """
+    tiles: typing.List[Tile]
+
+    def serialize(self) -> str:
+        return ';'.join(f'{t.x},{t.y}' for t in self.tiles)
+
+    @staticmethod
+    def deserialize(map: MapBase, data: str) -> 'RecaptureLine':
+        tiles: typing.List[Tile] = []
+        for pair in data.split(';'):
+            if not pair:
+                continue
+            x_raw, y_raw = pair.split(',')
+            tiles.append(map.GetTile(int(x_raw), int(y_raw)))
+        return RecaptureLine(tiles)
+
+
 class WinConditionAnalyzer(object):
     def __init__(
             self,
@@ -88,6 +115,14 @@ class WinConditionAnalyzer(object):
         """Cities that are easy to attack that we should consider attacking."""
         self.defend_cities: typing.Set[Tile] = set()
         """Cities we own who are very likely to be attacked and should be defended."""
+
+        self.recapture_lines: typing.List[RecaptureLine] = []
+        """
+        Enemy tile lines (closer to us than to the enemy general, off the predicted inbound
+        enemy attack corridor) that should be freely recapturable this round. ONLY recomputed
+        on army bonus turns; persists unchanged until the next army bonus turn and round-trips
+        through txtmap serialization so resumes keep the same round plan.
+        """
 
         # Basic defense against general stats
         self.basic_defense_general_moves: int = 0
@@ -181,6 +216,113 @@ class WinConditionAnalyzer(object):
             x_raw, y_raw = data['wca_projected_loss_all_in_target'].split(',')
             self.projected_loss_all_in_target = self.map.GetTile(int(x_raw), int(y_raw))
 
+    def dump_recapture_lines(self) -> typing.List[str]:
+        """Serialize the round-pinned recapture lines; see load_recapture_lines_from_map_data."""
+        if len(self.recapture_lines) == 0:
+            return []
+        serialized = '|'.join(line.serialize() for line in self.recapture_lines)
+        return [f'wca_recapture_lines={serialized}']
+
+    def load_recapture_lines_from_map_data(self, data: typing.Dict[str, str]):
+        # Tests/test_WinConditionAnalyzer.py::WinConditionAnalyzerTests.test_should_detect_recapture_lines_at_round_start
+        # + Tests/test_Expansion.py::ExpansionTests.test_should_flow_toward_enemy_chain_not_gather_off_attack_line:
+        # the lines are round-pinned state (recomputed only on army bonus turns), so a resume
+        # mid-round must restore the exact same lines rather than dropping the round plan or
+        # recomputing from a partially-played board. Missing key in old fixtures just means no lines.
+        self.recapture_lines = []
+        if 'wca_recapture_lines' not in data:
+            return
+        raw = data['wca_recapture_lines']
+        if not raw:
+            return
+        self.recapture_lines = [RecaptureLine.deserialize(self.map, lineRaw) for lineRaw in raw.split('|') if lineRaw]
+
+    def update_recapture_lines(self, enemyAttackPath: Path | None, perfTimer: PerformanceTimer) -> None:
+        """
+        Army-bonus-turn-only recapture-line detection. On every other turn this is a no-op and
+        the existing lines persist unchanged, because the question "which enemy lines will they
+        NOT attack down this round" is a round-planning decision, not a per-turn one.
+        """
+        if not self.map.is_army_bonus_turn:
+            return
+        with perfTimer.begin_move_event('WCA recapture line detection'):
+            self.recapture_lines = self._detect_recapture_lines(enemyAttackPath)
+            if len(self.recapture_lines) > 0:
+                lineStrs = [' / '.join(f'{t.x},{t.y}' for t in line.tiles) for line in self.recapture_lines]
+                self.info(f'WCA_RECAPTURE_LINES turn={self.map.turn} detected {len(self.recapture_lines)} lines: ' + '  ||  '.join(lineStrs))
+            else:
+                logbook.info(f'WCA_RECAPTURE_LINES turn={self.map.turn} no recapture lines detected')
+
+    def _detect_recapture_lines(self, enemyAttackPath: Path | None) -> typing.List[RecaptureLine]:
+        """
+        Find lines of enemy-believed tiles that are closer to our general than to the enemy
+        general and are not near the predicted inbound enemy attack corridor.
+
+        The doctrine (see ECONOMY_README gather-vs-expand efficiency): the enemy attacks down
+        the corridor with their largest tiles, because attacking through 1s/2s is move-negative.
+        A line of small enemy tiles off that corridor therefore will not be weaponized against
+        us this round, so every tile on it out to the intergeneral midpoint is a free recapture
+        we should plan to take before round end (each one is a double round-end income swing:
+        +1 tile for us, -1 tile for them).
+        """
+        ig = self.board_analysis.intergeneral_analysis
+        if ig is None or self.target_player == -1:
+            return []
+
+        # Build the corridor exclusion zone: tiles within CORRIDOR distance of the predicted
+        # inbound enemy attack path are contested (enemy army flowing down the path can peel
+        # off into them), so they are not free recaptures. Fall back to the shortest
+        # intergeneral corridor when no attack path prediction exists.
+        corridorSeedTiles: typing.List[Tile] = []
+        if enemyAttackPath is not None and enemyAttackPath.length > 0:
+            corridorSeedTiles = list(enemyAttackPath.tileSet)
+        elif ig.shortestPathWay is not None and len(ig.shortestPathWay.tiles) > 0:
+            corridorSeedTiles = list(ig.shortestPathWay.tiles)
+        if len(corridorSeedTiles) == 0:
+            return []
+        corridorDistances = SearchUtils.build_distance_map_matrix(self.map, corridorSeedTiles)
+
+        enemyTeam = self.map.team_ids_by_player_index[self.target_player]
+        exclusionDistance = 2
+        candidates: typing.Set[Tile] = set()
+        for tile in self.map.pathable_tiles:
+            if tile.player == -1 or self.map.team_ids_by_player_index[tile.player] != enemyTeam:
+                continue
+            aDist = ig.aMap.raw[tile.tile_index]
+            bDist = ig.bMap.raw[tile.tile_index]
+            if aDist >= bDist:
+                # not closer to us than to the enemy general; not ours to recapture this round
+                continue
+            if corridorDistances.raw[tile.tile_index] <= exclusionDistance:
+                continue
+            candidates.add(tile)
+
+        if len(candidates) == 0:
+            return []
+
+        # Group candidates into connected lines via 4-adjacency through other candidates.
+        lines: typing.List[RecaptureLine] = []
+        remaining: typing.Set[Tile] = set(candidates)
+        while len(remaining) > 0:
+            seed = next(iter(remaining))
+            component: typing.List[Tile] = []
+            queue: typing.List[Tile] = [seed]
+            remaining.discard(seed)
+            while len(queue) > 0:
+                cur = queue.pop()
+                component.append(cur)
+                for adj in cur.adjacents:
+                    if adj in remaining:
+                        remaining.discard(adj)
+                        queue.append(adj)
+            # order nearest-to-our-general first; this is the direction recapture executes in
+            component.sort(key=lambda t: (ig.aMap.raw[t.tile_index], t.tile_index))
+            lines.append(RecaptureLine(component))
+
+        # longest lines first so the most consequential recapture plans render/log first
+        lines.sort(key=lambda line: len(line.tiles), reverse=True)
+        return lines
+
     def _refresh_verbose_logging_enabled(self):
         self._verbose_logging_enabled = DebugHelper.IS_DEBUG_OR_UNIT_TEST_MODE
 
@@ -188,7 +330,7 @@ class WinConditionAnalyzer(object):
     def _format_attack_debug_tiles(tiles: typing.Iterable[Tile]) -> str:
         return ' | '.join(sorted([f'{t.x},{t.y}:p{t.player}:a{t.army}:vis{t.visible}:disc{t.discovered}' for t in tiles]))
 
-    def analyze(self, targetPlayer: int, targetPlayerExpectedGeneralLocation: Tile, perfTimer: PerformanceTimer):
+    def analyze(self, targetPlayer: int, targetPlayerExpectedGeneralLocation: Tile, perfTimer: PerformanceTimer, enemyAttackPath: Path | None = None):
         with perfTimer.begin_move_event('WCA setup'):
             self._refresh_verbose_logging_enabled()
             self.last_viable_win_conditions = self.viable_win_conditions
@@ -204,6 +346,11 @@ class WinConditionAnalyzer(object):
         if self.target_player == -1:
             self.viable_win_conditions.add(WinCondition.WinOnEconomy)
             return
+
+        # Tests/test_WinConditionAnalyzer.py::WinConditionAnalyzerTests.test_should_detect_recapture_lines_at_round_start:
+        # round-start-only detection of enemy lines the enemy will not attack down this round;
+        # no-op on all non-army-bonus turns so the round plan stays pinned.
+        self.update_recapture_lines(enemyAttackPath, perfTimer)
 
         if self.all_in_plan is not None:
             self.viable_win_conditions.add(WinCondition.KillAllIn)

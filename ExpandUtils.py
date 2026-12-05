@@ -7,6 +7,7 @@ import KnapsackUtils
 import SearchUtils
 from Algorithms import TileIslandBuilder, TileIsland
 from Behavior.ArmyInterceptor import NEUTRAL_CAP_VALUE, TARGET_CAP_VALUE, InterceptionOptionInfo, ThreatBlockInfo, ArmyInterception
+from BehaviorAlgorithms.LaunchPlanOption import LaunchPlanOption
 from BoardAnalyzer import BoardAnalyzer
 from Gather import GatherCapturePlan
 from Interfaces.MapMatrixInterface import EmptyTileSet, TileSet
@@ -294,6 +295,11 @@ def get_tile_plan_recapture_penalty(
     """
     finalTile: Tile | None = None
     finalArmyRemaining = 0
+    if isinstance(plan, LaunchPlanOption):
+        # A launch option's projected follow-up captures are not concrete tiles; price
+        # recapture exposure on the real route exactly like its underlying Path (the
+        # end-of-plan army relaxation uses the route's own remaining army).
+        plan = plan.path
     if isinstance(plan, Path):
         tileList = plan.tileList
         # value <= 0 means armyRemaining was never computed (eg MoveListPath
@@ -716,6 +722,11 @@ def get_round_plan_with_expansion(
             valueOverrides = {}
             if additionalOptionValues is not None:
                 for opt in additionalOptionValues:
+                    # LaunchPlanOption already carries its full projected value/turns and
+                    # follow-up capture count; routing it through valueOverrides would
+                    # convert its econ into fake tile captures in _get_capture_counts.
+                    if isinstance(opt, LaunchPlanOption):
+                        continue
                     if opt.length + opt.requiredDelay >= remainingTurns:
                         continue
                     valueOverrides[opt] = (opt.econValue, opt.length)
@@ -3023,7 +3034,14 @@ def _get_capture_counts(
                     logbook.error(f'unable to remove path {path}...????')
                     pass
 
-        if validTiles < 2 * path.length // 3 and (pNeutCap + 2 * pEnCap) / pTurnsUsed < 1.0:
+        if isinstance(path, LaunchPlanOption):
+            # Launch projections are not real tile captures: count the full projected
+            # length and add the extrapolated enemy captures directly so bundle
+            # turn/capture accounting reflects the launch, and exempt it from the
+            # generic 'mostly-revisiting' prune threshold (an elif for other plans).
+            pTurnsUsed = path.length
+            pEnCap += path.followup_captures
+        elif validTiles < 2 * path.length // 3 and (pNeutCap + 2 * pEnCap) / pTurnsUsed < 1.0:
             candidateRemoves.append((pTurnsUsed, pNeutCap, pEnCap, validTiles, path))
             continue
         elif validTiles > 0 and valueOverrides is not None:
@@ -3142,6 +3160,13 @@ def _get_uncertainty_capture_rating(friendlyPlayers: typing.List[int], path: Til
         # intercepts with delay MUST not be played this turn.
         return -200 + path.length
 
+    if isinstance(path, LaunchPlanOption):
+        # A launch route originates on the general, so the generic gen/city-source
+        # penalty and fog/enemy uncertainty ratings would double-count travel that
+        # econValue/length already price. Return neutral so ranking is pure
+        # econ-per-turn for launch options.
+        return 0.0
+
     # ok actually, we want to play in this order:
     #   stuff with lots of army remaining?
     #   fog neutral captures first because they could be better than expected (unless FFA?)
@@ -3241,6 +3266,11 @@ def find_optimal_expansion_path_to_move_first(
     cityCapturePaths: typing.Set[TilePlanInterface] = set()
     preferredCapturePaths: set[TilePlanInterface] = set()
     for p in maxPaths:
+        # A launch option whose earliest start is still in the future cannot execute
+        # this turn; it stays in the bundle (all_paths) but is not an executable
+        # candidate for first-move selection.
+        if isinstance(p, LaunchPlanOption) and p.launch_turn > map.turn:
+            continue
         thisVal = postPathEvalFunction(p, originalNegativeTiles)
         thisTurns = p.length
         if valueOverrides is not None:
@@ -3284,6 +3314,7 @@ def find_optimal_expansion_path_to_move_first(
         # just to earn more city income; real plan delays still apply.
         shouldWait = p.requiredDelay > 0 or (
                 p not in preferredCapturePaths
+                and not isinstance(p, LaunchPlanOption)
                 and path_has_cities_and_should_wait(
                     p,
                     friendlyPlayers,
@@ -3309,6 +3340,11 @@ def find_optimal_expansion_path_to_move_first(
     maxUncertainty = -10000
     path: TilePlanInterface | None = None
     for p in maxPaths:
+        # Same launch-timing gate as the scoring loop above: deferred launches have no
+        # entry in pathVals/pathTurns/pathUncertaintyRatings and must be skipped before
+        # those dicts are read.
+        if isinstance(p, LaunchPlanOption) and p.launch_turn > map.turn:
+            continue
         thisVal = pathVals[p]
         thisTurns = pathTurns[p]
         thisVt = thisVal / thisTurns

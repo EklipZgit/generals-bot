@@ -289,6 +289,7 @@ class ArmyInterception(object):
         'intercept_options',
         'positive_threat_subsegment_negative_tile_indexes',
         'sparse_recapture_bonus',
+        'excluded_source_tiles',
     )
 
     def __init__(
@@ -306,6 +307,7 @@ class ArmyInterception(object):
         self.middlest_intercept_tiles: typing.Set[Tile] = set()
         self.furthest_common_intercept_distances: MapMatrixInterface[int] = None
         self.target_tile: Tile = threats[0].threat.path.start.tile
+        self.excluded_source_tiles: frozenset[Tile] = frozenset()
 
         self.sparse_recapture_bonus: float = 1.0
         """EG in early game intercepts in round 2 for example, not only are we blocking the opp from doing damage but we're forcing extra retraversals out of them from their general for at least 4+ bonus damage vs just trade-capturing, in many cases."""

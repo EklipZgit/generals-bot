@@ -1,19 +1,22 @@
 import random
-import sys
 import time
 import typing
 
+import logbook
 import SearchUtils
 from BehaviorAlgorithms import FlowExpansion
+from BehaviorAlgorithms.LaunchPlanOption import LaunchPlanOption
 from ExpandUtils import get_round_plan_with_expansion
 from Interfaces import TilePlanInterface
 from Models import Move
 from Path import MoveListPath
 from Sim.GameSimulator import GameSimulatorHost
+from Strategy.WinConditionAnalyzer import RecaptureLine
 from Tests.TestBase import TestBase
 from base.client.map import MapBase
 from base.client.tile import Tile
 from bot_ek0x45 import EklipZBot
+from BotModules.BotExpansionOps import BotExpansionOps
 from BotModules.BotTimings import BotTimings
 
 
@@ -2493,14 +2496,17 @@ bot_target_player=1
         # replay moves for the 29 turns after turn 171
         # simHost.queue_player_moves_str(general.player, '16,13->15,13->14,13  19,13->18,13->17,13->16,13->15,13->14,13->14,12->14,11->13,11->12,11->12,10->12,9->11,9->10,9->9,9->8,9->8,8  19,15->18,15->17,15->17,16->17,17  8,8->7,8->7,7->7,6->7,5->6,5->6,4->7,4')  # replay line for Human.exe
         simHost.queue_player_moves_str(1, '4,9->4,10->4,11->4,12->4,13->5,13->6,13->6,14->7,14->8,14->8,15->8,16->8,17->9,17->10,17->11,17->12,17->13,17->14,17->15,17->16,17->17,17  none  none  none  7,5->7,4  none  10,8->11,8->11,9')  # replay moves: CMO2026
+        # proof
+        # simHost.queue_player_moves_str(general.player, '19,13->14,13->14,12->13,12->13,11->14,11->14,10->13,10->13,7->14,7->14,6')
+
+
         bot = self.get_debug_render_bot(simHost, general.player)
         playerMap = simHost.get_player_map(general.player)
 
         self.begin_capturing_logging()
-        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=5)
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=29)
         self.assertNoFriendliesKilled(map, general)
-
-        self.skipTest("TODO add asserts for should_not_expand_then_launch_with_same_army")
+        self.assertTileDifferentialGreaterThan(-2, simHost, 'its so fucking easy here, why do we keep fucking taking neutral land all over when we NEED to trade enemy land definitely for sure in this case?')
 
     def test_should_flow_toward_enemy_chain_not_gather_off_attack_line(self):
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
@@ -2518,11 +2524,53 @@ bot_target_player=1
         bot = self.get_debug_render_bot(simHost, general.player)
         playerMap = simHost.get_player_map(general.player)
 
+        # The txtmap predates recapture-line detection (and t217 is mid-round, so no army-bonus-turn
+        # detection will fire in this run). Hardcode exactly what t200 detection produced in
+        # test_should_detect_recapture_lines_at_round_start so the round plan is in force.
+        bot.win_condition_analyzer.recapture_lines = [
+            RecaptureLine([playerMap.At(x, y) for x, y in [
+                (16, 17), (15, 17), (14, 17), (13, 17), (12, 17), (11, 17), (10, 17), (9, 17), (8, 17),
+                (8, 13), (8, 14), (8, 16), (7, 14), (8, 15)]]),
+            RecaptureLine([playerMap.At(x, y) for x, y in [(14, 6), (15, 5)]]),
+        ]
+
         self.begin_capturing_logging()
-        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=5)
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=28)
         self.assertNoFriendliesKilled(map, general)
 
-        self.skipTest("TODO add asserts for should_flow_toward_enemy_chain_not_gather_off_attack_line")
+        # The core regression: the southeast corridor tiles must NEVER be dragged backward toward
+        # the general/defensive diagonal while the row-17 recapture line is live. Any move sourcing
+        # from the corridor that lands on a friendly tile closer to home is the original bug.
+        corridorTiles = {(19, 15), (18, 15), (17, 15), (16, 15), (16, 16)}
+        backwardDrags: typing.List[str] = []
+        launchedIntoCorridor = False
+        sweptChain = False
+        for turn in range(217, 242):
+            decidedMoves = bot.history.move_history.get(turn, [])
+            if len(decidedMoves) == 0:
+                continue
+            move = decidedMoves[-1]
+            if move is None:
+                continue
+            src = (move.source.x, move.source.y)
+            dst = (move.dest.x, move.dest.y)
+            if src == (19, 13) and dst == (19, 14):
+                launchedIntoCorridor = True
+            if src == (16, 16) and dst == (16, 17):
+                sweptChain = True
+            # corridor tile moving further from the enemy chain (toward our general/home) is the
+            # backward-gather bug; moving along the corridor or into the chain is the desired flow.
+            if src in corridorTiles and dst in ((19, 14), (19, 13), (18, 14), (17, 14), (16, 14), (15, 15), (15, 16), (16, 13), (17, 13)):
+                backwardDrags.append(f't{turn}:{src}->{dst}')
+
+        self.assertEqual([], backwardDrags, 'corridor tiles must never be dragged backward off the recapture line')
+        self.assertTrue(launchedIntoCorridor, 'the general should commit into the southeast attack corridor during the window')
+        self.assertTrue(sweptChain, 'the recapture flow should push 16,16->16,17 into the enemy row-17 chain')
+
+        # by round end the nearer portion of the row-17 chain should be recaptured
+        for x in range(10, 17):
+            chainTile = map.At(x, 17)
+            self.assertEqual(general.player, chainTile.player, f'recapture line tile {x},17 should be ours by round end, got player {chainTile.player}')
 
 
 # 15f-23p-2s totally original
@@ -2539,3 +2587,137 @@ bot_target_player=1
 # 34f 53p 4s 11/19 before pct85-scaled knapsack freed-turn tiebreak
 # 33f 54p 4s 11/19 after pct85-scaled knapsack freed-turn tiebreak - 2 new 3,1->2,2 flow tests FAIL->PASS; leafmoves_not_do_wonky_gather PASS->FAIL is a marginal flake (51 vs >51 tiles, flips both ways on identical code)
 # 35f 56p 5s 12/4 pre-change baseline before knapsack-plan-persistence (re-injecting last-turn selected expansion options)
+
+    def test_should_offer_full_launch_route_to_expansion_before_launch_timing(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_launch_full_army_down_attack_path_not_expand_with_launch_tiles___UD-FswSiV---1--175.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_launch_full_army_down_attack_path_not_expand_with_launch_tiles___UD-FswSiV---1--175.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 175, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=175)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 175
+        simHost.queue_player_moves_str(0, '4,13->4,14->5,14->6,14  5,17->5,16  4,17->4,16  5,15->4,15->3,15->2,15  6,15->7,15->7,14->7,13  8,13->9,13->9,12->10,12->11,12->11,13->12,13->12,14->13,14->14,14->15,14->15,13  none  none  16,17->16,16')  # replay moves: Brunzyyyyy
+        # simHost.queue_player_moves_str(general.player, '15,6->14,6->14,7->13,7->13,8->13,9->13,10->13,11->13,12->14,12->15,12->15,13  19,10->18,10  12,9->11,9  19,6->19,5  19,12->18,12->17,12->17,11  13,6->12,6  19,9->18,9  15,13->16,13->16,14->15,14  11,1->12,1  13,2->13,1  10,0->11,0')  # replay line for Human.exe
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        # Pins BEFORE-timing solver integration for launch candidates. At t175
+        # (launchTiming=30 -> launch_turn=180) BotExpansionOps.get_launch_plan_options
+        # must feed a full general-origin LaunchPlanOption route into the
+        # FlowExpansion knapsack - ArmyFlowExpanderV2._convert_additional_options_to_external
+        # keeps deferred candidates that fit post-launch capacity
+        # (remainingCycleTurns - launchWait, covered by
+        # UnitTests/test_LaunchPlanOption.py::test_deferred_launch_candidates_only_consume_post_launch_capacity)
+        # - while the launch_turn ranking gate keeps every variant unexecutable
+        # and the general's route head unspent. The launch legitimately loses on
+        # raw econ in this fixture (expansion dribbles along the same corridor
+        # at higher v/t); this test asserts the OFFER reached the solve while
+        # deferred, not that it wins.
+        launchOptionsAt175: list[LaunchPlanOption] = []
+        enemyTilesBeforeMainIslandAt175: int | None = None
+        preLaunchMoves: dict[int, Move | None] = {}
+
+        def observe_launch_window() -> None:
+            nonlocal enemyTilesBeforeMainIslandAt175
+            turn = simHost.sim.turn
+            if turn == 175 and not launchOptionsAt175:
+                launchOptionsAt175.extend(
+                    BotExpansionOps.get_launch_plan_options(bot, set(), bot._map.remainingCycleTurns))
+                # Tile ownership mutates as the sim plays on, so snapshot the
+                # pre-entry enemy capture count now: the concrete route must
+                # round-trip the detached 5-tile enemy pocket (13,11 through
+                # 15,13, incl. fog tiles still carrying last-known target
+                # ownership) before its first main-island capture at 13,14.
+                if launchOptionsAt175:
+                    enemyTilesBeforeMainIslandAt175 = sum(
+                        tile.player == bot.targetPlayer
+                        for tile in launchOptionsAt175[0].tileList[:-1])
+            if 175 <= turn < 180:
+                preLaunchMoves[turn] = simHost.sim.moves[general.player]
+
+        simHost.run_between_turns(observe_launch_window)
+
+        solverFeedRecords: list[logbook.Record] = []
+
+        def capture_solver_feed(record: logbook.Record, handler: logbook.Handler) -> bool:
+            message = record.message
+            if (('External option converted' in message
+                 and 'type=LaunchPlanOption' in message and 'start@180' in message)
+                    or ('EXP LAUNCH DEFER' in message)
+                    or ('Beginning t' in message and 'Sending move' in message)):
+                solverFeedRecords.append(record)
+            return True
+
+        self.begin_capturing_logging()
+        # bubble=True keeps matched records flowing to the handlers below, so
+        # the usual diagnostic stderr log is preserved while the filter
+        # collects only the chronological solver-feed proof records.
+        with logbook.TestHandler(filter=capture_solver_feed, bubble=True):
+            winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=8)
+        self.stop_capturing_logging()
+        self.assertNoFriendliesKilled(map, general)
+
+        # The between-turns hook must have observed the generator producing a
+        # real general-origin launch at t175, deferred to launch_turn=180
+        # (cycle turn 30 = launchTiming), first hop 16,2->16,3 at full send.
+        # The concrete route walks 19 hops through the detached enemy pocket
+        # and stops on its first capture inside the predicted enemy general's
+        # main island at 13,14; N=0..6 projections then span lengths 19..25.
+        self.assertEqual(30, bot.timings.launchTiming)
+        self.assertGreater(len(launchOptionsAt175), 0,
+                           'get_launch_plan_options produced no candidates at t175')
+        for option in launchOptionsAt175:
+            self.assertIs(bot.general, option.start.tile)
+            self.assertEqual(180, option.launch_turn)
+            self.assertEqual(19, option.path.length,
+                             f'concrete route should reach the main island at 13,14, got tail {option.path.tail.tile} len {option.path.length}')
+            self.assertEqual((13, 14), (option.path.tail.tile.x, option.path.tail.tile.y))
+            self.assertGreater(option.econValue, 0)
+            firstMove = option.get_first_move()
+            self.assertIsNotNone(firstMove)
+            self.assertEqual((16, 2), (firstMove.source.x, firstMove.source.y))
+            self.assertEqual((16, 3), (firstMove.dest.x, firstMove.dest.y))
+            self.assertFalse(firstMove.move_half)
+        self.assertEqual(
+            list(range(19, 26)),
+            sorted(option.length for option in launchOptionsAt175),
+            'launch option lengths must cover the 19-hop concrete route plus N=0..6 follow-ups')
+        self.assertEqual(
+            list(range(7)),
+            sorted(option.followup_captures for option in launchOptionsAt175),
+            'launch options must project N=0..6 follow-up captures off the main-island entry')
+        self.assertEqual(
+            5, enemyTilesBeforeMainIslandAt175,
+            'concrete route should capture exactly the 5 detached-pocket enemy tiles before main-island entry')
+
+        # Chronological solver-feed proof: a deferred LaunchPlanOption must have
+        # been converted into an external knapsack candidate during t175's own
+        # planning pass - before the 'Beginning t175: Sending move' marker -
+        # i.e. while still deferred (launch_turn=180 > turn 175). Asserting the
+        # marker exists first prevents an empty capture from passing vacuously.
+        t175MoveSentIndex = next(
+            (i for i, record in enumerate(solverFeedRecords)
+             if 'Beginning t175' in record.message and 'Sending move' in record.message),
+            None)
+        self.assertIsNotNone(
+            t175MoveSentIndex,
+            'no Beginning t175 Sending move marker captured - cannot prove ordering')
+        self.assertTrue(
+            any('type=LaunchPlanOption' in record.message and 'start@180' in record.message
+                for record in solverFeedRecords[:t175MoveSentIndex]),
+            'no deferred LaunchPlanOption reached the knapsack before the t175 move was sent')
+
+        # Pre-window (t175-179, launch_turn=180): every observed turn must be
+        # collected and no submitted move may depart the general - the launch's
+        # general-origin route head stays unspent while compatible expansion
+        # leaf moves elsewhere are free to win the knapsack.
+        for turn in range(175, 180):
+            self.assertIn(turn, preLaunchMoves, f'no submitted move recorded for t{turn}')
+            move = preLaunchMoves[turn]
+            if move is not None:
+                self.assertFalse(
+                    move.source.x == general.x and move.source.y == general.y,
+                    f't{turn}: general departed before launch window: {move}')

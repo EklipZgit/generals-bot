@@ -359,18 +359,24 @@ class BotExpansionOpsCrashRegressionTests(unittest.TestCase):
         bot = SimpleNamespace(
             territories=SimpleNamespace(territoryMap=None),
             general=SimpleNamespace(movable=[], army=1, lastMovedTurn=0, delta=SimpleNamespace(toTile=None)),
-            _map=SimpleNamespace(turn=195, is_tile_enemy=lambda tile: False, team_ids_by_player_index=[0, 1]),
-            timings=SimpleNamespace(cycleTurns=50, get_turn_in_cycle=lambda turn: 0),
+            _map=SimpleNamespace(turn=195, is_tile_enemy=lambda tile: False, team_ids_by_player_index=[0, 1], remainingCycleTurns=50),
+            timings=SimpleNamespace(cycleTurns=50, launchTiming=30, get_turn_in_cycle=lambda turn: 0),
             city_expand_plan=None,
             perf_timer=_PerfTimer(),
             teammate_general=None,
             intercept_plans={},
+            offense_evasion_options=[],
+            largePlayerTiles=[],
             cityAnalyzer=SimpleNamespace(owned_contested_cities=set()),
             city_capture_plan_option=None,
             contest_city_plan_option=None,
             quick_kill_city_plan_option=None,
             blocking_tile_info={},
             expansion_use_iterative_flow=True,
+            # get_launch_plan_options reads curPath before its early returns and
+            # build_expansion_plan stamps plan.launch_start_turn from timings.
+            curPath=None,
+            lastTargetAttackTurn=0,
             flow_expander=None,
             expansion_use_legacy=False,
             targetPlayerExpectedGeneralLocation=None,
@@ -378,6 +384,7 @@ class BotExpansionOpsCrashRegressionTests(unittest.TestCase):
             captureLeafMoves=[],
             leafMoves=[],
             enemy_attack_path=None,
+            enemy_expansion_plan=None,
             tileIslandBuilder=SimpleNamespace(
                 all_tile_islands=[],
                 tile_islands_by_player={0: []},
@@ -404,6 +411,9 @@ class BotExpansionOpsCrashRegressionTests(unittest.TestCase):
             expansion_small_tile_time_ratio=1.0,
             last_flow_expander=None,
             last_flow_opt_collection=None,
+            contested_city_recapture_plan_options=[],
+            persisted_expansion_options=[],
+            win_condition_analyzer=SimpleNamespace(recapture_lines=[]),
             info=lambda value: None)
 
         with patch.object(BotExpansionOpsModule, 'ArmyFlowExpanderV2', side_effect=fake_expander_ctor), \
@@ -411,8 +421,7 @@ class BotExpansionOpsCrashRegressionTests(unittest.TestCase):
                 patch.object(BotExpansionOpsModule, 'get_tile_army_mapmatrix', return_value=SimpleNamespace(raw=[0] * 64)), \
                 patch.object(BotExpansionOpsModule.BotTimings, 'get_remaining_move_time', return_value=1.0), \
                 patch.object(BotExpansionOpsModule.ExpandUtils, 'get_round_plan_with_expansion', side_effect=get_round_plan_with_expansion), \
-                patch.object(BotExpansionOpsModule.BotExpansionOps, '_should_use_iterative_negative_expand', return_value=False), \
-                patch.object(BotExpansionOpsModule.BotExpansionOps, 'check_launch_against_expansion_plan', side_effect=lambda bot_arg, plan, expansion_negatives: plan):
+                patch.object(BotExpansionOpsModule.BotExpansionOps, '_should_use_iterative_negative_expand', return_value=False):
             plan = BotExpansionOpsModule.BotExpansionOps.build_expansion_plan(
                 bot,
                 timeLimit=0.1,

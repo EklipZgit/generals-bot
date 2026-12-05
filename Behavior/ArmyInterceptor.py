@@ -70,6 +70,7 @@ class ArmyInterceptor(object):
         otherThreatsBlockingTiles: typing.Dict[Tile, ThreatBlockInfo] | None = None,
         opponentTracker: OpponentTracker = None,
         contestableEnemyCities: typing.Iterable[Tile] | None = None,
+        excludedSourceTiles: frozenset[Tile] = frozenset(),
     ) -> ArmyInterception | None:
         threatValues, ignoredThreats = self._prune_threats_to_valuable_threat_info(threats, turnsLeftInCycle)
         if opponentTracker is None:
@@ -80,6 +81,7 @@ class ArmyInterceptor(object):
             return None
 
         interception = ArmyInterception(threatValues, ignoredThreats)
+        interception.excluded_source_tiles = excludedSourceTiles
         interception.distance_from_threat_to_contestable_en_city = self._get_distance_from_threat_to_contestable_enemy_city(
             interception,
             contestableEnemyCities,
@@ -112,6 +114,7 @@ class ArmyInterceptor(object):
                 newIgnored = [t.threat for t in threatValues if t not in altThreatValues]
                 newIgnored.extend(ignoredThreats)
                 interception = ArmyInterception(altThreatValues, newIgnored)
+                interception.excluded_source_tiles = excludedSourceTiles
 
                 interception.common_intercept_chokes = self.get_shared_chokes(interception.threat_values, interception)
 
@@ -168,8 +171,8 @@ class ArmyInterceptor(object):
         so neither engine's selection math is disturbed: the substituted path only replaces the
         option when the collision sim proves it still 'meets the threat the same' - kill preserved
         (enemy army at intercept still <= 0) at identical best/worst-case intercept turns - making
-        the detour captures pure profit. Options stay valued as evaluated, so arbitration is
-        unchanged; only the executed path shape improves.
+        the detour captures pure profit. The option econValue is updated by the raw path-econ
+        delta so cross-system arbitration credits the extra captures.
         """
         for opt in interception.intercept_options.values():
             if opt.intercepting_army_remaining > -6:
@@ -191,8 +194,31 @@ class ArmyInterceptor(object):
             if (reroutedEnemyArmyLeft <= 0
                     and reroutedBestCase == opt.best_case_intercept_moves
                     and reroutedWorstCase == opt.worst_case_intercept_moves):
+                # Tests/test_ArmyInterception.py::ArmyInterceptionTests.test_should_delay_a_move_to_guarantee_intercept:
+                # the rerouted path strictly dominates the original (same kill at the same turns, plus
+                # the detour captures), so it replaces the option outright rather than competing with it -
+                # and the option's econValue must credit the extra captures or the intercept underbids
+                # against expansion/gather plans in cross-system arbitration. Everything else in the value
+                # composition (blocked damage, sparse bonus, -0.06*baseLen, recap-turn structure) is a
+                # function of the threat coverage and path length/timing, which the validation above
+                # guarantees identical, so the honest delta is exactly the difference in raw path capture
+                # econ. Both raw values are computed with identical args so any constant offsets cancel.
+                origRawValueNoRecap = self._get_path_econ_values_for_player(
+                    opt.path,
+                    searchingPlayer=self.map.player_index,
+                    targetPlayer=interception.threats[0].threatPlayer,
+                    turnsLeftInCycle=turnsLeftInCycle,
+                    friendlyRemainingArmy=0 - opt.intercepting_army_remaining)[3]
+                reroutedRawValueNoRecap = self._get_path_econ_values_for_player(
+                    reroutedPath,
+                    searchingPlayer=self.map.player_index,
+                    targetPlayer=interception.threats[0].threatPlayer,
+                    turnsLeftInCycle=turnsLeftInCycle,
+                    friendlyRemainingArmy=0 - reroutedEnemyArmyLeft)[3]
+                opt.econValue += reroutedRawValueNoRecap - origRawValueNoRecap
                 opt.path = reroutedPath
                 opt.intercepting_army_remaining = reroutedEnemyArmyLeft
+                opt.friendly_army_reaching_intercept = reroutedEnemyArmyCollided - reroutedEnemyArmyLeft
                 # the option's tileList/tileSet derive lazily from the path; drop any already-built
                 # caches so they recompute against the rerouted path.
                 opt._tileList = None
@@ -1185,6 +1211,8 @@ class ArmyInterceptor(object):
         bestInterceptTable: dict[int, InterceptionOptionInfo],
     ) -> bool:
         """Evaluate one candidate path and update the best option table."""
+        if path.start.tile in interception.excluded_source_tiles:
+            return True
         debugBadCutoff = max(1, interception.base_threat_army // 10)
         interceptPointDist = interception.threats[0].armyAnalysis.bMap[path.tail.tile]
         """The distance from the threat to the intercept point"""
@@ -1566,6 +1594,8 @@ class ArmyInterceptor(object):
         threatTile = interception.threats[0].path.start.tile
 
         def valueFunc(curTile: Tile, prioObj):
+            if curTile in interception.excluded_source_tiles:
+                return None
             (
                 dist,
                 euclidIntDist,

@@ -6,19 +6,17 @@ general along the WRP route - BEFORE any further all-in gathering across the
 map continues. One tile moves per turn: while a probe can still reach enemy
 fog, the probe IS the move.
 
-Slice-1 implementation notes (deliberately simple, tune later):
-- Route calculation is a committed deep-fog sweep, not the full WRP candidate
-  optimization. The dedicated WRP cache module will replace the targeting
-  internals later without changing this module's interface (find_probe /
-  get_probe_move).
-- No txtmap serialization: detection is a deterministic function of board
-  state plus in-memory committed target, so resume tests re-derive the probe.
+During a winning all-in with a city lead, prefer the cached WRP approach if
+there is no capturable city target. Otherwise use the existing committed fog
+sweep. Probe detection is deterministic from the board; committed probe
+targets are in memory.
 """
 import collections
 import typing
 
 import logbook
 
+import BotModules as BM
 from base.client.tile import Tile
 from Models import Move
 
@@ -345,6 +343,15 @@ def _find_city_target(bot: 'EklipZBot', probe: Tile) -> Tile | None:
     return None
 
 
+def get_cached_hunt_skips(bot: 'EklipZBot', defense_critical_tiles: set[Tile]) -> set[Tile]:
+    """Block reserves, uncertain cities and bystanders before routing the probe."""
+    skip = defense_critical_tiles | {bot.general}
+    skip.update(t for t in bot._map.get_all_tiles()
+                if (t.isCity and (not t.discovered or t.player < 0))
+                or (bot._map.is_tile_enemy(t) and t.player != bot.targetPlayer))
+    return skip
+
+
 def get_probe_move(bot: 'EklipZBot', defense_critical_tiles: typing.Set[Tile]) -> Move | None:
     """The probe move for this turn, or None. While this returns non-None the
     probe IS the move (ECONOMY_README.md probing-army rule): the funnel treats
@@ -364,6 +371,25 @@ def get_probe_move(bot: 'EklipZBot', defense_critical_tiles: typing.Set[Tile]) -
             bot.probe_hunt = None
         return None
 
+    # Tests/test_AllIn.py::AllInTests.test_should_rally_idle_large_army_forward_when_winning_all_in:
+    # discovered capturable enemy cities interrupt the fog sweep while we are
+    # not ahead on cities - the probe marched past the visible enemy city at
+    # (6,18) chasing its committed fog waypoint before this check existed.
+    # The fog commitment then resumes once no capturable city remains.
+    target: Tile | None = _find_city_target(bot, probe)
+
+    # Tests/test_AllIn.py::AllInTests.test_should_probe_inbound_flank_with_out_of_position_army:
+    # Switching from cyclic to a winning army-advantage all-in must not turn a
+    # WRP spear around to chase unrelated nearby fog. Keep the existing source ranking.
+    if (target is None and not bot.is_all_in_losing
+            and (bot.is_all_in_army_advantage
+                 or BM.BotStateQueries.BotStateQueries.is_cyclic_winning_gather_viable(bot))
+            and bot.opponent_tracker.up_on_cities(againstPlayer=bot.targetPlayer)):
+        skip = get_cached_hunt_skips(bot, defense_critical_tiles)
+        move = BM.BotFfaEndgame.get_cached_hunt_move(bot, bot.targetPlayer, skip, source=probe)
+        if move is not None:
+            return move
+
     state = bot.probe_hunt
     if state is None or state.probe_tile_index != probe.tile_index:
         state = ProbeHuntState()
@@ -371,12 +397,6 @@ def get_probe_move(bot: 'EklipZBot', defense_critical_tiles: typing.Set[Tile]) -
         state.target_tile_index = -1
         bot.probe_hunt = state
 
-    # Tests/test_AllIn.py::AllInTests.test_should_rally_idle_large_army_forward_when_winning_all_in:
-    # discovered capturable enemy cities interrupt the fog sweep while we are
-    # not ahead on cities - the probe marched past the visible enemy city at
-    # (6,18) chasing its committed fog waypoint before this check existed.
-    # The fog commitment then resumes once no capturable city remains.
-    target: Tile | None = _find_city_target(bot, probe)
     if target is not None:
         state.target_tile_index = target.tile_index
     if target is None and state.target_tile_index >= 0:

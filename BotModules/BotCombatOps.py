@@ -21,8 +21,10 @@ from BotModules.BotComms import BotComms
 from BotModules.BotGatherOps import BotGatherOps
 from BotModules.BotPathingUtils import BotPathingUtils
 from BotModules.BotRendering import BotRendering
+from Behavior.OffenseAnalyzer import OffenseAnalysisMove, OffenseAnalyzer, OffenseEvasionResult
 from BotModules.BotRepetition import BotRepetition
 from BotModules.BotTimings import BotTimings
+from BotModules import BotProbeHunt
 from Army import Army
 # from ArmyEngine import ArmyEngine
 # from ArmyEngine import ArmySimResult
@@ -72,6 +74,74 @@ class _TradeSideProjection:
 
 
 class BotCombatOps:
+
+    @staticmethod
+    def _screen_quick_kill_for_evasion(
+            bot: EklipZBot,
+            attack: Path,
+            targets: tuple[Tile, ...],
+            target_player: int,
+            target_army: int,
+            effective_cutoff: int,
+            attack_negatives: set[Tile],
+            max_depth: int,
+            additional_increment: float,
+            threat: ThreatObj | None,
+            turns_to_death: int | None,
+            race_cutoff: float,
+            emergence_cutoff: float,
+            fog_army_cutoff: int,
+    ) -> tuple[OffenseEvasionResult | None, Path | None, float]:
+        """Screen a concrete QK before committing it or offering forcing routes."""
+        source = attack.start.tile
+        if not targets or source == bot.general or attack.value <= 0:
+            return None, None, 0.0
+        blockers = OffenseAnalyzer.find_evasion_blockers(
+            bot._map, target_player, source, targets, attack, attack.value, bot.armyTracker.armies.values(),
+        )
+        if not blockers:
+            return None, None, 0.0
+
+        with bot.perf_timer.begin_move_event('Offensive evasion'):
+            analyzer = OffenseAnalyzer(bot._map, bot.board_analysis, bot.armyTracker, bot.opponent_tracker, bot.perf_timer)
+            result = analyzer.analyze_evasion(
+                (source,), blockers, target_player, targets, True,
+                bot.board_analysis.inter_general_distance, bot._map.remainingCycleTurns,
+            )
+            bot.viewInfo.offense_analysis = result.overlay
+            # The WRP sweep reveals positions but its score is not the capture margin.
+            dive = attack if result.allows_dive(attack) else None
+            if dive is None and (safe_targets := tuple(tile for tile in targets if tile in result.friendly_abusable)):
+                skip_tiles = {
+                    tile for tile in bot._map.tiles_by_index
+                    if tile not in result.friendly_abusable and tile != source
+                }
+                dive = SearchUtils.dest_breadth_first_target(
+                    bot._map, safe_targets, max(target_army, 1), 0.005, max_depth,
+                    attack_negatives, bot.general.player, skipTiles=skip_tiles,
+                    ignoreGoalArmy=bot.has_defenseless_modifier, additionalIncrement=additional_increment,
+                )
+            if (dive is not None and dive.length > 0 and dive.start.tile == source
+                    and (dive.value > effective_cutoff or turns_to_death is not None) and result.allows_dive(dive)):
+                chance = BotCombatOps.get_kill_race_chance(
+                    bot, dive, enGenProbabilityCutoff=emergence_cutoff, turnsToDeath=turns_to_death,
+                    cutoffKillArmy=fog_army_cutoff, againstPlayer=target_player, threat=threat,
+                )
+                if turns_to_death is None or chance >= race_cutoff:
+                    return result, dive, chance
+
+        blocker_tiles = '|'.join(f'{army.tile.x},{army.tile.y}' for army in blockers)
+        if result.options:
+            best = max(result.options, key=lambda option: (option.econValue / option.turns, option.econValue))
+            bot.offense_evasion_options.extend(result.options)
+            for army in blockers:
+                bot.offense_evasion_sources_by_blocker.setdefault(army.tile, set()).add(source)
+            bot.viewInfo.add_info_line(
+                f'skipping QK because {blocker_tiles} can int. Found {best.econValue:.1f}v/{best.turns}t ({best.econValue / best.turns:.2f}vt) OA'
+            )
+        else:
+            bot.viewInfo.add_info_line(f'skipping QK because {blocker_tiles} can int. Found no legal OA option')
+        return result, None, 0.0
 
     # Tests/test_AllIn.py::AllInTests.test_should_commit_wrp_hunt_when_enemy_cannot_defend:
     # share the exact fog-defense estimate used by QK with the safe WRP-hunt threshold.
@@ -350,6 +420,20 @@ class BotCombatOps:
                                     bot.viewInfo.add_info_line(f'skipped QK wrpPath (addl {additionalKillDist}) was {wrpPath}')
 
                         killRaceChance = BotCombatOps.get_kill_race_chance(bot, quickKill, enGenProbabilityCutoff=cutoffEmergence + 0.1, turnsToDeath=turnsToDeath, cutoffKillArmy=cutoffKillArmy, againstPlayer=enPlayer, threat=threat)
+                        # Tests/test_OffenseAnalyzer.py::test_should_abuse_loop_against_wait_dive_and_defend
+                        # The reveal sweep trades turns for army. In a race it
+                        # must not discard a faster concrete kill route before
+                        # the same conservative chance evaluator sees it.
+                        if threatIsGeneralKill and killRaceChance < killRaceCutoff and quickKill is not ogQuickKill:
+                            directRaceChance = BotCombatOps.get_kill_race_chance(
+                                bot, ogQuickKill, enGenProbabilityCutoff=cutoffEmergence + 0.1,
+                                turnsToDeath=turnsToDeath, cutoffKillArmy=cutoffKillArmy,
+                                againstPlayer=enPlayer, threat=threat,
+                            )
+                            if directRaceChance >= killRaceCutoff:
+                                quickKill = ogQuickKill
+                                killRaceChance = directRaceChance
+                                additionalKillDist = ogAdditionalKillDist
                         qkRacing = threat is None or not threatIsGeneralKill or killRaceChance >= killRaceCutoff
                         # Draw the evaluated WRP route in light gray underneath the other paths when
                         # we decide not to use it (skipped, or kill race chance too low). When we do
@@ -357,6 +441,22 @@ class BotCombatOps:
                         if wrpPath is not None and (quickKill is not wrpPath or not qkRacing):
                             bot.viewInfo.color_path(PathColorer(wrpPath, *Colors.LIGHT_GRAY, 215, 8, 140), renderOnBottom=True)
                         if qkRacing:
+                            # Tests/test_OffenseAnalyzer.py::test_should_open_evasion_instead_of_diving_through_blocker
+                            # A winning race is still only a forcing threat while a nearby stack can block us.
+                            offense_result, dive, diveChance = BotCombatOps._screen_quick_kill_for_evasion(
+                                bot, ogQuickKill, tuple(altEnGenPositions), enPlayer, targetArmy,
+                                effectiveKillCutoff, set(attackNegTiles), qkDist, addlIncrement, threat,
+                                turnsToDeath, killRaceCutoff, cutoffEmergence + 0.1, cutoffKillArmy,
+                            )
+                            if offense_result is not None:
+                                if dive is None:
+                                    if isCommittedContinuation:
+                                        bot.committed_quick_kill = None
+                                        bot.committed_quick_kill_cutoff = 0
+                                    # Do not reissue this enemy's rejected QK via the fallback kill searches.
+                                    continue
+                                quickKill = dive
+                                killRaceChance = diveChance
                             bot.info(f"QK {quickKill.value} {quickKill.length}t kill race chance {killRaceChance:.3f} > {killRaceCutoff:.2f} with cutoffKillArmy {cutoffKillArmy} in {maxEnDefTurns}t +{additionalKillDist} (turns to death {turnsToDeath}) :^)")
                             bot.viewInfo.color_path(PathColorer(quickKill, 255, 240, 79, 244, 5, 200))
                             move = Move(quickKill.start.tile, quickKill.start.next.tile)
@@ -382,6 +482,8 @@ class BotCombatOps:
                                 bot.committed_quick_kill = quickKill
                                 if not isCommittedContinuation:
                                     bot.committed_quick_kill_cutoff = cutoffKillArmy
+                                if offense_result is not None:
+                                    move = OffenseAnalysisMove(move, offense_result.overlay)
                                 return move, quickKill, killRaceChance
                         elif killRaceChance > kingKillChance:
                             bot.info(f"QK (low chance) {quickKill.value} {quickKill.length}t kill race chance {killRaceChance:.3f} < {killRaceCutoff:.2f} but > kkc {kingKillChance:.2f} (with cutoffKillArmy {cutoffKillArmy} in {maxEnDefTurns}t +{additionalKillDist} (death {turnsToDeath}t) :^(")
@@ -2921,97 +3023,21 @@ class BotCombatOps:
 
     @staticmethod
     def try_get_cyclic_all_in_move(bot: EklipZBot, defenseCriticalTileSet: typing.Set[Tile]) -> Move | None:
-        winningEc = bot.opponent_tracker.winning_on_economy(byRatio=1.15)
-        winningTile = bot.opponent_tracker.winning_on_tiles(byRatio=1.1)
-        winningArmy = bot.opponent_tracker.winning_on_army(byRatio=1.45)
-        staySafe = True
-        if BotTargeting.is_ffa_situation(bot) and not BotTimings.is_player_aggressive(bot, bot.targetPlayer, turnPeriod=75):
-            staySafe = False
+        """Use the cached general hunt instead of an uncommitted cyclic PCST gather."""
+        if not (bot.is_all_in_losing or BotStateQueries.is_cyclic_winning_gather_viable(bot)):
+            return None
+        if not BotProbeHunt.is_enemy_general_unknown(bot):
+            return None
 
-        reason = ''
-        if bot.is_all_in_losing:
-            reason = 'lose '
-            staySafe = False
-
-        if bot.is_winning_gather_cyclic or (winningEc and winningTile and winningArmy and bot.targetPlayer != -1) or bot.is_all_in_losing:
-            remainingTurns = max(5, bot.timings.get_turns_left_in_cycle(bot._map.turn) - 5)
-            negatives = defenseCriticalTileSet.copy()
-            negatives.update(bot.cities_gathered_this_cycle)
-
-            if not bot.is_all_in_losing:
-                reason = 'win '
-                cycleTurns = bot.timings.get_turns_left_in_cycle(bot._map.turn)
-                if cycleTurns > 30:
-                    bot.is_winning_gather_cyclic = True
-                negatives.update(cd.tile for cd in BotTargeting.get_contested_targets(bot, shortTermContestCutoff=50, longTermContestCutoff=100, numToInclude=5, excludeGeneral=True))
-
-                for city in bot.player.cities:
-                    if not bot.territories.is_tile_in_friendly_territory(city):
-                        negatives.add(city)
-
-            enAttackPath: Path | None = None
-            if remainingTurns > 0:
-                targets = BotTargeting.get_target_player_possible_general_location_tiles_sorted(bot, elimNearbyRange=4)[0:4]
-                for target in targets:
-                    bot.viewInfo.add_targeted_tile(target, TargetStyle.RED)
-
-                if not bot.is_all_in_losing:
-                    for city in bot.targetPlayerObj.cities:
-                        bot.viewInfo.add_targeted_tile(city, TargetStyle.ORANGE)
-
-                    targets.extend(bot.targetPlayerObj.cities)
-                    enAttackPath = bot.enemy_attack_path
-                    if enAttackPath is not None:
-                        enTiles = []
-                        for tile in enAttackPath.tileList:
-                            if bot._map.is_tile_enemy(tile) or not tile.visible:
-                                enTiles.append(tile)
-
-                        if len(enTiles) > 5 and len(enTiles) > bot.shortest_path_to_target_player.length // 2:
-                            reason = f'{reason}EnAttk '
-                            for t in enTiles:
-                                if bot.distance_from_general(t) < bot.shortest_path_to_target_player.length // 2:
-                                    targets.append(t)
-                            remainingTurns = remainingTurns % 25
-                        else:
-                            enAttackPath = None
-
-                with bot.perf_timer.begin_move_event(f'{reason}gather cyclic {remainingTurns}'):
-                    move_closest_value_func = None
-                    if enAttackPath is not None:
-                        analysis = ArmyAnalyzer.build_from_path(bot._map, enAttackPath)
-                        fakeThreat = ThreatObj(enAttackPath.length, 1, enAttackPath, ThreatType.Vision, armyAnalysis=analysis)
-                        move_closest_value_func = BotDefense.get_defense_tree_move_prio_func(bot, fakeThreat)
-
-                    # Tests/test_AllIn.py::test_should_keep_timed_all_in_over_far_gathers
-                    # Route the timed attack mass through the safe avenue (enemy
-                    # attack path) into enemy land and never through undiscovered
-                    # predicted cities — same constraint as the all-in launch gather.
-                    gcp = Gather.gather_approximate_turns_to_tiles(
-                        bot._map,
-                        targets,
-                        remainingTurns,
-                        bot.player.index,
-                        gatherMatrix=BotGatherOps.get_gather_tiebreak_matrix(bot, ),
-                        negativeTiles=negatives,
-                        skipTiles=BotCombatOps._get_all_in_attack_route_skips(bot, targets),
-                        prioritizeCaptureHighArmyTiles=not bot.is_all_in_losing,
-                        useTrueValueGathered=True,
-                        includeGatherPriorityAsEconValues=False,
-                        timeLimit=min(0.05, BotTimings.get_remaining_move_time(bot, ))
-                    )
-
-                    if gcp is not None:
-                        if move_closest_value_func is not None:
-                            # Legacy value_func only reorders leaves inside the fixed gather forest;
-                            # it does not change gather-plan membership or economic valuation.
-                            gcp.value_func = move_closest_value_func
-                        move = gcp.get_first_move()
-                        bot.gatherNodes = gcp.root_nodes
-                        bot.info(f'pcst {reason}gath cyc {remainingTurns} {move} @ {BotStateQueries.str_tiles(bot, targets)} neg {BotStateQueries.str_tiles(bot, negatives)}')
-                        return move
-
-        return None
-
+        # Tests/test_AllIn.py::AllInTests.test_should_dive_with_wrp_instead_of_cyclic_pcst:
+        # Send an existing out-of-position spear into the cached sweep instead of
+        # pulling it toward a newly solved gather root. Keep the general and reserves out of the route.
+        if not bot.is_all_in_losing and bot.timings.get_turns_left_in_cycle(bot._map.turn) > 30:
+            bot.is_winning_gather_cyclic = True
+        probe = BotProbeHunt.find_probe(bot, defenseCriticalTileSet)
+        if probe is None:
+            return None
+        skip = BotProbeHunt.get_cached_hunt_skips(bot, defenseCriticalTileSet)
+        return BM.BotFfaEndgame.get_cached_hunt_move(bot, bot.targetPlayer, skip, source=probe)
 
 BM.BotCombatOps = BotCombatOps

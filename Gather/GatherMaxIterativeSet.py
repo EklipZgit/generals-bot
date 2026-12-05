@@ -2306,7 +2306,16 @@ def gather_max_set_iterative_plan(
             # bfs
             if realDist > 0:
                 # prioVal = 10000 + negGatheredSum / realDist + 0.01 * (realDist * realDist)
-                prioVal = realDist + negGatheredSum / realDist
+                # Tests/test_Gather.py::GatherTests.test_should_not_gather_8_0_across_five_1s_over_16_1:
+                # weight collected value 1:1 against hops instead of diluting it by realDist.
+                # Economically a hop costs one turn and each army collected pays one turn back,
+                # so a hop that collects 1 army is free and a hop that collects nothing costs 1.
+                # The old density term (negGatheredSum / realDist) capped the discount at ~1 per
+                # tile, so expansion was effectively raw hop-count dominated and tiles were
+                # always claimed by their shortest-hop route even when that route crossed
+                # worthless 1s - the dense route could never outrank it and first-pop claiming
+                # then locked the tile into the worthless branch for good.
+                prioVal = realDist + negGatheredSum
 
             prioObj = (
                 prioVal,

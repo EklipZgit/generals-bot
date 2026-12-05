@@ -24,7 +24,6 @@ from Models import GatherTreeNode
 from Directives import Timings
 from Path import Path
 from StrategyModels import CycleStatsData
-from Territory import TerritoryClassifier
 from base.client.map import Tile, MapBase
 
 
@@ -72,6 +71,19 @@ class PlayerGeneralPredictionTarget:
     radius_reduction: int = -12
 
 
+@dataclass(slots=True, frozen=True)
+class OffenseAnalysisOverlay:
+    """Collective ownership and the army seeds from one offensive search."""
+
+    team_by_tile: MapMatrixInterface[int]
+    contested_tiles: frozenset[Tile]
+    friendly_team: int
+    friendly_player: int
+    target_player: int
+    friendly_sources: tuple[Tile, ...]
+    enemy_sources: tuple[Tile, ...]
+
+
 class PathColorer(object):
     def __init__(self, path, r, g, b, alpha=255, alphaDecreaseRate=10, alphaMinimum=100):
         self.path = path
@@ -97,7 +109,8 @@ class ViewInfo(object):
         self.currentPath: Path | None = None
         self.gatherNodes: typing.List[GatherTreeNode] | None = None
         self.redGatherNodes: typing.List[GatherTreeNode] | None = None
-        self.territories: TerritoryClassifier | None = None
+        self.offense_analysis: OffenseAnalysisOverlay | None = None
+        self.render_intergeneral_analysis_chokes: bool = False
         self.perfEvents: typing.List[str] = []
         self.allIn: bool = False
         self.timings: Timings | None = None
@@ -191,7 +204,7 @@ class ViewInfo(object):
         self.perfEvents = []
         self.paths = deque()
         self.redGatherNodes: typing.List[GatherTreeNode] | None = None
-        self.territories: TerritoryClassifier | None = None
+        self.offense_analysis: OffenseAnalysisOverlay | None = None
         self.allIn: bool = False
         self.timings: Timings | None = None
         self.allInCounter: int = 0

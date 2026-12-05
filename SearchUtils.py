@@ -2970,6 +2970,12 @@ def breadth_first_dynamic_max_per_tile_per_distance_global_visited(
     fromTileLookup: MapMatrixInterface[typing.Tuple[typing.Any, Tile]] = MapMatrix(map, None)
     # fromTileLookup: typing.Dict[int, typing.Tuple[typing.Any, Tile]] = {}
 
+    # Tests/test_Gather.py::GatherTests.test_should_not_gather_8_0_across_five_1s_over_16_1:
+    # best endpoint value tuple along each tile's own claimed branch ancestry, used for the
+    # marginal dominance test below. Since first-pop claiming gives every tile exactly one
+    # parent, a tile's branch lineage is fixed at claim time.
+    branchMaxLookup: MapMatrixInterface[typing.Any] = MapMatrix(map, None)
+
     maxValuesDict = {}
 
     # maxValuesTMP: typing.Dict[Tile, typing.Dict[int, typing.Any]] = {}
@@ -3057,12 +3063,26 @@ def breadth_first_dynamic_max_per_tile_per_distance_global_visited(
 
         newValue = valueFunc(current, prioVals)
 
+        parentBranchMax = None
+        if parent is not None:
+            parentBranchMax = branchMaxLookup.raw[parent.tile_index]
+
+        branchMax = parentBranchMax
         if newValue:
-            maxMinusOne = None
-            maxMinusOneStuff = maxDict.get(dist-1, None)
-            if maxMinusOneStuff:
-                maxMinusOne, _, __ = maxMinusOneStuff
-            if maxMinusOne is None or maxMinusOne < newValue:
+            # Tests/test_Gather.py::GatherTests.test_should_not_gather_8_0_across_five_1s_over_16_1:
+            # emit an endpoint when it adds value beyond what its OWN branch ancestry already
+            # captured - not when it beats the best endpoint at exactly dist-1 from the same
+            # start tile. The old dist-1 total-value dominance filter had two symmetric failure
+            # modes in branching trees: dense valuable regions suppressed genuinely valuable
+            # marginal extensions (a +0.37 leaf can never out-total trunk-fed endpoints one dist
+            # shorter, because path totals include the shared trunk), while sparse chains
+            # through worthless tiles faced no competition at all at their far distances (the
+            # intermediate 1s are never valid endpoints, so maxDict[dist-1] was empty) and any
+            # positive garbage passed. Comparing against the branch's own ancestry cancels the
+            # shared trunk: only the marginal contribution of the extension is tested.
+            if parentBranchMax is None or parentBranchMax < newValue:
+                if branchMax is None or newValue > branchMax:
+                    branchMax = newValue
                 val = None
                 valStuff = maxDict.get(dist, None)
                 if valStuff:
@@ -3078,6 +3098,8 @@ def breadth_first_dynamic_max_per_tile_per_distance_global_visited(
                         logbook.info(
                             f"+Tile {str(current)} from {parentString} at dist {dist} is new max value: {valuePrinter(newValue)}")
                     maxDict[dist] = newValue, prioVals, current
+
+        branchMaxLookup.raw[current.tile_index] = branchMax
 
         if dist > depthEvaluated:
             depthEvaluated = dist

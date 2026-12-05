@@ -615,9 +615,8 @@ class BotTargeting:
         if bot.ffa_exclusive_target_lock != -1 and not bot._map.players[bot.ffa_exclusive_target_lock].dead:
             return bot.ffa_exclusive_target_lock
 
-        # NOTE: capturing an enemy's city charges their aggression_factor +150 at the capture
-        # event (BotEventHandlers.handle_tile_captures), so the natural attackability/lock/scoring
-        # machinery below already handles retaliation targeting - no special-case target override.
+        # Capturing enemy land raises its owner's aggression factor in BotEventHandlers,
+        # so the usual attackability/lock/scoring machinery accounts for retaliation.
         ffaUnattackablePlayers = BotStateQueries.get_ffa_unattackable_players(bot)
 
         allAfk = len(BotTargeting.get_afk_players(bot)) >= bot._map.remainingPlayers - 1 - len(bot._map.teammates)
@@ -632,6 +631,20 @@ class BotTargeting:
         starAvg = starSum * 1.0 / len(bot._map.players)
         bot.playerTargetScores = [0 for i in range(len(bot._map.players))]
         generalPlayer = bot._map.players[bot.general.player]
+        # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_not_keep_targeting_bigger_player_when_smaller_player_aggressive:
+        # Relative search size matters only where the player's fog land and general evidence overlap.
+        # Count the hunt's unclustered, positive-evidence candidates in one board pass, without sorting
+        # or distance maps. Do not treat absent evidence or a fallback guess as certainty.
+        isFfa = FfaGeneralPlacement.is_original_ffa(bot._map)
+        likelyGeneralCounts = [0] * len(bot._map.players)
+        if isFfa:
+            for tile in bot._map.pathable_tiles:
+                owner = tile.player
+                if owner < 0 or owner == generalPlayer.index or tile.discovered or tile.isObstacle:
+                    continue
+                if (bot.armyTracker.valid_general_positions_by_player[owner].raw[tile.tile_index]
+                        and bot.armyTracker.emergenceLocationMap[owner].raw[tile.tile_index] > 0):
+                    likelyGeneralCounts[owner] += 1
 
         # Tests/test_FFA.py::FFATests.test_TargetBorderingPlayerOverRemoteFogPlayer:
         # territorial proximity must dominate target choice. An enemy whose land
@@ -734,11 +747,12 @@ class BotTargeting:
             if bot.targetPlayer != -1 and bot._map.players[bot.targetPlayer].aggression_factor < 40:
                 alreadyTargetingBonus = 10
 
-            curScore += player.aggression_factor
             if player.index == bot.targetPlayer:
                 curScore += alreadyTargetingBonus
 
-            curScore += player.aggression_factor
+            # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_not_keep_targeting_bigger_player_when_smaller_player_aggressive:
+            # In FFA, sustained attacks must outweigh the incumbent's stickiness and land-value bonuses.
+            curScore += player.aggression_factor * (4 if isFfa else 2)
 
             if generalPlayer.standingArmy > player.standingArmy * 0.75:
                 curScore += player.cityCount * 30
@@ -767,6 +781,12 @@ class BotTargeting:
 
             if player.index != bot.targetPlayer and not bot._map.is_2v2:
                 curScore = curScore * 0.9
+
+            if isFfa and enGen is None:
+                likelyGeneralCount = likelyGeneralCounts[player.index]
+                if likelyGeneralCount > 0:
+                    # Keep inferred confidence below the existing +100 for a known general.
+                    curScore += 40.0 / math.sqrt(likelyGeneralCount)
 
             # Tests/test_FFA.py::FFATests.test_TargetBorderingPlayerOverRemoteFogPlayer:
             # a player pressing directly against our land - especially near our

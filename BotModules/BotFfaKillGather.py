@@ -1110,20 +1110,21 @@ def _route_for_hypotheses(
         # Mismatched completed job: fall through and submit for THIS key.
 
     if bot.run_background_work_synchronously:
-        cloned = _build_restricted_map(game_map, player_index, enemy_index)
-        path = WatchmanRouteUtils.get_watchman_path(
-            cloned, cloned.tiles_by_index[launch_tile.tile_index],
-            [cloned.tiles_by_index[h.tile_index] for h in hypotheses],
-            timeLimit=time_limit, initialArmy=initial_army)
-        if path is None:
-            # Failure is intentionally NOT cached - a timed-out WRP is retried.
-            return None
-        indexes = [t.tile_index for t in path.tileList]
-        tiles = [game_map.tiles_by_index[i] for i in indexes]
-        if not _route_has_no_third_party(game_map, player_index, enemy_index, tiles):
-            return None
-        cache.route_cache[cache_key] = indexes
-        return tiles
+        with bot.perf_timer.begin_move_event('FFA kill-gather WRP (sync)'):
+            cloned = _build_restricted_map(game_map, player_index, enemy_index)
+            path = WatchmanRouteUtils.get_watchman_path(
+                cloned, cloned.tiles_by_index[launch_tile.tile_index],
+                [cloned.tiles_by_index[h.tile_index] for h in hypotheses],
+                timeLimit=time_limit, initialArmy=initial_army)
+            if path is None:
+                # Failure is intentionally NOT cached - a timed-out WRP is retried.
+                return None
+            indexes = [t.tile_index for t in path.tileList]
+            tiles = [game_map.tiles_by_index[i] for i in indexes]
+            if not _route_has_no_third_party(game_map, player_index, enemy_index, tiles):
+                return None
+            cache.route_cache[cache_key] = indexes
+            return tiles
 
     if cache.wrp_worker is None:
         cache.wrp_worker = WrpWorkerProcess()

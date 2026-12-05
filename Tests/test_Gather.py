@@ -781,7 +781,6 @@ b1   b1   b1   b1   b1   b1   bG1
 
         self.skipTest("TODO add asserts for should_not_pull_tiles_from_enemy_territory")
 
-# 11f 14p 6s
     def test_should_pull_from_backwards_tiles_first(self):
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
         mapFile = 'GameContinuationEntries/should_pull_from_backwards_tiles_first___ocPjZe5c----1--100.txtmap'
@@ -1124,3 +1123,112 @@ b1   b1   b1   b1   b1   b1   bG1
         self.assertTrue(
             reachedMainGatherPath or alreadyExpandingFromMainPath,
             f'the consolidated branch army should reach the 14,8 main gather path or already be expanding through 13,8/14,7/13,7 (14,8 army was {playerMap.At(14, 8).army})')
+
+    def test_should_gather_15_0_instead_of_expandable_18_1(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_gather_15_0_instead_of_expandable_18_1___UD-FswSiV---1--115.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_gather_15_0_instead_of_expandable_18_1___UD-FswSiV---1--115.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 115, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=115)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 115
+        simHost.queue_player_moves_str(0, '7,17->6,17->5,17->4,17  13,17->13,16  14,17->14,16->13,16->12,16->11,16->10,16->9,16->8,16->8,15->7,15->6,15->5,15->4,15->4,14->4,13->4,12->4,11->4,10->4,9->5,9->5,8->5,7')  # replay moves: Brunzyyyyy
+        # simHost.queue_player_moves_str(general.player, '17,1->17,2  18,1->17,1->17,2->16,2  15,1->16,1  15,0->15,1->16,1->16,2  13,5->13,6->14,6  16,2->16,3->15,3->15,4->15,5->16,5->17,5->18,5->18,6->19,6->19,7->19,8->19,9->19,10->19,11->19,12')  # replay line for Human.exe
+        # proof: after the live t115 trunk move, pull the backward 15,0 chain before it is
+        # orphaned behind 15,1/16,1, then use expandable border 2s for expansion.
+        # simHost.queue_player_moves_str(general.player, '17,1->17,2  15,0->15,1->16,1  18,1->19,1')
+        # Force only the already-selected live initial move; turn 116+ must come from the bot.
+        simHost.queue_player_moves_str(general.player, '17,1->17,2')
+        # Spec: the exact leaf order does not matter (18,1 through 18,2 first is fine), but no
+        # move may land on a friendly tile already drained to 1, and no move may repeat -
+        # the gather must walk each chain tile exactly once, tail-first, or leave it alone.
+        simHost.include_assert_no_low_value_gather_crossings()
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=6)
+        self.assertNoFriendliesKilled(map, general)
+
+        seenMoves = set()
+        for pastMove in simHost.sim.players[general.player].move_history:
+            if pastMove is None:
+                continue
+            moveKey = (pastMove.source.x, pastMove.source.y, pastMove.dest.x, pastMove.dest.y)
+            self.assertNotIn(moveKey, seenMoves, f'duplicate gather move {moveKey}')
+            seenMoves.add(moveKey)
+
+    def test_should_not_gather_8_0_across_five_1s_over_16_1(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_gather_8_0_across_five_1s_over_16_1___PJzXU8rXo---1--127.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_gather_8_0_across_five_1s_over_16_1___PJzXU8rXo---1--127.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 127, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=127)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 127
+        simHost.queue_player_moves_str(0, '6,9->6,8->7,8->8,8->8,7->8,6->8,5->9,5->10,5->10,4->10,3->10,2->11,2  none  5,3->5,2  3,3->4,3->4,4  5,12->6,12  5,11->5,10  0,9->0,8  0,11->0,12  none  none  none  0,12->0,11->1,11')  # replay moves: zzd_bot release
+        # simHost.queue_player_moves_str(general.player, '8,0->8,1->8,2->9,2->10,2->11,2  16,1->16,2  14,3->14,4->13,4->12,4  10,6->9,6  12,4->12,3->12,2->11,2  9,6->9,5  11,2->10,2  14,3->14,2->13,2->12,2->11,2->10,2->10,3->10,4->10,5  12,9->12,10  12,7->11,7')  # replay line for Human.exe
+        # proof: the expansion plan itself already wanted 16,1->16,2 (0.97v/1t) on turn 127;
+        # dragging the 8,0 2-army across five friendly 1s collects 1 army in 5 turns while
+        # 16,1 captures/consolidates in one. The gather must never prefer the 0.24-value/8-turn
+        # chain through drained 1s.
+        # simHost.queue_player_moves_str(general.player, '16,1->16,2')
+        simHost.set_move_assertions([
+            (map.At(16, 1), map.At(16, 2)),
+        ])
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=1)
+        self.assertNoFriendliesKilled(map, general)
+
+    def test_should_gather_14_17_not_17_15(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_gather_14_17_not_17_15___aElFz2-e2---1--116.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_gather_14_17_not_17_15___aElFz2-e2---1--116.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 116, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=116)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 116
+        simHost.queue_player_moves_str(0, '5,5->5,4->5,3  2,4->2,3  4,2->4,3  5,2->5,3  3,2->3,3  6,4->6,3  6,2->6,3  7,2->7,3  11,2->11,3  0,3->1,3->2,3->3,3->4,3->5,3->6,3->7,3->8,3->9,3->10,3->11,3->11,4->11,3->11,2->10,2')  # replay moves: zzd_bot release
+        # simHost.queue_player_moves_str(general.player, '16,16->16,15  17,15->16,15->15,15->14,15->13,15  15,16->14,16->13,16->13,15  7,9->7,10  13,14->13,13->14,13->14,12->14,11->13,11->12,11->11,11,11,12  12,12->11,12->10,12->9,12->8,12->7,12->6,12->6,11->5,11')  # replay line for Human.exe
+        # Spec: 14,17 is cornered by mountains at 13,17/15,17 - its only exit is 14,16.
+        # Gathering/expanding through 14,16 without collecting 14,17 first orphans it behind
+        # a drained 1 (ECONOMY_README must-gather-together). And 17,15 borders neutral 17,16,
+        # so it is expansion capital that must not be gathered. Over the next 8 moves the bot
+        # must collect 14,17 and must never move army off 17,15 into the gather.
+        movesSeen = []
+
+        def observe_moves():
+            move = simHost.sim.moves[general.player]
+            if move is not None:
+                movesSeen.append((simHost.sim.turn, move.source.x, move.source.y, move.dest.x, move.dest.y))
+
+        simHost.run_between_turns(observe_moves)
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=8)
+        self.assertNoFriendliesKilled(map, general)
+
+        gathered1417 = any(sx == 14 and sy == 17 for _, sx, sy, _, _ in movesSeen)
+        self.assertTrue(gathered1417, f'14,17 should have been gathered within 8 turns; moves were {movesSeen}')
+        movedOff1715 = any(sx == 17 and sy == 15 for _, sx, sy, _, _ in movesSeen)
+        self.assertFalse(movedOff1715, f'17,15 is expansion capital bordering neutral 17,16 and must not be gathered; moves were {movesSeen}')
+
+
+# 11f 14p 6s
+# 14f 25p 4s pre max-set generation fixes
+# 15f 24p 4s after max-set generation dominance/prio fixes
+# 19f 17p 7ig 26-12-04 after max-set generation dominance/prio fixes

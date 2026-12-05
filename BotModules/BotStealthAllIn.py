@@ -693,16 +693,19 @@ class BotStealthAllIn:
             if bot.armyTracker is not None
             else [])
         if bot.run_background_work_synchronously:
-            cloned_map = BotStealthAllIn._clone_map_for_wrp(bot)
-            return BotStealthAllIn._start_wrp_job_on_clone(
-                bot,
-                cloned_map,
-                start_tile.tile_index,
-                target_tile_indexes,
-                initial_army,
-                generation,
-                1.0,
-                target_weights)
+            # Tests/test_AllIn.py::AllInTests.test_should_dive_with_wrp_instead_of_cyclic_pcst:
+            # Include the map clone and inline search in the turn breakdown.
+            with bot.perf_timer.begin_move_event('Stealth WRP (sync)'):
+                cloned_map = BotStealthAllIn._clone_map_for_wrp(bot)
+                return BotStealthAllIn._start_wrp_job_on_clone(
+                    bot,
+                    cloned_map,
+                    start_tile.tile_index,
+                    target_tile_indexes,
+                    initial_army,
+                    generation,
+                    1.0,
+                    target_weights)
 
         pickle_start = time.perf_counter()
         map_payload = pickle.dumps(bot._map, protocol=pickle.HIGHEST_PROTOCOL)
@@ -1390,7 +1393,7 @@ class BotStealthAllIn:
             and not BotStealthAllIn._is_owned_by_bot(bot, last_route_move.dest)
             and BotRepetition.dropped_move(bot)
         ):
-            logbook.info(
+            bot.viewInfo.add_info_line(
                 f"STEALTH_ALLIN_ROUTE_MOVE turn={bot._map.turn} "
                 f"move={last_route_move} remaining={route.length} replay=True")
             return last_route_move
@@ -1549,7 +1552,7 @@ class BotStealthAllIn:
         route.remove_start()
         bot.curPath = None
         bot.curPathPrio = -1
-        logbook.info(
+        bot.viewInfo.add_info_line(
             f"STEALTH_ALLIN_ROUTE_MOVE turn={bot._map.turn} "
             f"move={next_move} remaining={route.length} replay=False")
         return next_move

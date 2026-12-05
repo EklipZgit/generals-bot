@@ -1,0 +1,59 @@
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+b1   M    b2        M    M              M                                  M    M
+b1   b2   b2   b2   b1   M         M                   M
+b1   b2   M         b1   b1   M    M                                  M                   M
+b1   b2   b2   M    b1   b2        M                                  M         M
+b1   b2   M    M    b7   M    C48  M    M    M    M         M
+bG20 b7   b3   b2   b2   C42  M    M    M    M                                  M
+b2   M    b2   b2   C45                 M    M         M              M    M         M
+b2   M    b2   b2   M    M    C49  C49  a1        M              a1                       M
+b2   b2   b2   b2   b2   b2   a2   a2   a1   a1   a1   a1   a1   a1   M                   M
+b2   b3   b2   b3   C48  b2   a2   a2   C45  M    a1   a1   M    a2   a1   M    M         M
+b2   M    b2   b2   b2   b2   a2   a2   a3   a2   a2   a1   a2   a2   a1   M         M
+M    M    b2   b2   b2   b2   a2   a2   a2   a2   a2   a2   a2   a1   a1   M              M
+     b1   b2   a2   a2   a2   a2   a2   a2   a2   a2   a2   a2   a2
+M    b1   C48  a2   a2   M    a2   a2   M                                  M
+               a1   a1   a7   a2   a2   aG13 M    M         C48       M         M
+M              M    C42  M    a3   a3   M
+M         M         M         a2   a2                                      M         M
+          M              M    M    M                                  M    M         M    M
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+turn=160
+player_index=1
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=0
+mode=1v1
+aUsername=wsedxbvtioun
+aStars=36
+aScore=120
+aTiles=59
+aStandingArmy=61
+aCityCount=1
+aGeneral=8,14
+aDead=False
+aLeftGame=False
+aLeftGameTurn=-1
+aAggressionFactor=157
+aDelta25Tiles=11
+aDelta25Score=30
+aCityGainedTurn=0
+aCityLostTurn=0
+aLastSeenMoveTurn=149
+aKnowsKingLocation=False
+bUsername=Human.exe
+bStars=27
+bScore=126
+bTiles=53
+bStandingArmy=73
+bCityCount=1
+bGeneral=0,5
+bDead=False
+bLeftGame=False
+bLeftGameTurn=-1
+bAggressionFactor=20
+bDelta25Tiles=6
+bDelta25Score=31
+bCityGainedTurn=0
+bCityLostTurn=0
+bLastSeenMoveTurn=160
+bKnowsKingLocation=False

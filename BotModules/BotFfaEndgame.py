@@ -62,7 +62,7 @@ class _EndgameEnemy:
     economy: int
     standing_army: int
     general_distance: float
-    aggression_factor: int
+    aggression_factor: float
 
 
 @dataclass(slots=True)
@@ -464,6 +464,30 @@ def update_policy(bot: EklipZBot, evaluateCityPriority: bool = True) -> None:
         target = latchedRetaliation
         reason = 'retaliation_latched'
         newRetaliation = latchedRetaliation
+        # Tests/test_FFA.py::FFATests.test_should_not_abandon_general_defense_for_ffa_endgame_attack:
+        # the latch must not stay glued to a petty aggressor while another enemy is actively
+        # killing us - in the 6CJki3e__P t322 repro the latch held red (aggro 125) while purple
+        # marched a visible 140-stack onto our general (aggro 1123 after the proximity charge).
+        # Re-latch to a serious aggressor whose factor beats the latched target's by a 2x margin;
+        # comparable aggression keeps the latch (no thrashing on noise).
+        latchedEnemy = None
+        for enemy in ctx.enemies:
+            if enemy.player_index == latchedRetaliation:
+                latchedEnemy = enemy
+                break
+        if latchedEnemy is not None:
+            challengers = [
+                e for e in ctx.enemies
+                if e.player_index != latchedRetaliation
+                and _is_serious_aggressor(bot, e.player_index)
+                and e.aggression_factor > latchedEnemy.aggression_factor * 2]
+            if len(challengers) > 0:
+                worst = max(
+                    challengers,
+                    key=lambda e: (e.aggression_factor, -e.economy, -e.general_distance, -e.player_index))
+                target = worst.player_index
+                reason = 'retaliation_relatched'
+                newRetaliation = worst.player_index
     elif ctx is None:
         mode = FfaEndgameMode.INACTIVE
         target = -1
@@ -922,7 +946,9 @@ def _commit_forward_path(
         skip: typing.Set[Tile],
         target: int,
         targetRefs: typing.List[Tile],
-        scoutSet: typing.Set[Tile]) -> typing.Tuple[Move, typing.List[Tile]] | None:
+        scoutSet: typing.Set[Tile],
+        *,
+        source: Tile | None = None) -> typing.Tuple[Move, typing.List[Tile]] | None:
     """Builds and returns the best survivable forward move toward the target frontier.
 
     Considers the top own stacks by army including the general, keeps only routes that reach a
@@ -934,6 +960,8 @@ def _commit_forward_path(
     Never writes bot.curPath — a committed Path replays stale tiles after fog reveals
     invalidate the hunt target, so each turn re-plans from the fresh board instead.
     Returns the move plus the full route for caller diagnostics.
+    `source`, when given, restricts route origins to that single tile (the cyclic all-in's
+    chosen probe) and rejects it outright when it is not a viable candidate or is the general.
     """
     map_ = bot._map
     ourPlayer = bot.general.player
@@ -958,9 +986,14 @@ def _commit_forward_path(
                        and general.army >= 2 and general.isPathable and not general.isObstacle
                        and general not in skip and distMap[general] < 1000
                        and len(general.movable) > 0)
-    sources = [t for t in candidates if not t.isGeneral][:4]
-    if generalCanSpare and general not in sources:
-        sources.append(general)
+    if source is not None:
+        if source not in candidates or source.isGeneral:
+            return None
+        sources = [source]
+    else:
+        sources = [t for t in candidates if not t.isGeneral][:4]
+        if generalCanSpare and general not in sources:
+            sources.append(general)
     # Tests/test_FFA.py::FFATests.test_should_ffa_all_in_throw_big_stack_at_predicted_gen_fast:
     # a huge stack parked beside the predicted enemy general must dive immediately instead of
     # being outscored by a distant caravan whose route only wins because it absorbs that very
@@ -1014,9 +1047,10 @@ def _commit_forward_path(
     if bestRoute is None:
         return None
     move = Move(bestRoute[0], bestRoute[1])
-    bot.viewInfo.add_info_line(
-        f'FFA_ENDGAME_ADVANCE turn={map_.turn} source={bestRoute[0]} frontier={bestRoute[-1]} '
-        f'pathLen={len(bestRoute)} projectedArmy={bestArmy} needed={bestNeeded} scout={bestScout}')
+    if source is None:
+        bot.viewInfo.add_info_line(
+            f'FFA_ENDGAME_ADVANCE turn={map_.turn} source={bestRoute[0]} frontier={bestRoute[-1]} '
+            f'pathLen={len(bestRoute)} projectedArmy={bestArmy} needed={bestNeeded} scout={bestScout}')
     return move, bestRoute
 
 
@@ -1109,6 +1143,82 @@ def _collect_unchecked_sweep_candidates(
     return unchecked
 
 
+def _get_flank_hunt_roots(
+        bot: EklipZBot, target: int, huntRoute: list[Tile], skip: set[Tile]) -> list[Tile]:
+    """Choose cached reveal waypoints nearest the dangerous inbound fog exit."""
+    flank = bot.sketchiest_potential_inbound_flank_path
+    if flank is None or target < 0 or target >= len(bot.alt_en_gen_positions):
+        return []
+    fogExit = next((tile for tile in reversed(flank.tileList) if not tile.visible), None)
+    if fogExit is None:
+        return []
+    # Tests/test_AllIn.py::AllInTests.test_should_probe_inbound_flank_with_out_of_position_army:
+    # The flank picks where to join the sweep; it is not a new WRP reveal target.
+    candidates = {tile for tile in bot.alt_en_gen_positions[target]
+                  if not tile.discovered and not tile.isMountain and not tile.isUndiscoveredObstacle}
+    if not candidates:
+        return []
+    # Distances from the inbound exit describe geography, not which army can use a route.
+    flankDistances = SearchUtils.build_distance_map_matrix_with_skip(bot._map, [fogExit])
+    waypoints: dict[Tile, int] = {}
+    for tile in huntRoute:
+        if tile in waypoints or tile in skip or tile.isObstacle or flankDistances[tile] >= 1000:
+            continue
+        if tile in candidates or any(adj in candidates for adj in tile.adjacents):
+            waypoints[tile] = flankDistances[tile]
+    if not waypoints:
+        return []
+    closestDist = min(waypoints.values())
+    return [tile for tile, dist in waypoints.items() if dist <= closestDist + 2]
+
+
+def get_cached_hunt_move(
+        bot: EklipZBot,
+        target: int,
+        skip: typing.Set[Tile],
+        *,
+        source: Tile | None = None) -> Move | None:
+    """Advance toward the leading unrevealed section of the shared WRP sweep."""
+    huntRoute = BM.BotWrpHuntRoute.get_hunt_route(bot)
+    if huntRoute is None or bot.wrp_hunt_route is None or bot.wrp_hunt_route.target_player != target:
+        return None
+    unrevealedRouteTiles = [tile for tile in huntRoute if not tile.discovered and tile not in skip]
+    # Tests/test_GeneralHunting.py::GeneralPredictionTests.test_should_wrp_sweep_efficiently_when_hunting_general:
+    # root ONLY the leading edge of the unrevealed sweep in route order.
+    # Rooting every unrevealed route tile let the distmap pick the
+    # NEAREST one - and since 3x3 vision reveals tiles ahead for free,
+    # the nearest unrevealed was repeatedly BEHIND the army, producing
+    # the 2,8->3,8 / 3,7->3,8 reversal oscillation in the repro. The
+    # WRP's ordering IS the reveal-efficient sweep; only the first few
+    # in order are valid targets, so the hunt can only ever advance.
+    flankRoots: list[Tile] = []
+    if (source is not None and not bot.is_all_in_losing
+            and bot.opponent_tracker.up_on_cities(againstPlayer=target)):
+        flankRoots = _get_flank_hunt_roots(bot, target, huntRoute, skip)
+    leadRoots = flankRoots or unrevealedRouteTiles[:4]
+    if not leadRoots:
+        return None
+    distMap = SearchUtils.build_distance_map_matrix_with_skip(bot._map, leadRoots, skipTiles=skip, maxDepth=120)
+    committed = _commit_forward_path(bot, distMap, skip, target, leadRoots, set(leadRoots), source=source)
+    if committed is None and flankRoots and unrevealedRouteTiles:
+        leadRoots = unrevealedRouteTiles[:4]
+        distMap = SearchUtils.build_distance_map_matrix_with_skip(bot._map, leadRoots, skipTiles=skip, maxDepth=120)
+        committed = _commit_forward_path(bot, distMap, skip, target, leadRoots, set(leadRoots), source=source)
+    if committed is not None:
+        move, route = committed
+    elif source is None:
+        move = _step_toward_distmap(bot, distMap, skip, False)
+    else:
+        return None
+    if move is not None:
+        if source is None:
+            bot.viewInfo.add_info_line(
+                f'FFA3 hunt_wrp p{target} @{leadRoots[0]} (+{len(unrevealedRouteTiles)} route tiles): {move}')
+        else:
+            bot.viewInfo.add_info_line(f'ALLIN WRP p{target} toward {route[-1]}: {move}')
+    return move
+
+
 def _get_forward_fallback_move(bot: EklipZBot, defenseCriticalTiles: typing.Set[Tile]) -> Move | None:
     """Deterministic fog-safe forward move toward the forced target when gathers produce nothing.
 
@@ -1148,78 +1258,31 @@ def _get_forward_fallback_move(bot: EklipZBot, defenseCriticalTiles: typing.Set[
     # at its nearest remaining point and clears it in the WRP's reveal-efficient
     # sequence. Falls through to the legacy roots when no route exists, the route
     # targets a different player, or every route tile is already revealed.
-    huntRoute = BM.BotWrpHuntRoute.get_hunt_route(bot)
-    if huntRoute is not None and bot.wrp_hunt_route is not None and bot.wrp_hunt_route.target_player == target:
-        skipIndexes = {s.tile_index for s in skip}
-        unrevealedRouteTiles = [t for t in huntRoute if not t.discovered and t.tile_index not in skipIndexes]
-        if unrevealedRouteTiles:
-            # Tests/test_GeneralHunting.py::GeneralPredictionTests.test_should_wrp_sweep_efficiently_when_hunting_general:
-            # root ONLY the leading edge of the unrevealed sweep in route order.
-            # Rooting every unrevealed route tile let the distmap pick the
-            # NEAREST one - and since 3x3 vision reveals tiles ahead for free,
-            # the nearest unrevealed was repeatedly BEHIND the army, producing
-            # the 2,8->3,8 / 3,7->3,8 reversal oscillation in the repro. The
-            # WRP's ordering IS the reveal-efficient sweep; only the first few
-            # in order are valid targets, so the hunt can only ever advance.
-            leadRoots = unrevealedRouteTiles[:4]
-            distMap = SearchUtils.build_distance_map_matrix_with_skip(
-                map_, leadRoots, skipTiles=skip, maxDepth=120)
-            scoutSet = set(leadRoots)
-            committed = _commit_forward_path(bot, distMap, skip, target, leadRoots, scoutSet)
-            if committed is not None:
-                move, route = committed
-                bot.viewInfo.add_info_line(
-                    f'FFA3 hunt_wrp p{target} @{leadRoots[0]} (+{len(unrevealedRouteTiles)} route tiles): {move}')
-                return move
-            move = _step_toward_distmap(bot, distMap, skip, False)
-            if move is not None:
-                bot.viewInfo.add_info_line(
-                    f'FFA3 hunt_wrp p{target} @{leadRoots[0]} (+{len(unrevealedRouteTiles)} route tiles): {move}')
-                return move
-    # Tests/test_GeneralPrediction.py::GeneralPredictionTests.test_should_sweep_nearby_candidates_while_hunting_predicted_general:
-    # a lone predicted root sent the spear straight past unchecked edge fog it could have
-    # flipped for an extra move. Still-valid undiscovered candidates join the hunt roots so
-    # the greedy route visits the closest possibilities first; undiscovered roots are also
-    # the scout-tier endpoints that outrank non-lethal caravan consolidation. Pruned only on
-    # a death clock or a candidate field too broad to sweep (_collect_unchecked_sweep_candidates).
-    sweepCandidates = _collect_unchecked_sweep_candidates(bot, target, skip)
-    sweepSet = set(sweepCandidates)
+    move = get_cached_hunt_move(bot, target, skip)
+    if move is not None:
+        return move
+    # Tests/test_GeneralHunting.py::GeneralPredictionTests.test_should_wrp_hunt_forward_without_backtracking:
+    # the greedy nearest-candidate hunting branches (predicted_general / general_candidates /
+    # hunt_sweep) are DELETED, not superseded - per user directive nothing may hunt generals
+    # by re-evaluating the nearest root every turn. Fog roots vanish to 3x3 vision as the
+    # army advances, so the nearest unrevealed root flipped BEHIND the army every other
+    # turn: the lfr7ibgSm t438 repro oscillated 20,19->20,20->20,19->21,19->20,19... for
+    # 20 straight moves. The cached WRP route above is the ONLY general-hunting mechanism
+    # now; what remains below is direct attack on the target's DISCOVERED frontier
+    # territory, which cannot oscillate the same way because visible terrain is static.
     for baseRefs, huntLabel in (
-            (predictedRoots, 'predicted_general'),
-            (candidateRoots, 'general_candidates'),
-            (frontierRoots, 'target_frontier')):
+            (frontierRoots, 'target_frontier'),):
         if not baseRefs:
             continue
         targetRefs = baseRefs
-        if huntLabel != 'target_frontier' and sweepCandidates:
-            seen = {t.tile_index for t in baseRefs}
-            targetRefs = list(baseRefs)
-            for cand in sweepCandidates:
-                if cand.tile_index not in seen:
-                    seen.add(cand.tile_index)
-                    targetRefs.append(cand)
-        # Scout priority exists only while the edge sweep is active. When the candidate
-        # field is too broad to sweep (or a death clock prunes it), undiscovered hunt
-        # roots must not gain scout priority anyway — that is exactly the "TON of tiles"
-        # case where the policy gambles on the prediction/consolidates instead.
-        scoutSet = (
-            {t for t in targetRefs if not t.discovered}
-            if huntLabel != 'target_frontier' and sweepCandidates else set())
         distMap = SearchUtils.build_distance_map_matrix_with_skip(
             map_, targetRefs, skipTiles=skip, maxDepth=120)
-        committed = _commit_forward_path(bot, distMap, skip, target, targetRefs, scoutSet)
+        committed = _commit_forward_path(bot, distMap, skip, target, targetRefs, set())
         if committed is not None:
             move, route = committed
-            # every hunt move type must be viewInfo-logged (the un-logged
-            # target_frontier branch is what showed up as unexplained white
-            # arrows in live FFA games)
-            if route[-1] in sweepSet and huntLabel != 'target_frontier':
-                bot.viewInfo.add_info_line(
-                    f'FFA3 hunt_sweep p{target} @{route[-1]} (+{len(sweepCandidates)} unchecked): {move}')
-            else:
-                rootsText = ','.join(str(t) for t in targetRefs[:4])
-                bot.viewInfo.add_info_line(
-                    f'FFA3 hunt {huntLabel} p{target} @{rootsText}: {move}')
+            rootsText = ','.join(str(t) for t in targetRefs[:4])
+            bot.viewInfo.add_info_line(
+                f'FFA3 hunt {huntLabel} p{target} @{rootsText}: {move}')
             return move
         move = _step_toward_distmap(bot, distMap, skip, False)
         if move is not None:

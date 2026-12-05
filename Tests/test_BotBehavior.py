@@ -2283,7 +2283,6 @@ whoever has less extra troops will always get ahead
         self.assertGatheredNear(simHost, general.player, 10, 18, 6, requiredAvgTileValue=1.15)
         self.assertOwned(general.player, playerMap.GetTile(9, 10), 'should have taken this tile for flank defense by now.')
 
-# 101f, 70p, 16s
     def test_should_not_misplace_army_and_end_up_looping(self):
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
         for path in [
@@ -3708,3 +3707,105 @@ whoever has less extra troops will always get ahead
             'enemy-general/city attack near 11,11, or rally a large recapture stack near 13,9. '
             f'city15,8={city158} forwardStacks={[str(t) for t in forwardStacks]} '
             f'recaptureRallyStacks={[str(t) for t in recaptureRallyStacks]} moves={" | ".join(moveLines)}')
+
+    def test_should_not_swap_to_exp_while_leaving_gathered_shit_hanging(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_swap_to_exp_while_leaving_gathered_shit_hanging___kfCTHTr3f---1--160.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_swap_to_exp_while_leaving_gathered_shit_hanging___kfCTHTr3f---1--160.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 160, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=160)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 160
+        simHost.queue_player_moves_str(0, '5,14->6,14  8,10->7,10->6,10  6,15->6,14  7,15->7,14  13,9->13,10->12,10->11,10->10,10->9,10->8,10->7,10->6,10  12,11->11,11  6,16->5,16  11,11->10,11->9,11  6,10->5,10->4,10->3,10  8,14->7,14->6,14->5,14  13,12->12,12->11,12')  # replay moves: wsedxbvtioun
+        # simHost.queue_player_moves_str(general.player, '4,4->4,5  5,3->6,3  3,1->3,2  2,0->3,0  0,10->0,9  2,10->2,11->3,11->3,12  0,9->1,9  1,8->1,9->2,9  0,6->0,5->1,5  1,2->1,3->1,4  1,5->2,5->2,6->2,7->3,7  4,11->4,10  3,7->3,8->4,8->5,8->6,8->6,9')  # replay line for Human.exe
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=15)
+        self.assertNoFriendliesKilled(map, general)
+
+    def test_should_not_keep_targeting_bigger_player_when_smaller_player_aggressive(self):
+        """Prefer the smaller aggressive FFA opponent to the larger bystander."""
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_survive_punpun_while_all_in_against_teal___5zTeOtJaA---2--278.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_survive_punpun_while_all_in_against_teal___5zTeOtJaA---2--278.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 278, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=278)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 10 turns after turn 278
+        simHost.queue_player_moves_str(1, '22,15->23,15->24,15->24,14->24,13->24,12->24,11->24,10->24,9')  # replay moves: punpun enthusiast
+        # simHost.queue_player_moves_str(general.player, '18,11->19,11->19,10->19,9  22,5->22,6  20,7->20,8  19,9->19,10->19,11->19,12')  # replay line for Human.exe
+        simHost.queue_player_moves_str(3, 'none  none  13,9->13,10->13,11->13,12->13,13->13,14->13,15->13,16->13,17')  # replay moves: 23456789
+        simHost.queue_player_moves_str(5, '19,24->19,23  none  19,23->19,22  none  19,22->19,21  none  19,21->19,20  none  19,20->19,19')  # replay moves: HX_1204
+        # survival proof: bring the stack across row 11 to cut off punpun before he hits the general.
+        # simHost.queue_player_moves_str(general.player, '18,11->24,11  none  none  none  none')
+        bot = self.get_debug_render_bot(simHost, general.player)
+        openingTargets: list[int] = []
+
+        def record_opening_target() -> None:
+            """Capture the first live targeting decision before later moves change the board."""
+            if not openingTargets:
+                openingTargets.append(bot.targetPlayer)
+
+        simHost.run_between_turns(record_opening_target)
+
+        self.begin_capturing_logging()
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=10)
+        self.assertEqual([1], openingTargets, 'target punpun before his dive reaches our general')
+        self.assertNoFriendliesKilled(map, general)
+
+    def test_should_complete_defensive_economy_gather_around_general(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_complete_defensive_economy_gather_around_general___hSY1CwNim---0--457.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_complete_defensive_economy_gather_around_general___hSY1CwNim---0--457.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 457, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=457)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 8 turns after turn 457
+        # simHost.queue_player_moves_str(general.player, '16,1->16,0->15,0->14,0->13,0->12,0->11,0->11,1->11,2')  # replay line for Human.exe
+        simHost.queue_player_moves_str(1, '11,14->10,14->9,14->9,13->9,12->9,11  10,11->9,11->9,10->8,10')  # replay moves: w3stwardanthem
+        bot = self.get_debug_render_bot(simHost, general.player)
+        # proof: merge both branches into the existing defensive choke without draining the general.
+        # simHost.queue_player_moves_str(general.player, '12,8->12,7->13,7->13,6  11,6->12,6->13,6->14,6->14,5->15,5')
+        startingGeneralArmy = general.army
+
+        def assert_general_garrison() -> None:
+            """Check the garrison at every turn, even if a later move refills it."""
+            self.assertGreaterEqual(general.army, startingGeneralArmy,
+                                    f't{simHost.sim.turn}: defensive gathering must not empty the general')
+
+        simHost.run_between_turns(assert_general_garrison)
+        self.begin_capturing_logging()
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=8)
+        self.assertNoFriendliesKilled(map, general)
+        defenseChoke = map.At(15, 5)
+        self.assertOwned(general.player, defenseChoke)
+        self.assertGreaterEqual(defenseChoke.army, 90, 'finish reinforcing the defensive choke within eight turns')
+
+        # The reinforced tile must be connected through the defensive span to our general.
+        connectedSpan: set[Tile] = set()
+
+        def visit_span(tile: Tile) -> bool:
+            """Traverse only the friendly component of the defensive span."""
+            if tile.player != general.player or tile not in bot.defensive_spanning_tree:
+                return True
+            connectedSpan.add(tile)
+            return False
+
+        SearchUtils.breadth_first_foreach(map, [general], len(bot.defensive_spanning_tree), visit_span, noLog=True)
+        self.assertIn(defenseChoke, connectedSpan, 'the defensive choke and general must share a connected span')
+
+
+# BotBehavior baseline history
+# 101f, 70p, 16s
+# 75f 76p 22ig 26-11-12 scoped gather scoring flag-on rerun

@@ -68,9 +68,8 @@ blue chevrons
 red chevrons
     -> enemy threat path against general
 little colored square in tile top right
-    -> AI evaluates that this tile is probably enemy territory. Uses knowledge that it has about historical empty tiles
-        to eliminate tiles bridged by current-or-previous neutral tiles. This is used when predicting enemy general location
-        based on armies appearing from fog of war.
+    -> Offensive reach from the marked armies: the uncontested side's color, or black if contested.
+        Participating army seeds get a 2px border in the opposite side's color, inset 1px.
 red Xs
     -> tiles evaluated in a specific search that happened that turn. The more often a tile is evaluated, the darker the red X.
 little green lines between tiles
@@ -656,24 +655,13 @@ class GeneralsViewer(object):
                         # Draw Rect
                         pygame.draw.rect(self._screen, color, [pos_left, pos_top, self.cellWidth, self.cellHeight])
 
-                    # mark tile territories
-                    if self._viewInfo.territories is not None:
-                        territoryMarkerSize = 5
-                        tileTerritoryPlayer = self._viewInfo.territories.territoryMap[tile]
-                        if tile.player != tileTerritoryPlayer:
-                            territoryColor = None
-                            if tileTerritoryPlayer != -1:
-                                territoryColor = self.player_colors[tileTerritoryPlayer]
-                                pygame.draw.rect(self._screen, territoryColor,
-                                                 [pos_left + self.cellWidth - territoryMarkerSize, pos_top,
-                                                  territoryMarkerSize,
-                                                  territoryMarkerSize])
-
             self.draw_board_chokes()
 
             self.draw_division_borders()
 
             self._draw_border_gradients()
+
+            self.draw_offense_analysis()
 
             if self._viewInfo.targetingArmy is not None:
                 self.draw_square(self._viewInfo.targetingArmy.tile, 2, 25, 25, 25, 200, self.square_inner_3)
@@ -682,10 +670,6 @@ class GeneralsViewer(object):
                 self.drawGathers(self._viewInfo.redGatherNodes, self.redLineArrow, self.redLineArrow, alpha=150, pruneAlpha=150)
             if self._viewInfo.gatherNodes is not None:
                 self.drawGathers(self._viewInfo.gatherNodes, self.lineArrow, self.redLineArrow)
-
-            # if self._viewInfo.board_analysis and self._viewInfo.board_analysis.intergeneral_analysis:
-            #     chokeColor = CHOKE_PURPLE # purple
-            #     self.draw_army_analysis(self._viewInfo.board_analysis.intergeneral_analysis, chokeColor, draw_pathways = True)
 
             # LINE TESTING CODE
             # gen = self._viewInfo.general
@@ -1285,7 +1269,7 @@ class GeneralsViewer(object):
 
         if self._viewInfo.board_analysis.intergeneral_analysis is not None:
             self.draw_army_analysis(self._viewInfo.board_analysis.intergeneral_analysis,
-                                    chokeColor=interChokeColor,
+                                    chokeColor=interChokeColor if self._viewInfo.render_intergeneral_analysis_chokes else None,
                                     draw_pathways=True)
 
         for tile in self._map.pathable_tiles:
@@ -1296,6 +1280,33 @@ class GeneralsViewer(object):
             if self._viewInfo.board_analysis.outerChokes[tile]:
                 (r, g, b) = outerChokeColor
                 self.draw_square(tile, 1, r, g, b, 255, self.square_inner_3)
+
+    def draw_offense_analysis(self) -> None:
+        """Draw the single tactical ownership overlay and its participating armies."""
+        analysis = self._viewInfo.offense_analysis
+        if analysis is None:
+            return
+
+        marker_size = 5
+        friendly_color = self.player_colors[analysis.friendly_player]
+        enemy_color = self.player_colors[analysis.target_player]
+        teams = analysis.team_by_tile.raw
+        for tile in self._map.tiles_by_index:
+            team = teams[tile.tile_index]
+            if team == -1:
+                if tile not in analysis.contested_tiles:
+                    continue
+                color = BLACK
+            else:
+                color = friendly_color if team == analysis.friendly_team else enemy_color
+            left = (CELL_MARGIN + self.cellWidth) * tile.x + CELL_MARGIN
+            top = (CELL_MARGIN + self.cellHeight) * tile.y + CELL_MARGIN
+            pygame.draw.rect(self._screen, color, (left + self.cellWidth - marker_size, top, marker_size, marker_size))
+
+        for tile in analysis.friendly_sources:
+            self.draw_square(tile, 2, *enemy_color, 255, self.square_inner_1)
+        for tile in analysis.enemy_sources:
+            self.draw_square(tile, 2, *friendly_color, 255, self.square_inner_1)
 
     def draw_division_borders(self):
         for (divisionMatrix, (r, g, b), alpha, width) in self._viewInfo._divisions:

@@ -1,0 +1,59 @@
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+M                        a4   a3   a3   aC25      M    a5   a5   a5   a5   a5   a5   M         M
+          M    a4   C46  a3   a3   a7   a47  M    M    a9   M    M    M    a2   aG46 a1   a3   M              M
+M    a3   a3   a3   a3   a3   M    M    a7   a7   a7   a7        M    M    a2   M    a1   a1   aC4  M         M
+M    a3   a5   a5   a4   M              M    a5   M         a8   a5   a2   a2   M    a1   a2   a2
+a3   a3   M    a4   a4        M    M         a5        M    a5   a5   a5   a2   a1   a1   a2   a2
+     a3                            M    M    a5        a6   a5   C48  a63  a2   a2   a2   a2   a2   a2
+M    a3   a3   M    a4   a3   a5   a5   a5   a5   b6   a6   a5   a6   a6   M    a2   a3   a2   M
+a5   a3   C48  b3   b5   a6             b6   a5   b6        a5   a6        M    a2   a3   a2   a2   a2   a2
+a6   b7   b8   b3   b3   b3   b3             C44  b6   M    a5             M    a2   a3   a2   M
+M    b7   b8   b3   b3   b3   b3   M    M    b9   b4   b4   a4   a4   a4   a4   a2        a2   a2   M
+M    b7   M    b3   M    b6   b3   b3   b3   b3   b3   b3   a4   a4   a2   C44  a2   M    a2   M
+M    b7   b7   b3   M    b3   b3   b3   b3   b2   bC28 b3   M    b6   a8        a2   a2   M    M    M    M
+b2   b2   b1   b13  M    b3   b3   b3   b3   b2   b3   b3   a2   a3   a4   a4   a3   a2   a3   M    aC35 M    M
+b2   b2   b2   b10  b4   M    M    b2   b2   b2   M    b3   b2   b2   b2   b2   b2   a2   a2   a2   a2   M    M
+M    b2   M    b5   b5   b5   b5   b2   M    b2   b2   b27  b1   b1   b1   M    b5   b5   a2   b2   b2   b3
+M    M    b2   b8   M    b5   b5   b2   b1   M    M    b2   b2   b2   b2   b2   b2   b2   aC37 M         b3   M
+M    b2   b2   b11  b5   b5   b5   bG32 b1   M    b1   M    M    M    M    M    b4   b4   M              b3
+b2   b2   b2   b14  M    bC33 b3   b3   b13  b5   b9   b7   M                   M    b4   M
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+turn=457
+player_index=0
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=1
+mode=1v1
+aUsername=Human.exe
+aStars=57
+aScore=696
+aTiles=130
+aStandingArmy=566
+aCityCount=5
+aGeneral=16,1
+aDead=False
+aLeftGame=False
+aLeftGameTurn=-1
+aAggressionFactor=0
+aDelta25Tiles=-3
+aDelta25Score=74
+aCityGainedTurn=0
+aCityLostTurn=0
+aLastSeenMoveTurn=457
+aKnowsKingLocation=False
+bUsername=w3stwardanthem
+bStars=38
+bScore=569
+bTiles=121
+bStandingArmy=448
+bCityCount=3
+bGeneral=7,16
+bDead=False
+bLeftGame=False
+bLeftGameTurn=-1
+bAggressionFactor=575.0
+bDelta25Tiles=4
+bDelta25Score=53
+bCityGainedTurn=426
+bCityLostTurn=420
+bLastSeenMoveTurn=434
+bKnowsKingLocation=False

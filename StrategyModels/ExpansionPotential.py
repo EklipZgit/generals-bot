@@ -37,3 +37,8 @@ class ExpansionPotential(object):
 
         self.cumulative_econ_value: float = cumulativeEconVal
         self.calculated_turn = turn
+        # Same-turn ephemeral launch schedule captured at plan build time so
+        # try_find_expansion_move can detect timings that were recalculated
+        # AFTER this plan was built (quick-expansion rebuilds timings post-build).
+        # Not serialized: it only has meaning for the turn the plan was built on.
+        self.launch_start_turn: int | None = None

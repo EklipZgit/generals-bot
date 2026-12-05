@@ -5,6 +5,7 @@ import typing
 
 import BotModules as BM
 import logbook
+from Behavior.OffenseAnalyzer import OffensiveThreatOptionInfo
 
 import Gather
 import SearchUtils
@@ -40,6 +41,93 @@ if typing.TYPE_CHECKING:
 
 
 class BotDefense:
+    @staticmethod
+    def _get_required_time_critical_defense_leaves(
+            bot: EklipZBot,
+            threat: ThreatObj,
+            gatherNodes: typing.List[GatherTreeNode],
+            prunedGatherNodes: typing.List[GatherTreeNode],
+            survivalThreshold: int,
+            sumPruned: float) -> typing.List[GatherTreeNode]:
+        """Returns the deadline-critical leaves that are actually required for this defense.
+
+        Tests/test_AllIn.py::AllInTests.test_should_not_reverse_committed_stealth_route_for_city_gather_defense:
+        the raw leafDist check was circular: the prune reduced the gather to one huge, exactly-on-time
+        leaf because that leaf was the most efficient gather, and then leafDist treated that leaf as
+        irreplaceable because the pruned remainder no longer met the threat. In the live repro a
+        committed 55-army attack stack was reversed for city defense even though the nearby 29-army
+        blocking stack was already sufficient with slack. Before forcing immediate movement, re-prune
+        the ORIGINAL unpruned gather with the deadline-critical leaves forbidden. If that alternative
+        still meets the threat inside the deadline, the original leaves are redundant efficiency
+        choices, not required defense, and must not force a move now.
+        """
+        criticalLeaves = GatherTreeNode.get_tree_leaves_further_than_distance(
+            prunedGatherNodes,
+            threat.armyAnalysis.aMap,
+            threat.turns,
+            survivalThreshold,
+            sumPruned)
+        # Tests/test_Defense.py::DefenseTests.test_finds_perfect_gather_defense_in_previously_failed_scenario:
+        # lethal general defense has no economic substitute: delaying or weakening its forward
+        # intercept positions can be immediately fatal even when a nominally sufficient backup
+        # gather exists. The redundancy re-prune is strictly for non-lethal city/econ threats,
+        # where the delayed-defense ownership verdict is the behavior being fixed.
+        if len(criticalLeaves) == 0 or threat.path.tail.tile.isGeneral:
+            return criticalLeaves
+
+        criticalTiles = {leaf.tile for leaf in criticalLeaves}
+
+        def invalidCriticalMoveFunc(node: GatherTreeNode) -> bool:
+            if node.tile in criticalTiles:
+                return True
+            if node.tile.army <= 1:
+                return True
+            if node.tile.player != bot.general.player:
+                return True
+            return False
+
+        alternativeNodes = GatherTreeNode.clone_nodes(gatherNodes)
+        alternativeTurns, alternativeValue, alternativePruned = Gather.prune_mst_to_army_with_values(
+            alternativeNodes,
+            survivalThreshold + 1,
+            bot.general.player,
+            MapBase.get_teams_array(bot._map),
+            bot._map.turn,
+            invalidMoveFunc=invalidCriticalMoveFunc,
+            preferPrune=bot.expansion_plan.preferred_tiles if bot.expansion_plan is not None else None,
+            noLog=True)
+
+        alternativeStillUsesCriticalLeaf = SearchUtils.any_where(
+            GatherTreeNode.iterate_tree_nodes(alternativePruned),
+            lambda node: node.tile in criticalTiles)
+        if alternativeStillUsesCriticalLeaf or alternativeValue < survivalThreshold or alternativeTurns >= threat.turns:
+            return criticalLeaves
+
+        return []
+
+    # Tests/test_Defense.py::DefenseTests.test_should_survive_dimmax_general_dive:
+    # a general gather can fit its tail deadline overall while a forward blocker on the
+    # threat path still needs its own subtree finished before the enemy marches past.
+    @staticmethod
+    def _get_pruned_defense_wait_conflict(
+            threat: ThreatObj,
+            pruned: typing.List[GatherTreeNode]) -> tuple[GatherTreeNode, Tile, int, int] | None:
+        """Return the first root to gather, the conflicting target, its move count and deadline."""
+        rootsByTarget = {root.tile: root for root in pruned if root.gatherTurns > 0}
+        movesNeeded = 0
+        firstRoot: GatherTreeNode | None = None
+        for arrival, tile in enumerate(threat.path.tileList):
+            root = rootsByTarget.get(tile)
+            if root is None:
+                continue
+            if firstRoot is None:
+                firstRoot = root
+            movesNeeded += root.gatherTurns
+            deadline = min(threat.turns, arrival - 1)
+            if movesNeeded + 1 > deadline:
+                return firstRoot, tile, movesNeeded, deadline
+        return None
+
     @staticmethod
     def determine_fog_defense_amount_available_for_tiles(bot: EklipZBot, targetTiles, enPlayer, fogDefenseTurns: int = 0, fogReachTurns: int = 8) -> int:
         """Does NOT include the army that is on the targetTiles."""
@@ -98,6 +186,18 @@ class BotDefense:
         if bot.dangerAnalyzer.fastestCityThreat is not None and bot.dangerAnalyzer.fastestCityThreat.turns > -1:
             threats.append(bot.dangerAnalyzer.fastestCityThreat)
 
+        # Tests/test_OffenseAnalyzer.py::test_should_abuse_loop_against_wait_dive_and_defend
+        # The packed evasion is our answer to its blocker. QK already won the
+        # conservative race; do not queue a gather to defend against the same
+        # stack as if it could dive unanswered. Other threats still get defense.
+        selected = bot.expansion_plan.selected_option if bot.expansion_plan is not None else None
+        if isinstance(selected, OffensiveThreatOptionInfo):
+            source = selected.path.start.tile
+            threats = [
+                threat for threat in threats
+                if threat.path.tail.tile != bot.general
+                or source not in bot.offense_evasion_sources_by_blocker.get(threat.path.start.tile, ())
+            ]
         logbook.info(f'DEFENSE THREATS: threats count={len(threats)}')
 
         # If a city threat's target is on the general threat's shortest path, prioritize it
@@ -338,7 +438,13 @@ class BotDefense:
                                         f'We should absolutely never get here with army pruned {sumPruned} being less than threat {survivalThreshold} but inside the original gather {valueGathered} greater than threat.')
 
                             flipThingy = 0
-                            leavesGreaterThanDistance = GatherTreeNode.get_tree_leaves_further_than_distance(pruned, threat.armyAnalysis.aMap, threat.turns - flipThingy, survivalThreshold, sumPruned)
+                            leavesGreaterThanDistance = BotDefense._get_required_time_critical_defense_leaves(
+                                bot,
+                                threat,
+                                gatherNodes,
+                                pruned,
+                                survivalThreshold,
+                                sumPruned)
                             anyLeafIsSameDistAsThreat = len(leavesGreaterThanDistance) > 0
                             if anyLeafIsSameDistAsThreat:
                                 flags = f'leafDist {flags}'
@@ -495,24 +601,42 @@ class BotDefense:
                                 if (threat.threatType == ThreatType.Kill and not threatMovingWrongWay
                                         and sumPrunedTurns >= threat.turns - 2 and not planEatsThreatSource
                                         and move is not None
-                                        and threat.path.start.tile.delta.fromTile is not None
-                                        and valueGathered >= survivalThreshold * 1.3):
-                                    # Tests/test_CityContestation.py::test_should_retake_lost_city_instead_of_idling:
-                                    # never bank a sortie that strips ANOTHER threatened
-                                    # asset's garrison (13,17 -> 12,17 pulled the city
-                                    # garrison off its own threatened tail for the
-                                    # general threat's fallback and the city fell for
-                                    # free) - same reservation rule as the deferred
-                                    # intercept banking below.
-                                    moveSortiesThreatenedTail = SearchUtils.any_where(
-                                        threats,
-                                        lambda t: t is not threat and t.path.tail.tile == move.source)
-                                    if not moveSortiesThreatenedTail:
-                                        if len(movesToMakeAnyway) == 0:
-                                            movesToMakeAnyway.append(move)
-                                        bot.viewInfo.add_info_line(
-                                            f'banking early gather move {move} vs marching kill threat {str(threat.path.start.tile)}->{str(threat.path.tail.tile)} '
-                                            f'(thin gather slack: pruned {sumPrunedTurns}t vs threat {threat.turns}t)')
+                                        and threat.path.start.tile.delta.fromTile is not None):
+                                    # Tests/test_Defense.py::DefenseTests.test_should_survive_dimmax_general_dive:
+                                    # the general gather fits overall, but a forward blocker must finish sooner.
+                                    # Reserve a move when skipping it would miss that deadline, not when the raw
+                                    # gather happens to contain an arbitrary surplus.
+                                    waitConflict = None
+                                    if not isEconThreat and sumPruned > survivalThreshold:
+                                        waitConflict = BotDefense._get_pruned_defense_wait_conflict(threat, pruned)
+                                    bankedMove = move
+                                    if waitConflict is not None:
+                                        firstRoot, _, _, _ = waitConflict
+                                        bankedMove = BotGatherOps.get_tree_move_default(bot, [firstRoot], move_closest_value_func)
+                                    if bankedMove is not None and (waitConflict is not None or (isEconThreat and valueGathered >= survivalThreshold * 1.3)):
+                                        # Tests/test_CityContestation.py::test_should_retake_lost_city_instead_of_idling:
+                                        # never bank a sortie that strips ANOTHER threatened
+                                        # asset's garrison (13,17 -> 12,17 pulled the city
+                                        # garrison off its own threatened tail for the
+                                        # general threat's fallback and the city fell for
+                                        # free) - same reservation rule as the deferred
+                                        # intercept banking below.
+                                        moveSortiesThreatenedTail = SearchUtils.any_where(
+                                            threats,
+                                            lambda t: t is not threat and t.path.tail.tile == bankedMove.source)
+                                        if not moveSortiesThreatenedTail:
+                                            if len(movesToMakeAnyway) == 0:
+                                                movesToMakeAnyway.append(bankedMove)
+                                                if waitConflict is not None:
+                                                    _, target, needed, deadline = waitConflict
+                                                    bot.viewInfo.add_info_line(
+                                                        f'General defense cannot wait vs {threat.path.start.tile}->{threat.path.tail.tile}: '
+                                                        f'gather to {target} needs {needed} moves by {deadline}, '
+                                                        f'waiting leaves {deadline - 1}; banking {bankedMove}')
+                                            if waitConflict is None:
+                                                bot.viewInfo.add_info_line(
+                                                    f'banking early gather move {bankedMove} vs marching kill threat {str(threat.path.start.tile)}->{str(threat.path.tail.tile)} '
+                                                    f'(thin gather slack: pruned {sumPrunedTurns}t vs threat {threat.turns}t)')
 
                 abandonDefenseThreshold = survivalThreshold * 0.8 - 3 - threat.turns
                 if len(bot._map.players) == 2 and bot._map.turn > 250 and not threatMovingWrongWay:
@@ -537,6 +661,11 @@ class BotDefense:
                         flags = f'DEAD CITY {threat.path.tail.tile} {flags}'
                         isDoomedTail = True
                         if threat.path.tail.tile.isCity:
+                            # Tests/test_AllIn.py::AllInTests.test_should_not_reverse_committed_stealth_route_for_city_gather_defense:
+                            # this DEAD CITY verdict is the only valid source of preemptive recapture
+                            # planning. A city whose ordinary defense gather is sufficient but delayed
+                            # must not be reconsidered later as speculative preemptive defense.
+                            bot.cities_for_preemptive_recapture[threat.path.tail.tile] = threat
                             # Tests/test_Defense.py::DefenseTests.test_should_commit_to_dead_city_recapture_gather_with_city_increment:
                             # normal defense may still try the direct save above, but once the city is
                             # doomed the extended recapture gather is evaluated as a city plan option in
@@ -1611,6 +1740,14 @@ class BotDefense:
 
                 with bot.perf_timer.begin_move_event(f'INT @{str(tile)} Tile Block'):
                     blockingTiles = bot.army_interceptor.get_intercept_blocking_tiles_for_split_hinting(tile, threatsWeCareAboutByTile, negTiles)
+                    # Tests/test_OffenseAnalyzer.py::test_should_abuse_loop_against_wait_dive_and_defend
+                    # Do not pin the forcing stack against a blocker it already
+                    # outraces. Retain reservations for other stacks and threats.
+                    evasionSources = bot.offense_evasion_sources_by_blocker.get(tile, ())
+                    for source in evasionSources:
+                        block = blockingTiles.get(source)
+                        if block is not None and all(covered.path.start.tile == tile for covered in block.threats):
+                            del blockingTiles[source]
 
                     if len(blockingTiles) > 0:
                         bot.viewInfo.add_info_line(f'for threat {str(tile)}..{"|".join(str(t.path.tail.tile) for t in threats)}, blocking tiles were {"  ".join(str(v) for v in sorted(blockingTiles.values(), key=lambda v: v.tile.army))}')
@@ -1678,6 +1815,10 @@ class BotDefense:
                         otherThreatsBlockingTiles=blocks,
                         opponentTracker=bot.opponent_tracker,
                         contestableEnemyCities=bot.win_condition_analyzer.contestable_cities,
+                        # A distant general threat can still lose the QK race. Preserve
+                        # its defensive pins above; only exclude the paired attack stack.
+                        # Tests/test_OffenseAnalyzer.py::test_should_abuse_loop_against_wait_dive_and_defend
+                        excludedSourceTiles=frozenset(bot.offense_evasion_sources_by_blocker.get(tile, ())),
                     )
                     if plan is not None:
                         interceptions[tile] = plan
@@ -3251,6 +3392,10 @@ class BotDefense:
         limit = 12 if not use_cities_in_play_only else 3
         if len(includes) > limit:
             includes = sorted(includes, key=lambda c: bot.territories.territoryDistances[bot.targetPlayer].raw[c.tile_index])[:limit]
+            # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_complete_defensive_economy_gather_around_general:
+            # Keep the selected endpoints, but seed the connected span at our general if the cap omitted it.
+            if bot.general not in includes:
+                includes.insert(0, bot.general)
 
         distLimit = max(distLimit, int(max(bot.distance_from_general(t) for t in includes) * 1.5))
 
@@ -3657,17 +3802,19 @@ class BotDefense:
         if bot.sketchiest_potential_inbound_flank_path is not None:
             sketchDist = bot._map.get_distance_between(bot.general, bot.sketchiest_potential_inbound_flank_path.tail.tile)
 
-        allowDefendKillPushWhileBehind = bot.likely_kill_push and bot.opponent_tracker.get_current_cycle_stats_by_player(bot.general.player).moves_spent_gathering_visible_tiles < 25 and bot._map.remainingCycleTurns > 10
-
         if not bot.opponent_tracker.winning_on_economy(byRatio=1.01, offset=0 - bot.shortest_path_to_target_player.length):
-            if not allowDefendKillPushWhileBehind:
-                if bot.likely_kill_push:
-                    bot.info(f'LKP bypass def behind turnsLeft={bot.timings.get_turns_left_in_cycle(bot._map.turn)} min={max(halfDist, sketchDist)}')
-                    # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_not_gather_against_likely_kill_threat_when_must_attack_especially_when_up_on_gathered_army:
-                    # If kill-push defense is bypassed while behind, downstream gather targeting should not still treat the non-defended path as an active kill push.
-                    bot.likely_kill_push = False
-                return False
-            bot.info(f'LKP BEHIND bypassing on turns turnsLeft={bot.timings.get_turns_left_in_cycle(bot._map.turn)} min={max(halfDist, sketchDist)}')
+            # Tests/test_Expansion.py::ExpansionTests.test_should_flow_toward_enemy_chain_not_gather_off_attack_line:
+            # defending economy while behind on economy is self-defeating: the economic turtle mode exists to
+            # protect a lead, and engaging it from a deficit cedes the round-end tile swing we need to equalize
+            # while blocking the recapture of uncontested enemy lines. A likely kill push while behind must be
+            # answered by blocking/interception/defensive positioning, never by econ-turtle, so the
+            # allowDefendKillPushWhileBehind fall-through was removed entirely.
+            if bot.likely_kill_push:
+                bot.info(f'LKP bypass def behind turnsLeft={bot.timings.get_turns_left_in_cycle(bot._map.turn)} min={max(halfDist, sketchDist)}')
+                # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_not_gather_against_likely_kill_threat_when_must_attack_especially_when_up_on_gathered_army:
+                # If kill-push defense is bypassed while behind, downstream gather targeting should not still treat the non-defended path as an active kill push.
+                bot.likely_kill_push = False
+            return False
 
         if bot.timings.get_turns_left_in_cycle(bot._map.turn) <= max(halfDist, sketchDist):
             if bot.likely_kill_push:

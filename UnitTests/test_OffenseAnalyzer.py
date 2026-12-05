@@ -9,6 +9,7 @@ from Army import Army
 from ArmyTracker import ArmyTracker
 from Behavior.OffenseAnalyzer import OffenseAnalyzer
 from BoardAnalyzer import BoardAnalyzer
+from Path import Path
 from PerformanceTimer import PerformanceTimer
 from Strategy.OpponentTracker import OpponentTracker
 from ViewInfo import ViewInfo
@@ -380,13 +381,87 @@ class OffenseAnalyzerSectionDUnitTests(TestBase):
         self.assertIsNone(analyzer.offensive_tile_army_source_matrix.raw[boundary_tile.tile_index])
         self.assertEqual(analyzer.offensive_num_neutral_traversed_matrix.raw[boundary_tile.tile_index], 2)
 
+    def _analyze_turn_188_frontier(self, advance_friendly_army: bool) -> tuple[MapBase, Tile, OffenseAnalyzer]:
+        """Restore the replay board and optionally apply only the known capture."""
+        fixture = 'GameContinuationEntries/offense_evasion_turn_188___kdtPWfeUM---0--188.txtmap'
+        map, general = self.load_map_and_general(fixture, 188, respect_undiscovered=True)
+        if advance_friendly_army:
+            source, dest = map.At(5, 11), map.At(6, 11)
+            # Apply the capture directly; the opponent holds at (4,12).
+            map.update_turn(189)
+            map.update_visible_tile(dest.x, dest.y, general.player, source.army - 1 - dest.army)
+            map.update_visible_tile(source.x, source.y, general.player, 1)
+            map.update(bypassDeltas=True)
+
+        target_player = int(map.resume_data['bot_target_player'])
+        x, y = map.resume_data['targetPlayerExpectedGeneralLocation'].split(',')
+        predicted_general = map.At(int(x), int(y))
+        map.generals[target_player] = predicted_general
+        board = BoardAnalyzer(map, general, None)
+        board.rebuild_intergeneral_analysis(predicted_general)
+
+        timer = PerformanceTimer()
+        timer.begin_move('test')
+        tracker = ArmyTracker(map, timer, None)
+        enemy_army = map.At(4, 12)
+        enemy_army_obj = Army(enemy_army)
+        # The txtmap preserves the stack's last-known army, not live visibility.
+        enemy_army_obj.value = enemy_army.army - 1
+        tracker.armies[enemy_army] = enemy_army_obj
+        valid_positions = tracker.valid_general_positions_by_player[target_player]
+        emergences = tracker.emergenceLocationMap[target_player]
+        for tile, valid, emergence in zip(
+                map.tiles_by_index, map.resume_data['bValidGeneralPos'], map.resume_data['bEmergences'].split(','), strict=True):
+            if valid == '1':
+                valid_positions.add(tile)
+                emergences[tile] = float(emergence)
+        analyzer = OffenseAnalyzer(map, board, tracker, FakeOpponentTracker(map), timer)
+        analyzer.get_offense_options(FakeBot(target_player, predicted_general, ViewInfo(2, map), None), 0)
+        return map, general, analyzer
+
+    def test_turn_188_frontier_contests_same_tile_arrivals(self) -> None:
+        """Mark simultaneous arrivals and the threatened stack at the replay frontier."""
+        map, general, analyzer = self._analyze_turn_188_frontier(advance_friendly_army=False)
+        ownership = analyzer.offensive_tile_team_matrix
+        assert ownership is not None
+        for tile, expected_team in (
+                (map.At(8, 11), analyzer.friendly_team_id),
+                (map.At(7, 14), -1),
+                (map.At(5, 12), -1),
+                (map.At(4, 12), -1),
+                (map.At(2, 14), analyzer.target_team_id),
+                (map.At(4, 16), analyzer.target_team_id),
+                (general, analyzer.friendly_team_id),
+        ):
+            with self.subTest(tile=tile):
+                self.assertEqual(ownership[tile], expected_team)
+
+    def test_turn_188_frontier_contests_adjacent_arrivals(self) -> None:
+        """After (5,11)->(6,11), mark both sides of the one-tile frontier."""
+        map, general, analyzer = self._analyze_turn_188_frontier(advance_friendly_army=True)
+        ownership = analyzer.offensive_tile_team_matrix
+        assert ownership is not None
+        for tile, expected_team in (
+                (map.At(5, 12), -1),
+                (map.At(6, 12), -1),
+                (map.At(8, 13), analyzer.friendly_team_id),
+                (map.At(8, 14), -1),
+                (map.At(7, 14), -1),
+                (general, analyzer.friendly_team_id),
+                (map.At(2, 14), analyzer.target_team_id),
+                (map.At(4, 16), analyzer.target_team_id),
+        ):
+            with self.subTest(tile=tile):
+                self.assertEqual(ownership[tile], expected_team)
+
 
 class OffenseAnalyzerSectionEUnitTests(TestBase):
     """
     Unit tests for OffenseAnalyzer Section E: stage-one actionable interception paths.
     """
 
-    def test_should_emit_stage_one_interception_path_to_first_target_boundary(self):
+    def test_should_emit_stage_one_interception_path_to_first_contested_boundary(self) -> None:
+        """Stage-one routes terminate on contact without stepping into enemy space."""
         raw_map = (
             "|    |    |    |    |    |\n"
             "aG1                    \n"
@@ -418,12 +493,235 @@ class OffenseAnalyzerSectionEUnitTests(TestBase):
 
         options = analyzer.get_offense_options(bot, 0)
 
-        self.assertEqual(len(options), 1)
-        option = options[0]
-        self.assertEqual(option.target_pivot_tile, enemy_general)
-        self.assertEqual(option.path.tail.tile, map.At(1, 3))
-        self.assertEqual(option.path.length, 3)
-        self.assertEqual(option.path.value, 7.0)
-        self.assertEqual(option.econValue, 4.0)
-        self.assertEqual(option.damage_prevented, 1.0)
-        self.assertEqual(option.raw_capture_econ_value, 3.0)
+        ownership = analyzer.offensive_tile_team_matrix
+        assert ownership is not None
+        self.assertTrue(options)
+        for option in options:
+            tiles = option.path.tileList
+            self.assertGreaterEqual(len(tiles), 2)
+            self.assertTrue(all(ownership[tile] == analyzer.friendly_team_id for tile in tiles[1:-1]))
+            self.assertNotEqual(ownership[tiles[-1]], analyzer.friendly_team_id)
+
+        shortest = min(options, key=lambda option: option.path.length)
+        self.assertEqual(shortest.path.tileList, [map.At(4, 3), map.At(3, 3), map.At(2, 3)])
+        self.assertEqual(ownership[map.At(2, 3)], -1)
+        self.assertEqual(shortest.target_pivot_tile, enemy_general)
+        self.assertEqual(shortest.path.value, 7.0)
+        self.assertEqual(shortest.econValue, 3.0)
+        self.assertEqual(shortest.damage_prevented, 1.0)
+        self.assertEqual(shortest.raw_capture_econ_value, 2.0)
+
+
+class OffenseAnalyzerEvasionUnitTests(TestBase):
+    """
+    Unit tests for OffenseAnalyzer isolated evasion analysis (no sim turns).
+    """
+    __slots__ = ()
+
+    EVASION_MAP = (
+        "|" + "    |" * 8 + "\n"
+        "a20  " + "     " * 7 + "b20\n"
+        "\n"
+        "          aG1  " + "     " * 5 + "bG1\n"
+        "\n"
+        "a20  " + "     " * 7 + "b20\n"
+        "|" + "    |" * 8 + "\n"
+        "turn=1\n"
+        "player_index=0\n"
+        "bot_target_player=1\n"
+    )
+
+    # 7x5 scout board: a20 source at (0,0), a friendly a1 corridor
+    # (0,0)->(1,0)->(2,0)->(3,0)->(4,0)->(4,1)->(4,2), our general aG1 at (0,4),
+    # enemy general bG1 at (6,4). Candidate general hypotheses at (5,1)/(5,3)
+    # are made hidden by the test's explicit visibility flags, not by fog state;
+    # (4,0) sees only (5,1), (4,2) sees both.
+    SCOUT_MAP = (
+        "|" + "    |" * 6 + "\n" +
+        "a20  " + "a1   " * 4 + "     " * 2 + "\n" +
+        "     " * 4 + "a1   " + "     " * 2 + "\n" +
+        "     " * 4 + "a1   " + "     " * 2 + "\n" +
+        "     " * 7 + "\n" +
+        "aG1  " + "     " * 5 + "bG1  " + "\n" +
+        "|" + "    |" * 6 + "\n" +
+        "turn=1\n" +
+        "player_index=0\n" +
+        "bot_target_player=1\n"
+    )
+
+    def _load_evasion_board(self, map_data: str | None = None) -> tuple[MapBase, Tile, Tile, OffenseAnalyzer]:
+        """Load an evasion test board (9x5 flanking or 7x5 scout) and build an analyzer without a sim."""
+        map, general, enemy_general = self.load_map_and_generals_from_string(
+            map_data if map_data is not None else self.EVASION_MAP, turn=1, player_index=0, fill_out_tiles=False)
+        board = BoardAnalyzer(map, general, None)
+        timer = PerformanceTimer()
+        timer.begin_move('test')
+        tracker = ArmyTracker(map, timer, None)
+        analyzer = OffenseAnalyzer(map, board, tracker, FakeOpponentTracker(map), timer)
+        return map, general, enemy_general, analyzer
+
+    def test_evasion_uses_both_friendly_sources_and_both_blockers(self) -> None:
+        """Both flanking stacks and both enemy stacks decide the safe frontier."""
+        map, general, enemy_general, analyzer = self._load_evasion_board()
+        north_source = map.At(0, 0)
+        south_source = map.At(0, 4)
+        north_blocker = Army(map.At(8, 0))
+        south_blocker = Army(map.At(8, 4))
+        # The txtmap preserves the stack's last-known army, not live visibility.
+        north_blocker.value = north_blocker.tile.army - 1
+        south_blocker.value = south_blocker.tile.army - 1
+        common = dict(
+            target_player=1,
+            targets=(enemy_general,),
+            has_kill_threat=True,
+            intergeneral_distance=map.get_distance_between(general, enemy_general),
+            turns_left=10,
+        )
+
+        both = analyzer.analyze_evasion(
+            friendly_sources=(north_source, south_source),
+            blockers=(north_blocker, south_blocker), **common)
+        self.assertIn(map.At(3, 4), both.friendly_abusable)
+        self.assertNotIn(map.At(5, 4), both.friendly_abusable)
+        self.assertTrue(both.options)
+        self.assertEqual(
+            {option.path.tileList[0] for option in both.options},
+            {north_source, south_source})
+        self.assertTrue(all(both.allows_dive(option.path) for option in both.options))
+
+        no_south_source = analyzer.analyze_evasion(
+            friendly_sources=(north_source,),
+            blockers=(north_blocker, south_blocker), **common)
+        self.assertNotIn(map.At(3, 4), no_south_source.friendly_abusable)
+
+        no_south_blocker = analyzer.analyze_evasion(
+            friendly_sources=(north_source, south_source),
+            blockers=(north_blocker,), **common)
+        self.assertIn(map.At(5, 4), no_south_blocker.friendly_abusable)
+
+        # Overlay provenance: each analyze_evasion owns a fresh ownership matrix, so a
+        # reused analyzer never mutates an earlier result's overlay, and every option's
+        # tagged first hop still points at the overlay that generated it.
+        self.assertEqual(both.overlay.enemy_sources, (north_blocker.tile, south_blocker.tile))
+        self.assertIsNot(both.overlay.team_by_tile, no_south_blocker.overlay.team_by_tile)
+        self.assertIs(both.options[0].get_first_move().analysis_overlay, both.overlay)
+
+    def test_evasion_prices_current_threat_for_entire_path(self) -> None:
+        """Kill-threat doubles the value of every capture on the whole route."""
+        map, general, enemy_general, analyzer = self._load_evasion_board()
+        source = map.At(0, 0)
+        common = dict(
+            target_player=1,
+            targets=(enemy_general,),
+            intergeneral_distance=map.get_distance_between(general, enemy_general),
+            turns_left=3,
+        )
+
+        for has_kill_threat in (True, False):
+            with self.subTest(has_kill_threat=has_kill_threat):
+                result = analyzer.analyze_evasion(
+                    friendly_sources=(source,),
+                    blockers=(),
+                    has_kill_threat=has_kill_threat, **common)
+                self.assertTrue(result.options)
+                self.assertGreaterEqual(
+                    len({option.path.length for option in result.options}), 2)
+                for option in result.options:
+                    self.assertGreater(option.econValue, 0)
+                    self.assertEqual(
+                        option.econValue,
+                        option.raw_capture_econ_value * (2 if has_kill_threat else 1))
+                    self.assertGreater(option.path.value, 0)
+                    self.assertLess(option.path.value, float(source.army))
+
+        blocked = analyzer.analyze_evasion(
+            friendly_sources=(source,),
+            blockers=(),
+            has_kill_threat=True,
+            move_blocked=lambda _a, _b: True, **common)
+        self.assertEqual(blocked.options, [])
+
+    def test_evasion_selects_equal_blockers_inside_manhattan_margin(self) -> None:
+        """Blockers inside the Manhattan-2 margin join the evasion seed set."""
+        map, _, _ = self.load_map_and_generals_from_string(
+            self.EVASION_MAP, turn=1, player_index=0, fill_out_tiles=False)
+        source = map.At(4, 1)
+        targets = (map.At(4, 1), map.At(4, 3))
+        quick_kill = Path.from_string(map, '4,1->4,3')
+        armies = []
+        for x, y, player, value in (
+                (6, 1, 1, 19), (5, 0, 1, 19), (6, 0, 1, 25),
+                (4, 2, 1, 25), (5, 2, 1, 18), (3, 2, 0, 25)):
+            army = Army(map.At(x, y))
+            army.player = player
+            army.value = value
+            armies.append(army)
+
+        blockers = OffenseAnalyzer.find_evasion_blockers(
+            map, 1, source, targets, quick_kill, 19.0, armies)
+        self.assertEqual([army.tile for army in blockers], [map.At(5, 0), map.At(6, 1)])
+
+    def test_evasion_scouts_hidden_general_without_capturing_land(self) -> None:
+        """Scout routes reveal hidden general hypotheses for info-value econ only."""
+        map, general, enemy_general, analyzer = self._load_evasion_board(self.SCOUT_MAP)
+        candidate1 = map.At(5, 1)
+        candidate2 = map.At(5, 3)
+        # (5,0) is currently visible (a known-eliminated hypothesis); (5,2) is
+        # discovered memory of a ruled-out position - neither may be rewarded.
+        known_candidate = map.At(5, 0)
+        known_candidate.visible = True
+        known_candidate.discovered = True
+        eliminated_candidate = map.At(5, 2)
+        eliminated_candidate.discovered = True
+        eliminated_candidate.visible = False
+        for candidate in (candidate1, candidate2):
+            candidate.visible = False
+            candidate.discovered = False
+
+        corridor = {map.At(x, y) for x, y in ((0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (4, 1), (4, 2))}
+        skip_tiles = set(map.tiles_by_index) - corridor
+
+        result = analyzer.analyze_evasion(
+            friendly_sources=(map.At(0, 0),),
+            blockers=(),
+            target_player=1,
+            targets=(candidate1, candidate2, known_candidate, eliminated_candidate),
+            has_kill_threat=False,
+            intergeneral_distance=0,
+            turns_left=8,
+            scout_general_positions=True,
+            skip_tiles=skip_tiles,
+        )
+
+        self.assertEqual(len(result.options), 2)
+        options_by_reveal_count = {len(option.scout_reveals): option for option in result.options}
+        single = options_by_reveal_count[1]
+        double = options_by_reveal_count[2]
+        # The one-reveal route takes no land: econ is exactly the information price.
+        self.assertEqual(single.scout_reveals, frozenset({candidate1}))
+        self.assertEqual(single.path.length, 4)
+        self.assertEqual(single.raw_capture_econ_value, 0.0)
+        self.assertEqual(single.econValue, 1.0)
+        # The overlapping candidate is counted once across the six-step route:
+        # (4,0) reveals only candidate1, (4,2) reveals both hypotheses.
+        self.assertEqual(double.scout_reveals, frozenset({candidate1, candidate2}))
+        self.assertEqual(double.path.length, 6)
+        self.assertEqual(double.raw_capture_econ_value, 0.0)
+        self.assertEqual(double.econValue, 2.0)
+        self.assertTrue(all(
+            known_candidate not in option.scout_reveals
+            and eliminated_candidate not in option.scout_reveals
+            for option in result.options))
+
+        blocked = analyzer.analyze_evasion(
+            friendly_sources=(map.At(0, 0),),
+            blockers=(),
+            target_player=1,
+            targets=(candidate1, candidate2),
+            has_kill_threat=False,
+            intergeneral_distance=0,
+            turns_left=8,
+            scout_general_positions=True,
+            skip_tiles=skip_tiles | {map.At(4, 0), map.At(4, 1), map.At(4, 2)},
+        )
+        self.assertEqual(blocked.options, [])

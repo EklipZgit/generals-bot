@@ -482,8 +482,8 @@ class BotCityOps:
         # is applied independently below by _apply_city_capture_plan_value.
         planOption.value_func = recapture_convoy_value_func
         BotCityOps._apply_city_capture_plan_value(bot, planOption, targetCity)
-        logbook.info(
-            f'RECAPTURE_OPTION city={targetCity} source=incoming-threat move={move} '
+        bot.viewInfo.add_info_line(
+            f'CITY_RECAP_PREEMPTIVE_OPTION city={targetCity} move={move} '
             f'value={prunedValue}/{survivalThreshold} turns={prunedTurns} econ={planOption.econValue:.1f}')
         return planOption
 
@@ -510,51 +510,46 @@ class BotCityOps:
             gatherMinDuration=0,
             negativeTiles=negativeTiles)
         if planOption is not None:
-            logbook.info(
-                f'RECAPTURE_OPTION city={targetCity} source=enemy-held move={move} '
+            bot.viewInfo.add_info_line(
+                f'CITY_RECAP_CONTESTED_OPTION city={targetCity} move={move} '
                 f'econ={planOption.econValue:.1f} len={planOption.length}')
         return planOption
 
     @staticmethod
-    def get_doomed_and_contested_city_recapture_plan_options(
+    def get_preemptive_city_recapture_plan_options(
             bot: EklipZBot,
             negativeTiles: typing.Set[Tile],
     ) -> typing.List[TilePlanInterface]:
-        """Evaluates city recapture uniformly across the ownership transition: cities with an
-        inbound capture threat normal defense may not save, plus cities the enemy took from us
-        within the recent contest window. The returned plans are ordinary valued options for
-        the expansion knapsack, not priority overrides."""
+        """Builds pre-capture recapture options only for cities main defense already judged DEAD.
+
+        Tests/test_AllIn.py::AllInTests.test_should_not_reverse_committed_stealth_route_for_city_gather_defense:
+        incoming city threats must not seed speculative preemptive defense merely because they exist.
+        The main defense gather is the ownership verdict: only its DEAD CITY case is eligible here.
+        """
         options: typing.List[TilePlanInterface] = []
-        handledCities: typing.Set[Tile] = set()
         playerIndex = bot.general.player
+        for targetCity, threat in bot.cities_for_preemptive_recapture.items():
+            if threat.armyAnalysis is None:
+                continue
+            if not targetCity.isCity or targetCity.isGeneral:
+                continue
+            if not bot._map.is_tile_on_team_with(targetCity, playerIndex):
+                continue
+            option = BotCityOps.get_doomed_city_recapture_plan_option(bot, threat, negativeTiles)
+            if option is not None:
+                options.append(option)
+        return options
 
-        threatLookup = bot.dangerAnalyzer.get_threats_grouped_by_tile(
-            bot.armyTracker.armies,
-            includePotentialThreat=False,
-            includeVisionThreat=False)
-        for threatList in threatLookup.values():
-            for threat in threatList:
-                if threat.path is None or threat.path.tail is None or threat.path.tail.tile is None:
-                    continue
-                # Tests/test_Defense.py::DefenseTests.test_should_not_crash_on_speculative_city_threat_without_analysis:
-                # get_threats_grouped_by_tile also expands speculative Army.expectedPaths into
-                # ThreatObjs with no ArmyAnalyzer. Those are possible movement forecasts, not
-                # certified active threats, and the doomed-city gather requires analyzer choke /
-                # distance data. Only certified analyzer-backed threats may seed recapture evaluation.
-                if threat.armyAnalysis is None:
-                    continue
-                targetCity = threat.path.tail.tile
-                if targetCity in handledCities or not targetCity.isCity or targetCity.isGeneral:
-                    continue
-                if not bot._map.is_tile_on_team_with(targetCity, playerIndex):
-                    continue
-                handledCities.add(targetCity)
-                option = BotCityOps.get_doomed_city_recapture_plan_option(bot, threat, negativeTiles)
-                if option is not None:
-                    options.append(option)
-
+    @staticmethod
+    def get_recently_contested_city_recapture_plan_options(
+            bot: EklipZBot,
+            negativeTiles: typing.Set[Tile],
+    ) -> typing.List[TilePlanInterface]:
+        """Builds post-capture recapture options for cities the enemy recently took from us."""
+        options: typing.List[TilePlanInterface] = []
+        playerIndex = bot.general.player
         for city, history in bot.win_condition_analyzer.city_contestation_history.items():
-            if city in handledCities or len(history) == 0:
+            if len(history) == 0:
                 continue
             if city.player < 0 or bot._map.is_tile_on_team_with(city, playerIndex):
                 continue

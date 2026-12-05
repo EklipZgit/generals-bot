@@ -1892,11 +1892,17 @@ class ArmyTracker(object):
                 emergedAmount = 0 - emergedAmount
 
             logbook.info(f'Respecting maps determined unexplained emergence of {emergedAmount} by player {emergingPlayer} on tile {repr(tile)} (from tile if known {repr(tile.delta.fromTile)})')
+            # Tests/test_ArmyTracker.py::ArmyTrackerTests.test_shouldnt_add_extra_tracker_beside_real_stack -
+            # resolve_fog_emergence can reset the wrong undiscovered fog guess on the source tile, which also
+            # clears delta.toTile before this scanner can move the resolved fog army to the visible emergence
+            # destination. Capture the map-attributed destination up front so the emergence still consumes the
+            # source fog army and emerges under that army's identity instead of minting a separate tracker.
+            emergenceDestTile = tile.delta.toTile
             emergedArmy = self.handle_unaccounted_delta(tile, emergingPlayer, emergedAmount)
             if emergedArmy is not None:
-                if tile.delta.toTile is not None and tile.delta.toTile.player == emergedArmy.player:
-                    self.army_moved(emergedArmy, tile.delta.toTile, trackingArmies)
-                    skip.add(tile.delta.toTile)
+                if emergenceDestTile is not None and emergenceDestTile.player == emergedArmy.player:
+                    self.army_moved(emergedArmy, emergenceDestTile, trackingArmies)
+                    skip.add(emergenceDestTile)
                 else:
                     trackingArmies[tile] = emergedArmy
             skip.add(tile)

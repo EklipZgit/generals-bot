@@ -2319,3 +2319,179 @@ class AllInTests(TestBase):
             appliedMoves[0][0],
             'the first move must launch the 228 mega-stack at (7,11) toward the enemy general, '
             'not dance interior tiles while the enemy fortress grows')
+
+    def test_should_not_reverse_committed_stealth_route_for_city_gather_defense(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        # Pin adjacency ordering so the threat/gather tie-breaks that select the bad
+        # defense leaf are stable regardless of which tests ran before this continuation.
+        previousRandomState = random.getstate()
+        self.addCleanup(random.setstate, previousRandomState)
+        random.seed(0)
+        previousMapRandomization = MapBase.DO_NOT_RANDOMIZE
+        self.addCleanup(_restore_map_randomization, previousMapRandomization)
+        MapBase.DO_NOT_RANDOMIZE = False
+        mapFile = 'GameContinuationEntries/should_not_reverse_committed_stealth_route_for_city_gather_defense___D48mSlH5o---0--432.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_reverse_committed_stealth_route_for_city_gather_defense___D48mSlH5o---0--432.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 432, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=432)
+        # serialized island_ids orphan fog tiles and crash island rebuild; the standard
+        # fresh island build from map init reproduces them fine (see sibling continuation tests).
+        rawMap.resume_data.pop('island_ids', None)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True, botInitOnly=True)
+        # replay moves for the 25 turns after turn 432
+        simHost.queue_player_moves_str(1, '12,10->13,10->14,10->14,11  2,1->2,2  1,2->2,2->3,2->4,2->4,3  14,11->14,12->15,12->15,13->16,13->16,14->16,15->17,15->18,15->18,14->19,14->19,13')  # replay moves: CMO2026
+        # The t432 txtmap is pre-resolution but its serialized committed route is already
+        # post-move. Apply the in-flight t432 bot order with botInitOnly so route execution
+        # does not advance a second step before the first controlled t433 decision.
+        simHost.queue_player_moves_str(general.player, '7,11->6,11')
+        # proof
+        # simHost.queue_player_moves_str(general.player, '6,11->6,10->5,10->4,10->3,10->2,10')
+        # simHost.queue_player_moves_str(general.player, '7,11->6,11->7,11  15,11->15,10  7,11->8,11->9,11->10,11  19,15->19,14->19,13->18,13->18,12->18,11->18,10->17,10')  # replay line for Human.exe
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        simHost.execute_turn(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25)
+        simHost.init_only = False
+        # The first controlled decision is live turn 433. The committed WRP route must
+        # keep stepping west; live instead let a city-defense gather reverse the 55-stack
+        # 6,11 -> 7,11, abort the route, and then walk the attack mass back east.
+        simHost.set_move_assertions([
+            (map.At(6, 11), map.At(6, 10)),
+            (map.At(6, 10), map.At(5, 10)),
+            (map.At(5, 10), map.At(4, 10)),
+            (map.At(4, 10), map.At(3, 10)),
+            (map.At(3, 10), map.At(2, 10)),
+        ])
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=5)
+        self.assertNoFriendliesKilled(map, general)
+
+    def test_should_dive_with_wrp_instead_of_cyclic_pcst(self):
+        previousMapRandomization = MapBase.DO_NOT_RANDOMIZE
+        self.addCleanup(_restore_map_randomization, previousMapRandomization)
+        MapBase.DO_NOT_RANDOMIZE = True
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_dive_with_wrp_instead_of_cyclic_pcst___7yZ8kJv8e---0--796.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_dive_with_wrp_instead_of_cyclic_pcst___7yZ8kJv8e---0--796.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 796, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=796)
+        # Reinforce our general without triggering the separate army-advantage all-in.
+        general.army = 70
+        rawMap.GetTile(general.x, general.y).army = general.army
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 4 turns after turn 796
+        # simHost.queue_player_moves_str(general.player, '2,15->2,14->2,13->2,12->2,11')  # replay line for Human.exe
+        simHost.queue_player_moves_str(1, 'none  none  none  22,10->22,9')  # replay moves: dimmax
+        # proof: the 342-stack can turn east into the row-12 corridor rather than
+        # continuing north to (2,11), as the cyclic PCST did on live turn 799.
+        # simHost.queue_player_moves_str(general.player, '2,15->2,14->2,13->2,12->3,12')
+        bot = self.get_debug_render_bot(simHost, general.player)
+        bot.run_background_work_synchronously = True
+
+        self.begin_capturing_logging()
+        simHost.set_move_assertions([
+            (map.At(2, 15), map.At(2, 14)),
+            map.At(2, 13),
+            map.At(2, 12),
+            map.At(3, 12),
+        ])
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=4)
+        # The sim runs an init no-move pass (receive_update_no_move) and then the real
+        # move pass (make_move) for turn 796; both land in move_history and only the
+        # move pass owns move-selection events like the sync WRP scopes.
+        move_timer = next(move for move in reversed(bot.perf_timer.move_history) if move is not None and move.turn == 796)
+        timings = move_timer.get_events_organized_longest_to_shortest(limit=30, indentSize=2)
+        self.assertTrue(any(line.endswith('WRP hunt route (sync)') for line in timings), timings)
+        self.assertTrue(any(line.endswith('Stealth WRP (sync)') for line in timings), timings)
+        self.assertNoFriendliesKilled(map, general)
+
+    def test_should_probe_inbound_flank_with_out_of_position_army(self) -> None:
+        """Replay the longer window where the hunt can pull the flank defender out of position."""
+        self.addCleanup(_restore_map_randomization, MapBase.DO_NOT_RANDOMIZE)
+        MapBase.DO_NOT_RANDOMIZE = True
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_probe_inbound_flank_with_out_of_position_army___7yZ8kJv8e---0--796.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_probe_inbound_flank_with_out_of_position_army___7yZ8kJv8e---0--796.truemap.txtmap'
+        map, general, _ = self.load_map_and_generals(trueMapFile, 796, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=796)
+        # Match the short repro without triggering the separate army-advantage all-in.
+        general.army = 70
+        rawMap.GetTile(general.x, general.y).army = general.army
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # Replay ends at turn 824; opponents are AFK for the rest of this continuation.
+        # simHost.queue_player_moves_str(general.player, '2,15->2,14->2,13->2,12->2,11  18,13->19,13->20,13->20,12  none  20,12->20,11->19,11  2,11->2,12->2,13->2,14->3,14->2,14->2,13  15,14->16,14  2,13->2,12->2,11  19,11->20,11  19,18->19,19  15,18->16,18  19,19->18,19->17,19  2,11->2,10->2,9  none  22,24->22,23')  # replay line for Human.exe
+        simHost.queue_player_moves_str(1, 'none  none  none  22,10->22,9->22,8->21,8->20,8->20,9->19,9->18,9->17,9->17,10->17,11->17,12->17,13->16,13->16,14->16,15->17,15->17,16->17,17->17,18->17,19->17,20->17,21->18,21->19,21->19,22')  # replay moves: dimmax
+        # proof: keep the intercept, then take the western stack east along row 10
+        # instead of reversing west and later spending the surviving defender on the hunt.
+        # simHost.queue_player_moves_str(
+        #     general.player,
+        #     '2,15->2,14->2,13->2,12->3,12  15,18->16,18  14,15->15,15->15,14->16,14  '
+        #     '3,12->3,13->4,13->4,14->5,14->6,14->6,13  18,13->17,13  '
+        #     '6,13->6,12->7,12->8,12->9,12->9,13->10,13->11,13->12,13->12,12->12,11->12,10  '
+        #     '19,21->18,21  12,10->13,10->14,10->15,10->15,11->15,12->16,12->17,12')
+        bot = self.get_debug_render_bot(simHost, general.player)
+        bot.run_background_work_synchronously = True
+
+        # Desired behavior: the ~241 western stack replaces the pulled flank
+        # defender by moving east along rows 10-12 instead of probe-hunting west,
+        # and no defender stack is spent off (18,13)/(17,13) before it arrives.
+        approachTiles = [map.At(15, 10), map.At(15, 11), map.At(15, 12), map.At(16, 12), map.At(17, 12),
+                         map.At(18, 12), map.At(17, 11), map.At(17, 10), map.At(18, 10), map.At(18, 9),
+                         map.At(19, 9), map.At(19, 13), map.At(20, 13), map.At(20, 12)]
+        defenderTiles = {map.At(18, 13), map.At(17, 13)}
+        replacementArrivalTurn: int | None = None
+
+        def observe_flank_window() -> None:
+            nonlocal replacementArrivalTurn
+            if simHost.sim.turn > 835:
+                # run_between_turns gets one extra post-game invocation at t836.
+                return
+            if replacementArrivalTurn is None and any(
+                    tile.player == general.player and not tile.isGeneral and tile.army >= 120
+                    for tile in approachTiles):
+                replacementArrivalTurn = simHost.sim.turn
+            if replacementArrivalTurn is not None:
+                return
+            move = simHost.sim.moves[general.player]
+            if move is None or bot.defense_override_move:
+                return
+            if move.source not in defenderTiles or move.dest in defenderTiles or move.army_moved < 40:
+                return
+            threat = bot.threat
+            threatInterception = (
+                threat is not None
+                and threat.path.tail is not None
+                and threat.path.tail.tile == general
+                and threat.path.start is not None
+                and threat.path.start.tile.visible
+                and threat.path.tileSet.intersection({move.source, move.dest}))
+            if not threatInterception:
+                self.fail(
+                    f't{simHost.sim.turn}: defender {move.source} -> {move.dest} spent {move.army_moved} army '
+                    'while the replacement had not reached the flank approach')
+
+        simHost.run_between_turns(observe_flank_window)
+
+        self.begin_capturing_logging()
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=40)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertIsNotNone(
+            replacementArrivalTurn,
+            'no friendly army >=120 reached the flank approach tiles during the window - '
+            'the pulled defender was never replaced')
+        self.assertLessEqual(
+            replacementArrivalTurn, 828,
+            f'replacement reached the approach at t{replacementArrivalTurn}, expected by t828')
+
+
+# AllIn baseline history
+# 15f 27p 4ig 26-11-17 after all-in incident fixes

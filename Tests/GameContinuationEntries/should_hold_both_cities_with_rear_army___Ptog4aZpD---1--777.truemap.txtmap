@@ -1,0 +1,59 @@
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+                    b2   M         M                                  M
+     M    M    b3   b2   b2   b2   b2   M         C45  b8   b8   b5   M    a3   aC40 M
+               b2   b2   b2   M              a3        b4   M    a2   a2   a2   a2        a3
+b2   M    M    b2   b5   b4   b5   b2   b112 a2   b3   b4   a4   a4   M    a2   a2   aC37 a2   a3
+b2   b19  b2   b2   M    b4   b2   b1   b1   M    a2   a2   a4   a5   a5   M    a5   M    a2   a3
+M    bC27 b2   b5   b4   b4   M    b1   b1   a2   a7   a7        M    a1   M    a5   a5   aG8  M
+b3   b2   b11  b4   b4   M    M    b1   b1   b1   a2   a2   M         a1   a2   M    M    a1   a5
+b5   b2   b2   bC31 M         b1   b1   b1   b1   M    M              a1   aC9  a1   a1   a1   M
+b5   b2   b2   b19  M              b1   b1   a2   M                   M    a3   a1   M    a4   a4
+b6   b2   b7   b4   b8   M         b1   M    a5   a5   a5   a6   a6   b6   a3   a1   b7   a6   M
+b8   b2   b4   b4   M    M    M    b1   M    M    M    a2   a2   a2   a2   a2   aC5  M    M
+b7   bG22 b4   M         M    b1   b1   b1   a157 a1   a1   a1   a1   a1   a1   a1
+b7   b2   M         b3   b2   b2   a3   a4        M    M    a6   a4   M    a4   a1   a1   M    M
+b7   b2   bC21 M    b3   b2   M    b2   M         M    b6   a4   a4   a4   a4   M    a1
+M    b6   b2   bC19 b2   b2   M    b2   M    M    M    b4   a4   a4   a4   M         a1   M
+     b2   b2   b4   b2   a2   b3   b3   b3   b3   C45  a4   a4   a5   M    M    M    a1   a9
+     M    b3   b7        M    b6   b2   b3   M    b4   b4   b3   b5   M    a4   a1   a1   a1
+          b4   b4        M    b4   b4   b3   b3   b3   b3   b3   b3   a3   a3   M
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+turn=777
+player_index=1
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=0
+mode=1v1
+aUsername=zzd_bot release
+aStars=54
+aScore=523
+aTiles=97
+aStandingArmy=426
+aCityCount=5
+aGeneral=18,5
+aDead=False
+aLeftGame=False
+aLeftGameTurn=-1
+aAggressionFactor=1541.0
+aDelta25Tiles=-7
+aDelta25Score=9
+aCityGainedTurn=740
+aCityLostTurn=738
+aLastSeenMoveTurn=777
+aKnowsKingLocation=True
+bUsername=Human.exe
+bStars=51
+bScore=646
+bTiles=124
+bStandingArmy=522
+bCityCount=5
+bGeneral=1,11
+bDead=False
+bLeftGame=False
+bLeftGameTurn=-1
+bAggressionFactor=0
+bDelta25Tiles=8
+bDelta25Score=20
+bCityGainedTurn=0
+bCityLostTurn=0
+bLastSeenMoveTurn=777
+bKnowsKingLocation=False

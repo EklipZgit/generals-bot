@@ -402,3 +402,69 @@ class GeneralPredictionTests(TestBase):
         ])
         winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=12)
         self.assertNoFriendliesKilled(map, general)
+
+    def test_should_wrp_hunt_forward_without_backtracking(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        # random.shuffle(tile.adjacents) at map load makes BFS/distmap tie-breaks nondeterministic;
+        # pin the seed per the stealth-test precedent so assertions are stable.
+        previousRandomState = random.getstate()
+        self.addCleanup(random.setstate, previousRandomState)
+        random.seed(0)
+        mapFile = 'GameContinuationEntries/should_wrp_hunt_forward_without_backtracking___lfr7ibgSm---5--438.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_wrp_hunt_forward_without_backtracking___lfr7ibgSm---5--438.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 438, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=438)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 30 turns after turn 438
+        simHost.queue_player_moves_str(0, '25,16->25,17->24,17->23,17->24,17->24,18->24,19->24,20  none  24,20->24,21->24,22->24,23->23,23->23,22->23,21->24,21->24,20  none  none  none  none  none  none  none  none  none  none  none  27,24->26,24->25,24->24,24')  # replay moves: skinner2
+        simHost.queue_player_moves_str(4, '5,6->6,6->7,6->7,7->6,7->6,6  none  6,6->6,7->7,7->8,7->9,7->9,6->10,6->10,7->10,8->11,8->10,8->9,8->8,8->7,8->6,8->5,8->5,9->4,9->3,9->3,8->3,7->4,7->3,7->2,7->2,8')  # replay moves: Vedric
+        # simHost.queue_player_moves_str(general.player, '19,19->20,19->20,20->20,19->21,19->22,19->21,19->20,19->20,20->20,21->20,20->20,19->21,19->22,19->23,19->22,19->21,19->22,19->23,19->24,19->24,20->24,21->24,20->25,20->26,20->26,21->26,22->26,23->25,23->24,23->23,23')  # replay line for Human.exe
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=30)
+        self.assertNoFriendliesKilled(map, general)
+
+        # User directive for this repro (live game lfr7ibgSm t438): the hunt must reveal
+        # new potential enemy general locations continuously - "this backtracking shit is
+        # COMPLETELY unacceptable". The live dance was greedy nearest-candidate
+        # re-evaluation: fog roots vanish to 3x3 vision as the army advances, so the
+        # nearest unrevealed root flipped behind the army every other turn. Every move
+        # must be sweep progress: no exact move may repeat and no move may immediately
+        # reverse the previous one.
+        appliedMoves = []
+        for appliedMove in simHost.sim.players[general.player].move_history:
+            if appliedMove is None:
+                appliedMoves.append(None)
+                continue
+            appliedMoves.append(((appliedMove.source.x, appliedMove.source.y), (appliedMove.dest.x, appliedMove.dest.y)))
+
+        seenMovePairs = set()
+        previousPair = None
+        for turnIdx, pair in enumerate(appliedMoves):
+            if pair is None:
+                previousPair = None
+                continue
+            self.assertNotIn(
+                pair,
+                seenMovePairs,
+                f'move {pair[0]}->{pair[1]} repeated at index {turnIdx} - backtracking hunt is back')
+            seenMovePairs.add(pair)
+            if previousPair is not None:
+                self.assertFalse(
+                    pair[0] == previousPair[1] and pair[1] == previousPair[0],
+                    f'move at index {turnIdx} immediately reverses the previous move: '
+                    f'{previousPair[0]}->{previousPair[1]} then {pair[0]}->{pair[1]}')
+            previousPair = pair
+
+        # the army at (19,19) is the hunting spearhead: the first move must launch it
+        # into the fog sweep, not shuffle interior tiles.
+        self.assertIsNotNone(appliedMoves[0], 'turn 438 must produce a move')
+        self.assertEqual(
+            (19, 19),
+            appliedMoves[0][0],
+            'the first move must launch the hunting spearhead at (19,19) into the fog sweep')

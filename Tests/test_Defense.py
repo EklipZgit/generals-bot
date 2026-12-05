@@ -32,6 +32,7 @@ class DefenseTests(TestBase):
 
         bot.info_render_gather_values = True
         bot.info_render_centrality_distances = True
+        bot.info_render_intergeneral_analysis_chokes = True
 
         return bot
 
@@ -1711,8 +1712,6 @@ class DefenseTests(TestBase):
 
         self.assertNoRepetition(simHost)
 
-# 31f - 62p - 4skip
-
     def test_should_gather_to_obvious_attack_path_to_hold_defensively(self):
         # the problem here is it was underestimating the fog risk, and also does not include the non-shortest-route attack path potential by looping up through the 3's, and fails defense
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
@@ -2555,28 +2554,6 @@ class DefenseTests(TestBase):
         winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=13)
         self.assertNoFriendliesKilled(map, general)
 
-    # 36-69-5 as of tweaking chokes and honoring allowNonChoke
-    # 31-74-5 reverted chokeWidth reduction to -2 from -1, which i'm like 100% sure is wrong but it makes the 'one too far' tests pass, lmao.
-    # 50-55 if i switch to gathering to shortest pathway tiles with pathwidth offset
-    # 34-71
-    # 57-49 with chokewidth -1 instead of -2 and the choke defense changes in place
-    # 53-53
-    # 63f-26p-9skip after everything fucked by intercept
-    # 44f-45p-5skip fixed assertion float rounding failures by casting to int lol
-    # 59f 66p 5s with i think broken stuff as far as priority offset goes
-    # 58f, 72p, 5s with fix to intercept overriding defense
-    # 56f, 74p, 5s with another ^
-    # 53f, 77p, 5s still more tweaks to ^
-    # 58f, 72p, 5s LITERALLY THE SAME CODE AS ^
-    # 77f, 64p, 5s after fucking with the intercept instead of chokewidth in distDict and changing the gather-leaf-defense-move-priority-order which needs to be fixed,
-    #         see test test_should_wait_to_gather_tiles_that_are_in_the_shortest_pathway_for_last (?) above. TODO
-    # 88f, 60p, 2s after hating my life. Intercept still fucking things up pretty sure
-    # 97f, 54p, 5s after still hating my life, un-broke the threat dist stuff (but it may be wrong).
-    # 94f, 57p, 5s
-    # 82f, 74p, 5s after preventing gather
-    # 91f, 68p, 4s after fixing iterative gather bug? lol? wtf?
-    # 73f, 91p, 5s after idk things that have happened and adding 5 new tests. Also pruning the bad distDict entries that one would never want to gather to, I guess
-
     def test_should_not_allow_moves_that_get_bot_killed(self):
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
         mapFile = 'GameContinuationEntries/should_not_allow_moves_that_get_bot_killed___l0BMWz6mu---1--347.txtmap'
@@ -3338,17 +3315,6 @@ class DefenseTests(TestBase):
 
         self.assertLess(170, playerMap.At(12, 18).army, 'should have moved the large army towards city still')
 
-# 78f 92p with the flipThingy - 0 instead of - 1, hybrid int, new defense move prio (with root dist base)
-# 76f 94p ^ but with flipThingy = 1
-# 82f 88p ^ with intercept def hybrid fixed so it actually triggers
-# 85f 85p ^ but flipthingy 0 again
-# 82f 88p ^ reverted
-# 98f 74p threatDist and depthDist swapped
-# 87f 84p realDist moved first
-# 84f 124p 4ig nextTileDepthDist + bMap[nextTile] as priority heuristic for defense, plus some choke tweaks
-# 83f 146p 4ig idk been a million changes since then. New priority? Idfk.
-# 77f 151p 5ig idk still, probably just fixed map loader issues.
-# 81f 150p 5ig 26-07-07 idk
     def test_should_gather_through_general_to_defend_general_and_city_and_intercept_and_expand(self):
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
         mapFile = 'GameContinuationEntries/should_gather_through_general_to_defend_general_and_city_and_intercept_and_expand___8gHw2idro---0--931.txtmap'
@@ -3989,3 +3955,88 @@ class DefenseTests(TestBase):
         self.begin_capturing_logging()
         winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=5)
         self.assertNoFriendliesKilled(map, general)
+
+    def test_should_survive_dimmax_general_dive(self):
+        """Survive the recorded general dive from turn 812 of replay 7yZ8kJv8e."""
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_survive_dimmax_general_dive___7yZ8kJv8e---0--812.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_survive_dimmax_general_dive___7yZ8kJv8e---0--812.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 812, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=812)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 12 turns after turn 812
+        # simHost.queue_player_moves_str(general.player, '15,14->16,14  2,13->2,12->2,11  19,11->20,11  19,18->19,19  15,18->16,18  19,19->18,19->17,19  2,11->2,10->2,9  none  22,24->22,23')  # replay line for Human.exe
+        simHost.queue_player_moves_str(1, '16,13->16,14->16,15->17,15->17,16->17,17->17,18->17,19->17,20->17,21->18,21->19,21->19,22')  # replay moves: dimmax
+        # proof: the first seven moves are the supplied line; the next five finish the defense.
+        # simHost.queue_player_moves_str(general.player, '15,14->16,14  15,18->17,18  19,18->19,19->17,19  16,21->17,21')
+        # simHost.queue_player_moves_str(general.player, '16,19->17,19  21,23->20,23->19,23  19,21->18,21  19,22->19,21')
+        self.get_debug_render_bot(simHost, general.player)
+
+        self.begin_capturing_logging()
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=12)
+        self.assertNoFriendliesKilled(map, general)
+
+
+# Defense baseline history (counts may include subtests in older entries)
+# 31f - 62p - 4skip
+
+# 36-69-5 as of tweaking chokes and honoring allowNonChoke
+# 31-74-5 reverted chokeWidth reduction to -2 from -1, which i'm like 100% sure is wrong but it makes the 'one too far' tests pass, lmao.
+# 50-55 if i switch to gathering to shortest pathway tiles with pathwidth offset
+# 34-71
+# 57-49 with chokewidth -1 instead of -2 and the choke defense changes in place
+# 53-53
+# 63f-26p-9skip after everything fucked by intercept
+# 44f-45p-5skip fixed assertion float rounding failures by casting to int lol
+# 59f 66p 5s with i think broken stuff as far as priority offset goes
+# 58f, 72p, 5s with fix to intercept overriding defense
+# 56f, 74p, 5s with another ^
+# 53f, 77p, 5s still more tweaks to ^
+# 58f, 72p, 5s LITERALLY THE SAME CODE AS ^
+# 77f, 64p, 5s after fucking with the intercept instead of chokewidth in distDict and changing the gather-leaf-defense-move-priority-order which needs to be fixed,
+#         see test test_should_wait_to_gather_tiles_that_are_in_the_shortest_pathway_for_last (?) above. TODO
+# 88f, 60p, 2s after hating my life. Intercept still fucking things up pretty sure
+# 97f, 54p, 5s after still hating my life, un-broke the threat dist stuff (but it may be wrong).
+# 94f, 57p, 5s
+# 82f, 74p, 5s after preventing gather
+# 91f, 68p, 4s after fixing iterative gather bug? lol? wtf?
+# 73f, 91p, 5s after idk things that have happened and adding 5 new tests. Also pruning the bad distDict entries that one would never want to gather to, I guess
+
+# 78f 92p with the flipThingy - 0 instead of - 1, hybrid int, new defense move prio (with root dist base)
+# 76f 94p ^ but with flipThingy = 1
+# 82f 88p ^ with intercept def hybrid fixed so it actually triggers
+# 85f 85p ^ but flipthingy 0 again
+# 82f 88p ^ reverted
+# 98f 74p threatDist and depthDist swapped
+# 87f 84p realDist moved first
+# 84f 124p 4ig nextTileDepthDist + bMap[nextTile] as priority heuristic for defense, plus some choke tweaks
+# 83f 146p 4ig idk been a million changes since then. New priority? Idfk.
+# 77f 151p 5ig idk still, probably just fixed map loader issues.
+# 81f 150p 5ig 26-07-07 idk
+
+# 65f 90p 5ig 26-12-04 after checking pruned general-defense deadlines before waiting
+
+    def test_should_expand_defensively_instead_of_getting_self_killed(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_expand_defensively_instead_of_getting_self_killed___gztsKwfEb---1--432.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_expand_defensively_instead_of_getting_self_killed___gztsKwfEb---1--432.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 432, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=432)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 432
+        simHost.queue_player_moves_str(0, '17,6->17,7->17,8->17,9->17,10->17,11->17,12->16,12->16,13->16,14->16,15->16,16->15,16->15,17')  # replay moves: zzd_bot EK
+        # simHost.queue_player_moves_str(general.player, '13,13->13,12->13,11->13,10  18,9->17,9  13,10->13,11->13,12->13,13->13,14->13,15->13,16->13,17->14,17->15,17')  # replay line for Human.exe
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=15)
+        self.assertNoFriendliesKilled(map, general)
+
+        self.assertTileDifferentialGreaterThan(2)

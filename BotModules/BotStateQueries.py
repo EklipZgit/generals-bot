@@ -39,9 +39,7 @@ class BotStateQueries:
 
     @staticmethod
     def is_cyclic_winning_gather_viable(bot: EklipZBot) -> bool:
-        """True while the cyclic winning gather (BotCombatOps.try_get_cyclic_all_in_move)
-        can produce the timed attack gather: the latched cyclic mode, or currently
-        winning on economy + tiles + army."""
+        """Whether the cyclic attack is eligible: latched, or ahead on economy, tiles, and army."""
         # Tests/test_FFA.py::FFATests.test_should_nonstop_all_in_weaker_player_when_three_left
         # a forced FFA endgame all-in must never defer to the target-only cyclic gather.
         if BM.BotFfaEndgame.is_forced_all_in(bot):
@@ -260,13 +258,31 @@ class BotStateQueries:
         # Tests/test_FFA.py::FFATests.test_should_target_brutongaster_adjacent_to_general_t50:
         # the argmax seed must match the turn-scaled is_player_aggressive bar, not the old
         # flat 120 - a 45-factor early-game nibbler is aggressive but must still be selectable.
+        # Tests/test_FFA.py::FFATests.test_should_keep_targeting_general_threat_over_border_nibbler:
+        # raw aggression_factor is a body count, not a threat measure: a distant border nibbler
+        # can outscore an enemy whose army is literally adjacent to our general. Supplement each
+        # aggressor's effective factor by the SAME +1000 the capture handler charges for taking
+        # our tiles within 3 euclid of the general when their CURRENT land already sits inside
+        # that radius - one move from the general is lethal no matter what the historical
+        # accounting says, and this keeps the comparison correct for threats whose captures
+        # happened before the proximity charge existed (or across a resume).
         bestAggro = -1
         bestAggroFactor = BM.BotTimings.BotTimings.get_aggression_threshold(bot._map.turn)
         for player in bot._map.players:
             if player.dead or player.index == bot._map.player_index or player.index in bot._map.teammates or len(player.tiles) == 0:
                 continue
-            if BM.BotTimings.BotTimings.is_player_aggressive(bot, player.index) and player.aggression_factor > bestAggroFactor:
-                bestAggroFactor = player.aggression_factor
+            if not BM.BotTimings.BotTimings.is_player_aggressive(bot, player.index):
+                continue
+            effectiveAggro = player.aggression_factor
+            nearestGeneralDistExp = 99999.0
+            for tile in player.tiles:
+                curDistExp = bot._map.euclidDistExp(tile.x, tile.y, bot.general.x, bot.general.y)
+                if curDistExp < nearestGeneralDistExp:
+                    nearestGeneralDistExp = curDistExp
+            if nearestGeneralDistExp <= 9.0:
+                effectiveAggro += 1000
+            if effectiveAggro > bestAggroFactor:
+                bestAggroFactor = effectiveAggro
                 bestAggro = player.index
         if bestAggro != -1:
             bot.ffa_exclusive_target_lock = bestAggro

@@ -30,6 +30,7 @@ from BehaviorAlgorithms.Flow.NetworkXFlowDirectionFinder import NetworkXFlowDire
 from BehaviorAlgorithms.Flow.PyMaxFlowDirectionFinder import PyMaxFlowDirectionFinder
 from BehaviorAlgorithms.Flow.OrToolsFlowDirectionFinder import OrToolsFlowDirectionFinder
 from BehaviorAlgorithms.IterativeExpansion import ArmyFlowExpanderLastRun, FlowExpansionPlanOptionCollection, ITERATIVE_EXPANSION_EN_CAP_VAL
+from BehaviorAlgorithms.LaunchPlanOption import LaunchPlanOption
 from Interfaces import MapMatrixInterface, TilePlanInterface
 from MapMatrix import MapMatrix
 from Path import Path
@@ -3044,6 +3045,12 @@ class ArmyFlowExpanderV2:
         for opt in additional_options:
             if opt is None:
                 continue
+            # A deferred launch must fit its work after its legal start; slack before
+            # then remains available for compatible work in the same solve.
+            if isinstance(opt, LaunchPlanOption):
+                launchWait = max(0, opt.launch_turn - self.map.turn)
+                if opt.length > self.map.remainingCycleTurns - launchWait:
+                    continue
             # Skip options that exceed turn budget
             total_turns = opt.length + opt.requiredDelay
             if total_turns > turns:
@@ -3464,10 +3471,42 @@ class ArmyFlowExpanderV2:
                 external_value = int(1000 * ext_opt.econ_value) - ext_opt.turns
                 values.append(external_value)
                 econ_values.append(ext_opt.econ_value)
-                # External options don't have island-based gather/capture chains
-                friendly_island_sets.append(frozenset())
-                target_island_sets.append(frozenset())
-                item_tile_sets.append(frozenset(tile.tile_index for tile in ext_opt.tile_set))
+                # Tests/test_Expansion.py::ExpansionTests.test_first_fifty_should_not_do_stupid_stuff_out_of_cave:
+                # externals must declare the same island-level conflict footprint as flow entries.
+                # Army in an island is a shared pool: a multi-turn plan transiting friendly islands
+                # consumes those islands' army even where its exact path skips some tiles, so
+                # exact-tile conflict footprints let CP-SAT double-spend the same island army into
+                # both the external and overlapping fresh flow entries (physically impossible
+                # parallel plans - phantom combined value, worse real execution). Expand the
+                # footprint to every tile of every island the plan touches, split friendly vs
+                # target exactly like flow gather/capture chains.
+                ext_friendly_islands: set[int] = set()
+                ext_target_islands: set[int] = set()
+                ext_all_tiles: set[int] = set()
+                # UnitTests/test_FlowExpansion.py::FlowExpansionTests.test_should_use_all_of_your_fucking_army_what_the_actual_fucking_fuck:
+                # single-turn externals (leaf capture paths) consume only their exact source tile's
+                # army in the turn they execute - they have no future-turn dependency on island
+                # army positions, so exact-tile conflicts suffice and island-expanding them would
+                # wrongly mutex unrelated plans drawing on the rest of the island, preventing the
+                # solver from using all available army. Only multi-turn externals (persisted
+                # expansion continuations etc) interact with the island army pool across future
+                # turns. Capture tiles are never island-expanded: captures are tile-exact
+                # resources (a captured neutral is captured; other plans cannot also capture it,
+                # and no army pooling exists on hostile ground).
+                expand_islands = ext_opt.turns > 1
+                for tile in ext_opt.tile_set:
+                    island = self.island_builder.tile_island_lookup.raw[tile.tile_index] if self.island_builder is not None else None
+                    if island is None or not expand_islands or island.team != self.team:
+                        ext_all_tiles.add(tile.tile_index)
+                        if island is not None and island.team != self.team:
+                            ext_target_islands.add(island.unique_id)
+                        continue
+                    ext_friendly_islands.add(island.unique_id)
+                    for island_tile in island.tile_set:
+                        ext_all_tiles.add(island_tile.tile_index)
+                friendly_island_sets.append(frozenset(ext_friendly_islands))
+                target_island_sets.append(frozenset(ext_target_islands))
+                item_tile_sets.append(frozenset(ext_all_tiles))
                 is_external_item[idx] = True
                 # Army source for freed-turn excess-length pricing: the island of
                 # the plan's first move source tile (the pool it departs). A move

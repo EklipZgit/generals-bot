@@ -800,8 +800,13 @@ class BotGatherOps:
                         isAllFriendly = False
                         break
 
-                if isAllFriendly and targetPlayerTerrRaw[tile.tile_index] > 3:
-                    matRaw[tile.tile_index] += min(0.49, 0.04 * targetPlayerTerrRaw[tile.tile_index])
+                # Tests/test_Gather.py::GatherTests.test_should_gather_15_0_instead_of_expandable_18_1:
+                # the deep-territory gather preference must be a tiebreak hint, not half an army
+                # of phantom value, and must never apply to tiles with army <= 1: those transport
+                # zero army when traversed, so bonusing them makes paths through drained 1s
+                # outscore paths through gatherable 2s.
+                if isAllFriendly and tile.army > 1 and targetPlayerTerrRaw[tile.tile_index] > 3:
+                    matRaw[tile.tile_index] += min(0.15, 0.01 * targetPlayerTerrRaw[tile.tile_index])
 
                 if not isAllFriendly and not isNonDomFfa:
                     matRaw[tile.tile_index] -= 0.25
@@ -823,7 +828,13 @@ class BotGatherOps:
             if leafMove.source.army <= 1:
                 continue
 
-            matRaw[leafMove.source.tile_index] -= 1.0 / leafMove.source.army
+            # Tests/test_Gather.py::GatherTests.test_should_gather_15_0_instead_of_expandable_18_1:
+            # the expansion-leaf gather penalty is a small hint per leaf edge, scaled by army so
+            # big stacks (which should gather anyway per the econ axioms) barely notice it while
+            # border 2s still feel it. Tiles with more capture edges get penalized per edge on
+            # purpose: they keep expansion options open on future rounds even if one edge is
+            # used, so they are more valuable to expand first.
+            matRaw[leafMove.source.tile_index] -= 0.5 / leafMove.source.army
 
         return matrix
 

@@ -1,8 +1,15 @@
 from Sim.GameSimulator import GameSimulatorHost
 from TestBase import TestBase
+from bot_ek0x45 import EklipZBot
 
 
 class DefenseUnitTests(TestBase):
+    def get_debug_render_bot(self, simHost: GameSimulatorHost, player: int = -2) -> EklipZBot:
+        """Show intergeneral choke outlines when debugging defense."""
+        bot = super().get_debug_render_bot(simHost, player)
+        bot.info_render_intergeneral_analysis_chokes = True
+        return bot
+
     def test_does_not_explode_next_to_general(self):
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and False
         mapFile = 'Defense/GatherScenarios/ExplodesNextToGeneral.txtmap'

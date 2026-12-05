@@ -196,8 +196,8 @@ class Player(object):
         self.has_kill: bool | None = None
         self.knowsKingLocation: bool = False
         self.knowsAllyKingLocation: bool = False
-        self.aggression_factor: int = 0
-        """"""
+        self.aggression_factor: float = 0
+        """Hostility from enemy captures and provocation from our captures of their land."""
         self.last_seen_move_turn: int = 0
         """True if this player knows the map.player_index players general location. False otherwise."""
         self.king_location_revealed_turn: int = -1
@@ -1372,19 +1372,11 @@ AttributeError: 'Map' object has no attribute 'grid'
         if not bypassDeltas:
             if self.is_city_bonus_turn:
                 for curTile in self.tiles_by_index:
-                    if curTile.isCity or curTile.isGeneral:
-                        if not curTile.visible and curTile.player >= 0:
-                            curTile.army += 1
                     if curTile.isSwamp:
                         if not curTile.visible and curTile.player >= 0:
                             curTile.army -= 1
                             if curTile.army <= 0:
                                 curTile.player = -1
-
-            if self.is_army_bonus_turn:
-                for curTile in self.tiles_by_index:
-                    if not curTile.visible and curTile.player >= 0 and not curTile.isDesert:
-                        curTile.army += 1
 
         for curTile in self.tiles_by_index:
             # if curTile.isSwamp:
@@ -1411,6 +1403,24 @@ AttributeError: 'Map' object has no attribute 'grid'
 
         if not bypassDeltas:
             self.detect_movement_and_populate_unexplained_diffs()
+
+            # Tests/test_ArmyTracker.py::ArmyTrackerTests.test_should_not_duplicate_army_when_en_chasing_near_fog -
+            # moves and fights resolve BEFORE army growth in real generals.io ("each turn, both
+            # players' moves and any fights are resolved first; army growth is applied afterward"),
+            # and the game server sim matches that. Applying fog production after movement detection
+            # keeps source remnants and fight outcomes consistent: e.g. a fog general with 40 that
+            # attacks out all-but-one sends 39 and only then grows its remnant to 2, instead of the
+            # pre-incremented 41 mis-deriving a 40-man move and a remnant of 1.
+            if self.is_city_bonus_turn:
+                for curTile in self.tiles_by_index:
+                    if curTile.isCity or curTile.isGeneral:
+                        if not curTile.visible and curTile.player >= 0:
+                            curTile.army += 1
+
+            if self.is_army_bonus_turn:
+                for curTile in self.tiles_by_index:
+                    if not curTile.visible and curTile.player >= 0 and not curTile.isDesert:
+                        curTile.army += 1
 
         self.update_reachable()
 

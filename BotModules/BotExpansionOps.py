@@ -13,6 +13,7 @@ import logbook
 
 from ArmyAnalyzer import ArmyAnalyzer
 from BehaviorAlgorithms.FlowExpansion import ArmyFlowExpanderV2, get_tile_army_mapmatrix
+from BehaviorAlgorithms.ExpansionPlanPersistence import advance_and_revalue_options, extract_persisted_option, PersistedExpansionPlanOption, ReinjectedPlanOption
 from BotModules.BotDefenseQueries import BotDefenseQueries
 from BotModules.BotStateQueries import BotStateQueries
 from BotModules.BotTimings import BotTimings
@@ -22,13 +23,17 @@ from BotModules.BotDefense import BotDefense
 from BotModules.BotComms import BotComms
 from BotModules.BotCombatOps import BotCombatOps
 from BotModules import BotFfaKillGather
+from BotModules import BotProbeHunt
+from BotModules.BotGeneralSafety import get_reserved_tiles
 
 from BotModules.BotGatherOps import BotGatherOps
 from BotModules.BotRepetition import BotRepetition
 from BotModules.BotTargeting import BotTargeting
 from DangerAnalyzer import ThreatType
 from Behavior.ArmyInterceptor import InterceptionOptionInfo, ThreatBlockInfo
+from Behavior.OffenseAnalyzer import OffenseAnalyzer, OffensiveThreatOptionInfo
 from BehaviorAlgorithms.IterativeExpansion import ArmyFlowExpander, ITERATIVE_EXPANSION_EN_CAP_VAL
+from BehaviorAlgorithms.LaunchPlanOption import LaunchPlanOption
 from Gather import GatherCapturePlan
 from Interfaces import TilePlanInterface
 from MapMatrix import MapMatrix, MapMatrixInterface
@@ -352,15 +357,17 @@ class BotExpansionOps:
             return None
 
         turnsLeft = bot.timings.get_turns_left_in_cycle(bot._map.turn)
-        utilizationCutoff = turnsLeft - turnsLeft // 7
-        value = bot.expansion_plan.en_tiles_captured * 2 + bot.expansion_plan.neut_tiles_captured
+        value = bot.expansion_plan.cumulative_econ_value
+        cutoffVt = 1.5
         haveFullExpPlanAlready = False
         if (
                 bot.expansion_plan.turns_used >= turnsLeft - bot.player.cityCount * 2
                 and bot.expansion_plan.en_tiles_captured > bot.expansion_plan.neut_tiles_captured // 3
                 and bot.expansion_plan.en_tiles_captured * 2 + bot.expansion_plan.neut_tiles_captured > turnsLeft - 2
-                and value > utilizationCutoff
+                and value / turnsLeft > cutoffVt
                 and BotTimings.calculate_greedy_turns_available(bot, ) > 0
+                and bot.last_leaf_gather_move is not None
+                and bot.last_leaf_gather_move.dest in bot.target_player_gather_targets
         ):
             haveFullExpPlanAlready = True
 
@@ -371,11 +378,9 @@ class BotExpansionOps:
         if haveFullExpPlanAlready or havePotentialIntercept or ((bot.curPath is None or bot.curPath.start is None or bot.curPath.start.next is None) and not bot.defend_economy or bot._map.turn < 100):
             expNegs = set(defenseCriticalTileSet)
             logbook.info(f'DEFENSE_NEG_COPY context=main_timing_expansion source=defenseCriticalTileSet copiedTiles={[str(t) for t in expNegs]}')
-            if not haveFullExpPlanAlready or BotStateQueries.is_all_in(bot, ):
-                with bot.perf_timer.begin_move_event('checking launch move'):
-                    attackLaunchMove = BotCombatOps.check_for_attack_launch_move(bot, expNegs)
-                if attackLaunchMove is not None and not haveFullExpPlanAlready:
-                    return attackLaunchMove
+            # BotCombatOps.check_for_attack_launch_move is a no-op (its launch branch is
+            # commented out); launches are now FlowExpansion LaunchPlanOption candidates
+            # valued and timed inside try_find_expansion_move instead.
 
             with bot.perf_timer.begin_move_event("try_find_expansion_move main timing"):
                 timeLimit = min(BotTimings.get_remaining_move_time(bot), bot.expansion_full_time_limit)
@@ -384,7 +389,7 @@ class BotExpansionOps:
             if move is not None:
                 if not bot.timings.in_expand_split(bot._map.turn) and haveFullExpPlanAlready:
                     cycleTurn = bot.timings.get_turn_in_cycle(bot._map.turn)
-                    bot.viewInfo.add_info_line('Due to full expansion plan, moving down launch/gather split.')
+                    bot.viewInfo.add_info_line(f'MOVED SPLIT BECAUSE EXP {value}v/{bot.expansion_plan.turns_used}t {value/bot.expansion_plan.turns_used:.1f} > {cutoffVt}')
                     bot.timings.launchTiming = max(20, cycleTurn)
                     bot.timings.splitTurns = cycleTurn
                 return move
@@ -498,7 +503,19 @@ class BotExpansionOps:
                     return move
 
         BotExpansionOps._add_expansion_threat_negs(bot, expansionNegatives)
-        if timeLimit > 0.05 or bot.expansion_plan is None or bot.expansion_plan.calculated_turn != bot._map.turn:
+        # The quick-expansion check in bot_ek0x45 rebuilds timings AFTER building
+        # the plan, so a plan built earlier THIS turn can carry a stale scheduled
+        # launch turn. ExpansionPotential.launch_start_turn captures the schedule
+        # at build time (same-turn ephemeral metadata, never serialized); a
+        # mismatch against the live schedule means timings moved and the plan
+        # must rebuild once so launch candidates re-rank against current timing.
+        planBefore = bot.expansion_plan
+        launchTimingStale = (
+            planBefore is not None
+            and planBefore.calculated_turn == bot._map.turn
+            and planBefore.launch_start_turn is not None
+            and planBefore.launch_start_turn != BotExpansionOps.get_scheduled_launch_turn(bot))
+        if timeLimit > 0.05 or bot.expansion_plan is None or bot.expansion_plan.calculated_turn != bot._map.turn or launchTimingStale:
             bot.expansion_plan = BotExpansionOps.build_expansion_plan(bot, timeLimit, expansionNegatives, pathColor=(50, 30, 255), overrideTurns=overrideTurns)
         else:
             bot.info(f"Skipping expansion plan build because timeLimit is {timeLimit}, reusing quick expand plan")
@@ -526,13 +543,28 @@ class BotExpansionOps:
                     f'path={path} allPaths={len(allPaths)} includesIntercept={bot.expansion_plan.includes_intercept}'
                 )
             inLaunchSplit = bot.timings.in_launch_split(bot._map.turn)
-            if pathMove.source.isGeneral and not inLaunchSplit and len(allPaths) > 1 and not bot.expansion_plan.includes_intercept:
-                if bot.last_flow_expander is not None and bot.last_flow_expander.log_debug:
-                    logbook.warning(
-                        f'BOT_EXP_EXEC_SWAP_GENERAL_SOURCE old_first={pathMove} '
-                        f'new_first={allPaths[1].get_first_move()} old_path={path} new_path={allPaths[1]}'
-                    )
-                path = allPaths[1]
+            # A selected LaunchPlanOption is never swapped away: its launch_turn gate was
+            # already enforced by the ranker, and swapping would strand the committed
+            # general-origin route. For non-launch general-source picks, the legacy swap
+            # now chooses the first NON-launch alternative with a first move so a launch
+            # sitting in all_paths cannot bypass timing via this shortcut.
+            if (not isinstance(path, LaunchPlanOption)
+                    and pathMove.source.isGeneral and not inLaunchSplit
+                    and len(allPaths) > 1 and not bot.expansion_plan.includes_intercept):
+                swapPath = None
+                for altPath in allPaths:
+                    if altPath is path or isinstance(altPath, LaunchPlanOption):
+                        continue
+                    if altPath.get_first_move() is not None:
+                        swapPath = altPath
+                        break
+                if swapPath is not None:
+                    if bot.last_flow_expander is not None and bot.last_flow_expander.log_debug:
+                        logbook.warning(
+                            f'BOT_EXP_EXEC_SWAP_GENERAL_SOURCE old_first={pathMove} '
+                            f'new_first={swapPath.get_first_move()} old_path={path} new_path={swapPath}'
+                        )
+                    path = swapPath
 
             move = path.get_first_move()
             if BotStateQueries.is_all_in(bot, ) and move.move_half:
@@ -546,6 +578,11 @@ class BotExpansionOps:
                     )
                 bot.info(
                     f"EXP {path.econValue:.2f}/{path.length}t {move} neg ({expansionNegStr})")
+                if isinstance(path, LaunchPlanOption):
+                    # Launch options execute by committing the serialized curPath so the
+                    # route progresses normally on later turns instead of restarting
+                    # from the general each turn.
+                    return BotExpansionOps.commit_launch(bot, path, move)
                 return move
             else:
                 if bot.last_flow_expander is not None and bot.last_flow_expander.log_debug:
@@ -641,12 +678,17 @@ class BotExpansionOps:
             includeExtraGenAndCityArmy: bool = False,
             skip_remaining_time_check: bool = False,
             includeNeutralCityCapture: bool = True,
+            logDeferredLaunchDecision: bool = True,
     ) -> ExpansionPotential:
         """
         @param includeNeutralCityCapture: when False, omit only the neutral-city
         capture option (bot.city_capture_plan_option, or quick-kill whose target is
         neutral); used by the CITY_ROUND_OPPORTUNITY_COST affordability rebuild in
         Tests/test_CityRoundDecisions.py::test_should_expand_instead_of_committing_to_slow_neutral_city_t115
+        @param logDeferredLaunchDecision: when False, suppress the EXP LAUNCH DEFER
+        decision line; used by the CITY_ROUND_OPPORTUNITY_COST affordability probe
+        whose plan may be discarded - the outermost build emits the line exactly
+        once on whichever plan is finally returned.
         """
         territoryMap = bot.territories.territoryMap
 
@@ -714,6 +756,8 @@ class BotExpansionOps:
                     interceptOptionsSet.add(option)
                     interceptOptionsToLog.append(option)
 
+            addlOptions.extend(bot.offense_evasion_options)
+            addlOptions.extend(BotExpansionOps._get_offensive_scout_options(bot, expansionNegatives, remainingCycleTurns))
             botInfoInterceptOptions = set(BotExpansionOps._get_condensed_intercept_options_for_info(interceptOptionsToLog))
             i = 0
             for option in interceptOptionsToLog:
@@ -866,8 +910,59 @@ class BotExpansionOps:
                                 bot.viewInfo.add_targeted_tiles_with_legend(enemyFogAttackFromTiles, f'FE enemy fog @{enemyFogAttackFromTiles[0]} e{econBonus:.2f} a{predictedArmy} fogDist {distToEnFog} inTurns {inTurns}', TargetStyle.PURPLE)
 
 
+                        # Tests/test_Expansion.py::ExpansionTests.test_should_flow_toward_enemy_chain_not_gather_off_attack_line:
+                        # recapture lines are round-pinned by WinConditionAnalyzer on army bonus turns: enemy tiles
+                        # closer to us than to the enemy general that the enemy will not attack down this round
+                        # (lines of small tiles off their main rally corridor). Capturing them before round end is
+                        # a double income swing and they are uncontested by construction, so boost their capture
+                        # value in the flow matrix and the grouped knapsack dedicates nearby army to taking them
+                        # instead of treating them as ordinary captures.
+                        if len(bot.win_condition_analyzer.recapture_lines) > 0:
+                            if bonusCapturePointMatrixForFlow is bonusCapturePointMatrix:
+                                bonusCapturePointMatrixForFlow = bonusCapturePointMatrix.copy()
+                            recaptureBonusPerTile = float(remainingCycleTurns) / 4
+                            for recaptureLine in bot.win_condition_analyzer.recapture_lines:
+                                for recapTile in recaptureLine.tiles:
+                                    bonusCapturePointMatrixForFlow.raw[recapTile.tile_index] += recaptureBonusPerTile
+                            logbook.info(
+                                f'FE recapture line bonus: {sum(len(l.tiles) for l in bot.win_condition_analyzer.recapture_lines)} tiles '
+                                f'in {len(bot.win_condition_analyzer.recapture_lines)} lines, +{recaptureBonusPerTile:.2f}e/tile'
+                            )
+
                         # Pass external plan options into FlowExpansion for integrated knapsacking
                         additionalOptionsToInclude = list(addlOptions)
+                        # Every normal launch competes as a FlowExpansion knapsack candidate:
+                        # the full general-origin route valued as path-capture econ plus
+                        # extrapolated enemy captures for each feasible follow-up count.
+                        # A deferred launch only consumes post-launch-turn capacity in the
+                        # converter (FlowExpansion._convert_additional_options_to_external),
+                        # so pre-launch slack stays available to compatible plans in the
+                        # same solve while the route footprint still reserves the corridor.
+                        additionalOptionsToInclude.extend(
+                            BotExpansionOps.get_launch_plan_options(bot, expansionNegatives, remainingCycleTurns))
+                        # Tests/test_Expansion.py::ExpansionTests.test_should_not_expand_then_launch_with_same_army:
+                        # re-inject last turn's selected flow-expansion knapsack plans with values
+                        # recalculated on the current board, as raw additional options. A committed
+                        # cohesive plan can then only be dropped on recalculated merit instead of
+                        # vanishing from the candidate pool when the re-solve's flow lines shift.
+                        # Valid only contiguously (selected exactly last turn) and never across the
+                        # army-bonus boundary, where regen invalidates the army accounting.
+                        if (len(bot.persisted_expansion_options) > 0
+                                and not bot._map.is_army_bonus_turn
+                                and bot.persisted_expansion_options[0].selected_turn == bot._map.turn - 1):
+                            lastSubmittedMove = None
+                            if bot._map.turn - 1 in bot.history.move_history:
+                                lastSubmittedMove = bot.history.move_history[bot._map.turn - 1][0]
+                            reinjectedOptions = advance_and_revalue_options(
+                                bot._map,
+                                bot.persisted_expansion_options,
+                                lastSubmittedMove,
+                                bot.player.index,
+                                bonusCapturePointMatrixForFlow,
+                                ITERATIVE_EXPANSION_EN_CAP_VAL)
+                            for reinjected in reinjectedOptions:
+                                additionalOptionsToInclude.append(reinjected)
+                                bot.info(f'opt persisted {reinjected.econValue / max(reinjected.length, 1):.2f} ({reinjected.econValue:.1f}e/{reinjected.length}t) {reinjected}')
                         if bot.expansion_allow_leaf_moves:
                             for leafMove in bot.captureLeafMoves:
                                 if leafMove.source.army - 1 <= leafMove.dest.army:
@@ -942,6 +1037,23 @@ class BotExpansionOps:
                             bot.info(f'FE: {opt.econValue / max(opt.length, 1):.2f} ({opt.econValue:.1f}e/{opt.length}t) {opt}  {sorted_tiles_text}')
 
                         addlOptions = list(optCollection.expansion_options)
+                        # Persist this turn's selection for next turn's re-injection (see above).
+                        # Only solver-materialized flow plans (GatherCapturePlan) and re-injected
+                        # persisted continuations count; externals (intercepts, city plans, leaf
+                        # paths, edge-cap combos) pass through or are re-derived fresh every turn
+                        # and are deliberately excluded. Identity comparison works because
+                        # materialization returns external input objects unchanged.
+                        inputExternalIds = {id(o) for o in additionalOptionsToInclude if not isinstance(o, ReinjectedPlanOption)}
+                        newPersisted: typing.List[PersistedExpansionPlanOption] = []
+                        for opt in optCollection.expansion_options:
+                            if id(opt) in inputExternalIds:
+                                continue
+                            if not isinstance(opt, (GatherCapturePlan, ReinjectedPlanOption)):
+                                continue
+                            extracted = extract_persisted_option(opt, bot._map.turn)
+                            if extracted is not None:
+                                newPersisted.append(extracted)
+                        bot.persisted_expansion_options = newPersisted
                         bot.last_flow_expander = flowExpander
                         bot.last_flow_opt_collection = optCollection
                     except Exception as flowEx:
@@ -1050,7 +1162,7 @@ class BotExpansionOps:
                     f'enCaps={expUtilPlan.en_tiles_captured} neutCaps={expUtilPlan.neut_tiles_captured}'
                 )
 
-            bot.viewInfo.add_stats_line(f'EXP AVAIL {expUtilPlan.turns_used} {expUtilPlan.cumulative_econ_value:.2f} - (en{expUtilPlan.en_tiles_captured} neut{expUtilPlan.neut_tiles_captured})')
+            bot.viewInfo.add_stats_line(f'EXP AVAIL  {expUtilPlan.cumulative_econ_value:.1f}v/{expUtilPlan.turns_used}t ({expUtilPlan.cumulative_econ_value / bot._map.remainingCycleTurns:.2f}vt for {bot._map.remainingCycleTurns}t)  {expUtilPlan.turns_used}t - (en{expUtilPlan.en_tiles_captured} neut{expUtilPlan.neut_tiles_captured})  =  ')
 
             # Emit the FFA kill-gather diagnostic line right under EXP AVAIL.
             # Tests/test_FFA.py::FFATests.test_should_all_in_nearby_players_as_fast_as_possible
@@ -1068,6 +1180,11 @@ class BotExpansionOps:
             expUtilPlan.cumulative_econ_value,
             turn=bot._map.turn,
         )
+        if bot.expansion_use_iterative_flow:
+            # Only iterative-flow plans can contain LaunchPlanOption candidates;
+            # stamp the schedule they were built under for the same-turn stale
+            # timing check in try_find_expansion_move.
+            plan.launch_start_turn = BotExpansionOps.get_scheduled_launch_turn(bot)
 
         anyIntercept = isinstance(plan.selected_option, InterceptionOptionInfo)
         # Track whether we found a non-delayed intercept that can be executed immediately.
@@ -1083,6 +1200,10 @@ class BotExpansionOps:
 
         if len(addlOptions) > 0:
             for otherPath in plan.all_paths:
+                # LaunchPlanOption routes are never rewritten into fake indirect
+                # intercepts; they keep their concrete general-origin footprint.
+                if isinstance(otherPath, LaunchPlanOption):
+                    continue
                 if otherPath in interceptOptionsSet:
                     for planOpt in bot.intercept_plans.values():
                         interceptOption = planOpt.get_intercept_option_by_path(otherPath)
@@ -1185,9 +1306,6 @@ class BotExpansionOps:
             if not anyIntercept:
                 bot.viewInfo.add_info_line(f'no exp intercept.. despite {len(addlOptions)} opts?')
 
-        if not anyIntercept:
-            plan = BotExpansionOps.check_launch_against_expansion_plan(bot, plan, expansionNegatives)
-
         for path in plan.all_paths:
             plan.preferred_tiles.update(path.tileSet)
 
@@ -1207,8 +1325,102 @@ class BotExpansionOps:
         # unchosen option never commits.
         # Tests/test_FFA.py::FFATests.test_should_all_in_nearby_players_as_fast_as_possible
         BotFfaKillGather.process_selected_plan(bot, plan)
+        if bot.offense_evasion_options and not BotFfaKillGather.is_committed(bot):
+            # Tests/test_OffenseAnalyzer.py::test_should_open_evasion_instead_of_diving_through_blocker
+            # Only promote packed routes; if both offensive evasion and intercept fit, move the forcing stack first.
+            packedEvasion = max(
+                (option for option in plan.all_paths
+                 if isinstance(option, OffensiveThreatOptionInfo) and not option.scout_reveals),
+                key=lambda option: (option.econValue / option.length, option.econValue),
+                default=None,
+            )
+            if packedEvasion is not None:
+                plan.selected_option = packedEvasion
+                plan.includes_intercept = True
+
+        # A deferred launch that survived the solve into the final bundle gets a
+        # decision line: it was offered to the knapsack but is correctly held
+        # for its launch_turn - never executed early through any branch.
+        # Tests/test_Expansion.py::test_should_offer_full_launch_route_to_expansion_before_launch_timing
+        if logDeferredLaunchDecision:
+            for deferredLaunch in plan.all_paths:
+                if isinstance(deferredLaunch, LaunchPlanOption) and deferredLaunch.launch_turn > bot._map.turn:
+                    bot.viewInfo.add_info_line(
+                        f'EXP LAUNCH DEFER {deferredLaunch.econValue:.2f}v/{deferredLaunch.length}t until t{deferredLaunch.launch_turn}')
 
         return plan
+
+    @staticmethod
+    def _get_offensive_scout_options(bot: EklipZBot, expansion_negatives: set[Tile], turns: int) -> list[OffensiveThreatOptionInfo]:
+        """Offer hidden-general scouting routes from large armies already in enemy territory.
+
+        A stack sitting deep in enemy land can spend a move (or two) stepping through
+        friendly-owned tiles to bring hidden general-position hypotheses into 3x3 vision.
+        Revealing a candidate either locates the general or rules out that tile. This can
+        be worth a move even without a capture. These options compete in the normal
+        expansion knapsack by econValue;
+        they are deliberately excluded from the packed-evasion promotion so scouting
+        never overrides a forcing evasion or intercept selection.
+        """
+        options: list[OffensiveThreatOptionInfo] = []
+        if turns <= 0 or not bot.largePlayerTiles:
+            return options
+
+        # Snapshot the FFA pacifism policy once so route negatives and the per-player
+        # attackability skip agree on the same unattackable set this turn. Reserved
+        # defense tiles block traversal too, not just source selection.
+        ffaUnattackablePlayers = BotStateQueries.get_ffa_unattackable_players(bot)
+        routeNegatives = expansion_negatives | get_reserved_tiles(bot)
+        if ffaUnattackablePlayers:
+            routeNegatives.update(tile for tile in bot._map.pathable_tiles if tile.player in ffaUnattackablePlayers)
+
+        sourcesByTerritoryPlayer: dict[int, list[Tile]] = {}
+        for tile in bot.largePlayerTiles:
+            if (tile.isGeneral or tile.army < BotProbeHunt.PROBE_MIN_ARMY or tile in routeNegatives
+                    or tile.player != bot._map.player_index):
+                continue
+            territoryPlayer = bot.territories.get_tile_territory(tile)
+            if territoryPlayer < 0 or bot._map.is_player_on_team_with(territoryPlayer, bot.player.index):
+                continue
+            sourcesByTerritoryPlayer.setdefault(territoryPlayer, []).append(tile)
+        if not sourcesByTerritoryPlayer:
+            return options
+
+        analyzer: OffenseAnalyzer | None = None
+        for player in sorted(sourcesByTerritoryPlayer):
+            playerObj = bot._map.players[player]
+            if playerObj.dead or playerObj.general is not None:
+                # Dead players have no general to hunt; a known general location needs no scouting.
+                continue
+            if ffaUnattackablePlayers is not None and player in ffaUnattackablePlayers:
+                continue
+            candidates = tuple(sorted(
+                (t for t in bot.armyTracker.valid_general_positions_by_player[player]
+                 if not t.discovered and not t.visible and not t.isObstacle),
+                key=lambda t: t.tile_index))
+            if len(candidates) < 2:
+                # Fewer than two hidden hypotheses left means the general is effectively determined.
+                continue
+
+            sources = sourcesByTerritoryPlayer[player]
+            minSourceArmy = min(tile.army for tile in sources)
+            targetTeam = bot._map.team_ids_by_player_index[player]
+            blockers = tuple(sorted(
+                (army for army in bot.armyTracker.armies.values()
+                 if not army.scrapped and army.player >= 0
+                 and bot._map.is_player_on_team(army.player, targetTeam)
+                 and army.value >= max(8, minSourceArmy // 3)),
+                key=lambda army: army.tile.tile_index))
+
+            if analyzer is None:
+                analyzer = OffenseAnalyzer(bot._map, bot.board_analysis, bot.armyTracker, bot.opponent_tracker, bot.perf_timer)
+            with bot.perf_timer.begin_move_event('Offensive scout'):
+                result = analyzer.analyze_evasion(
+                    tuple(sources), blockers, player, candidates, False, 0,
+                    min(turns, 6), scout_general_positions=True, skip_tiles=routeNegatives)
+            bot.viewInfo.offense_analysis = result.overlay
+            options.extend(result.options)
+        return options
 
     @staticmethod
     def _reject_unaffordable_neutral_city_capture_plan(
@@ -1278,7 +1490,7 @@ class BotExpansionOps:
         alternative = BotExpansionOps.build_expansion_plan(
             bot, 0.01, expansionNegatives, pathColor, overrideTurns,
             includeExtraGenAndCityArmy, skip_remaining_time_check,
-            includeNeutralCityCapture=False)
+            includeNeutralCityCapture=False, logDeferredLaunchDecision=False)
         alternativeOutcome = project_round_outcome(
             bot._map, ourStats, enemyStats, alternative, bot.enemy_expansion_plan, bot.timings.cycleTurns)
 
@@ -1527,6 +1739,15 @@ class BotExpansionOps:
         leafMoves = BotExpansionOps.prioritize_expansion_leaves(bot, allLeaves)
         if bot.target_player_gather_path is not None:
             leafMoves = list(SearchUtils.where(leafMoves, lambda move: move.source not in bot.target_player_gather_path.tileSet))
+        # Reserve the concrete launch route footprint: a raw leaf-move fallback must
+        # not spend source/dest army on launch tiles before the launch is eligible.
+        launchReservedTiles: typing.Set[Tile] = set()
+        if bot.expansion_plan is not None:
+            for opt in bot.expansion_plan.all_paths:
+                if isinstance(opt, LaunchPlanOption):
+                    launchReservedTiles.update(opt.tileSet)
+        if len(launchReservedTiles) > 0:
+            leafMoves = [m for m in leafMoves if m.source not in launchReservedTiles and m.dest not in launchReservedTiles]
         if len(leafMoves) > 0:
             move = leafMoves[0]
             i = 0
@@ -1745,113 +1966,200 @@ class BotExpansionOps:
         return bestRevealedPath
 
     @staticmethod
-    def check_launch_against_expansion_plan(bot: EklipZBot, existingPlan: ExpansionPotential, expansionNegatives: typing.Set[Tile]) -> ExpansionPotential:
-        return existingPlan
-        if bot.target_player_gather_path is None:
-            return existingPlan
+    def get_scheduled_launch_turn(bot: EklipZBot) -> int:
+        """
+        The earliest absolute map turn a launch may execute under the CURRENT
+        timings: the next in-cycle turn at or after launchTiming (or the current
+        turn once the launch split has begun). Single source of truth shared by
+        launch candidate generation and the plan's ephemeral staleness check.
+        @param bot:
+        @return: absolute map turn the launch becomes eligible.
+        """
+        return bot._map.turn + max(0, bot.timings.launchTiming - bot.timings.get_turn_in_cycle(bot._map.turn))
 
-        launchPath = BotPathingUtils.get_path_subsegment_starting_from_last_move(bot, bot.target_player_gather_path)
+    @staticmethod
+    def get_launch_plan_options(bot: EklipZBot, expansionNegatives: typing.Set[Tile], turnBudget: int) -> typing.List[LaunchPlanOption]:
+        """
+        Builds the FlowExpansion knapsack candidates for a normal launch: the full
+        general-origin route to the gather target, valued as ordinary path-capture
+        econ plus extrapolated enemy captures for each feasible follow-up count
+        N = 0..(remainingCycleTurns - concrete path length) once the route reaches
+        the predicted enemy general's main island or an enemy-city goal, with an
+        enemy-city goal bonus scaled by loop exploitability against the enemy
+        general only.
 
-        if launchPath is None or launchPath.start is None:
-            return existingPlan
+        The route always starts at the BEGINNING of the launch path (the general) -
+        per user direction it is never advanced/trimmed from the last pre-launch
+        move; once committed, the serialized curPath progresses normally. Each
+        returned LaunchPlanOption shares the same concrete route footprint (the
+        FlowExpansion tile mutex makes the N variants mutually exclusive) and its
+        launch_turn is the earliest cycle turn the launch may execute, enforced by
+        ExpandUtils.find_optimal_expansion_path_to_move_first - never before timing.
+        """
+        # Once a launch is executing, bot.curPath already carries the committed
+        # route and lastTargetAttackTurn is fresh for this cycle; do not
+        # manufacture a parallel general-origin option from the army's mid-route
+        # position while that commitment is still running.
+        if (bot.curPath is not None and bot.lastTargetAttackTurn > 0
+                and bot.lastTargetAttackTurn >= bot._map.turn - bot._map.cycleTurn):
+            return []
 
-        if launchPath.start.tile in expansionNegatives:
-            bot.viewInfo.add_info_line(f'---EXP Launch (negs)')
-            return existingPlan
+        gatherPath = bot.target_player_gather_path
+        generalPath = bot.shortest_path_to_target_player
+        if gatherPath is None or generalPath is None or bot.targetPlayer < 0 or bot._map.turn < 50:
+            return []
+        if gatherPath.start is None or gatherPath.tail is None or generalPath.tail is None:
+            return []
 
-        turnsLeftInCycle = bot.timings.get_turns_left_in_cycle(bot._map.turn)
+        # Match the unattackable-enemy negatives try_find_expansion_move adds for
+        # ordinary expansion inputs: the quick-plan caller does not pass them, so
+        # the generator excludes unattackable third-party land itself. Tiles on
+        # the locked target's team are never rejected - this route exists to
+        # reach them (the same exemption attack paths get).
+        routeNegatives = set(expansionNegatives)
+        for unattackableTile in BotStateQueries.get_ffa_unattackable_tiles(bot):
+            if not bot._map.is_tile_on_team_with(unattackableTile, bot.targetPlayer):
+                routeNegatives.add(unattackableTile)
 
-        if launchPath.length > turnsLeftInCycle:
-            launchPath = launchPath.get_subsegment(turnsLeftInCycle)
+        if gatherPath.start.tile is bot.general:
+            route = gatherPath
+        elif gatherPath.tail.tile is generalPath.tail.tile:
+            route = generalPath
+        else:
+            route = BotPathingUtils.get_path_to_targets(
+                bot, {gatherPath.tail.tile}, fromTile=bot.general, preferEnemy=True, negativeTiles=routeNegatives)
+        if route is None or route.start is None or route.start.tile is not bot.general:
+            return []
 
-        distToFirstFogTile, enCaps, neutCaps, turns, econVal, remainingArmy, fullFriendlyArmy = BotExpansionOps.calculate_path_capture_econ_values(bot, launchPath, turnsLeftInCycle)
+        # An actual enemy-city goal keeps the whole affordable approach so its
+        # bonus only applies when the city is genuinely reached; every other
+        # route ends its concrete path at the first affordable capture inside
+        # the predicted enemy general's full island - detached enemy pockets
+        # and fog along the way are marched through as real captures, and only
+        # land past that island entry is projected +N follow-up captures, not
+        # committed hops.
+        enemyCityGoal = (route.tail.tile.isCity
+                         and bot._map.is_tile_on_team_with(route.tail.tile, bot.targetPlayer))
 
-        if turns == 0:
-            bot.viewInfo.add_info_line(f'---EXP Launch (t0 {str(launchPath.start.tile)}) (en{enCaps} neut{neutCaps}) vs existing (en{existingPlan.en_tiles_captured} neut{existingPlan.neut_tiles_captured})')
-            return existingPlan
+        mainEnemyTiles: typing.AbstractSet[Tile] = frozenset()
+        if not enemyCityGoal:
+            # Tests/test_Expansion.py::ExpansionTests.test_should_offer_full_launch_route_to_expansion_before_launch_timing:
+            # Traverse detached enemy pockets before projecting captures off their main island.
+            islandBuilder = bot.tileIslandBuilder
+            if islandBuilder is not None:
+                targetTeam = bot._map.team_ids_by_player_index[bot.targetPlayer]
+                expectedGeneral = bot.targetPlayerExpectedGeneralLocation
+                mainIsland = (islandBuilder.tile_island_lookup.raw[expectedGeneral.tile_index]
+                              if expectedGeneral is not None else None)
+                if mainIsland is None or mainIsland.team != targetTeam:
+                    mainIsland = max(
+                        (leaf.full_island or leaf for leaf in islandBuilder.tile_islands_by_team_id[targetTeam]),
+                        key=lambda island: (island.tile_count, -island.tiles_by_army[0].tile_index), default=None)
+                if mainIsland is not None:
+                    mainEnemyTiles = (mainIsland.full_island or mainIsland).tile_set
 
-        if bot.targetPlayer != -1 and bot.armyTracker.seen_player_lookup[bot.targetPlayer] and ((enCaps <= 0 and neutCaps <= 0) or econVal <= 0):
-            bot.viewInfo.add_info_line(f'---EXP Launch (useless) (en{enCaps} neut{neutCaps}) vs existing (en{existingPlan.en_tiles_captured} neut{existingPlan.neut_tiles_captured})')
-            return existingPlan
-
-        if launchPath.start.tile.player != bot.general.player:
-            bot.viewInfo.add_info_line(f'---EXP Launch not our player')
-            return existingPlan
-
-        if launchPath.start.tile.army < 7 or launchPath.start.tile.army < fullFriendlyArmy / 5 + 1:
-            bot.viewInfo.add_info_line(f'---EXP Launch (lowval {str(launchPath.start.tile)}) (en{enCaps} neut{neutCaps}) vs existing (en{existingPlan.en_tiles_captured} neut{existingPlan.neut_tiles_captured})')
-            return existingPlan
-
-        existingExpandPlanVal = 0
-        if existingPlan is not None:
-            existingExpandPlanVal = existingPlan.cumulative_econ_value
-
-        playerTiles = bot.opponent_tracker.get_player_fog_tile_count_dict(bot.targetPlayer)
-        worstCappable = 0
-        if len(playerTiles) > 0:
-            worstCappable = max(playerTiles.keys())
-        probableRemainingCaps = min(turnsLeftInCycle - launchPath.length, remainingArmy // (worstCappable + 1))
-        launchTurnsTotal = turns + probableRemainingCaps
-
-        if launchTurnsTotal == 0:
-            return existingPlan
-
-        factor = 2
-        if bot.targetPlayer == -1 or len(bot.targetPlayerObj.tiles) == 0:
-            factor = 1
-
-        launchVal = econVal + probableRemainingCaps * factor
-
-        launchValPerTurn = launchVal / launchTurnsTotal
-
-        existingValPerTurn = existingExpandPlanVal / turnsLeftInCycle
-        if existingPlan.turns_used > turnsLeftInCycle - 10:
-            existingValPerTurn = existingExpandPlanVal / max(1, existingPlan.turns_used)
-
-        existingPlanForTile = next(iter(p for p in existingPlan.all_paths if p.tileList[0] == launchPath.start.tile), None)
-        if existingPlanForTile is not None:
-            tilePlanVt = existingPlanForTile.econValue / existingPlanForTile.length
-            bot.info(f'EXP Launch replacing full {existingValPerTurn:.3f} to ts {tilePlanVt:.3f}')
-            existingValPerTurn = tilePlanVt
-
-        if launchValPerTurn > existingValPerTurn and (launchTurnsTotal > turnsLeftInCycle - 5 or distToFirstFogTile < bot.target_player_gather_path.length // 2 - 1):
-            launchSubsegment = launchPath.get_subsegment(max(1, distToFirstFogTile - 2))
-
-            launchSubsegmentToEn = BotPathingUtils.get_path_subsegment_to_closest_enemy_team_territory(bot, launchSubsegment)
-            if launchSubsegmentToEn is None:
-                launchSubsegmentToEn = launchSubsegment
+        # Walk the route simulating a full-send from the general: friendly tiles are
+        # gathered through, enemy/neutral tiles are captured when the arriving army
+        # can pay defenders + 1 and still keep > 1 behind. Capture econ uses the
+        # expansion weight matrix plus 2.05 per target-enemy tile / 1.0 per
+        # neutral-or-other tile (same accounting as the normal expansion model);
+        # deserts give no land income and swamps cost -1 econ / -1 army.
+        remainingTurns = bot._map.remainingCycleTurns
+        econMatrix = BotExpansionOps.get_expansion_weight_matrix(bot)
+        path = Path()
+        path.add_next(bot.general)
+        army = bot.general.army
+        econValue = 0.0
+        reachedMainIsland = False
+        for step, tile in enumerate(route.tileList[1:min(remainingTurns, turnBudget) + 1], 1):
+            if (tile in routeNegatives or tile.isMountain
+                    or (tile.isObstacle and not tile.isCity)
+                    or (tile.isGeneral and not bot._map.is_tile_friendly(tile))):
+                break
+            if bot._map.is_tile_friendly(tile):
+                if army <= 1:
+                    break
+                army += tile.army - 1
             else:
-                launchSubsegmentToEn = launchSubsegmentToEn.get_subsegment(max(1, launchSubsegmentToEn.length - 2))
+                defenders = max(tile.army, 0)
+                if tile.isCity and tile.player >= 0:
+                    defenders += (step - 1) // 2
+                if army - 1 <= defenders:
+                    break
+                army -= defenders + 1
+                econValue += econMatrix.raw[tile.tile_index]
+                if tile.isSwamp:
+                    army -= 1
+                    econValue -= 1.0
+                elif not tile.isDesert:
+                    if bot._map.is_player_on_team_with(bot.targetPlayer, tile.player):
+                        econValue += ITERATIVE_EXPANSION_EN_CAP_VAL
+                    else:
+                        econValue += 1.0
+            path.add_next(tile)
+            if tile in mainEnemyTiles and bot._map.is_tile_on_team_with(tile, bot.targetPlayer):
+                reachedMainIsland = True
+                break
+        reachedCity = enemyCityGoal and path.tail.tile is route.tail.tile
+        firstMove = path.get_first_move()
+        if (bot.general in routeNegatives or firstMove is None
+                or not BotPathingUtils.is_move_safe_valid(bot, firstMove, allowNonKill=False)):
+            return []
+        path.value = army
 
-            paths = existingPlan.all_paths.copy()
-            interceptFake = InterceptionOptionInfo(
-                launchSubsegmentToEn,
-                econVal,
-                launchSubsegment.length + probableRemainingCaps,
-                damageBlocked=0,
-                interceptingArmyRemaining=0,
-                bestCaseInterceptMoves=0,
-                worstCaseInterceptMoves=0,
-                recaptureTurns=probableRemainingCaps,
-                requiredDelay=0,
-                friendlyArmyReachingIntercept=0)
-            paths.insert(0, interceptFake)
-            bot.viewInfo.add_info_line(f'EXP Launch vt{launchValPerTurn:.2f} (en{enCaps} neut{neutCaps}) vs existing {existingValPerTurn:.2f} (en{existingPlan.en_tiles_captured} neut{existingPlan.neut_tiles_captured})')
-            newPlan = ExpansionPotential(
-                turnsUsed=existingPlan.turns_used + launchTurnsTotal,
-                enTilesCaptured=enCaps,
-                neutTilesCaptured=neutCaps,
-                selectedOption=interceptFake,
-                allOptions=paths,
-                cumulativeEconVal=existingPlan.cumulative_econ_value + launchVal,
-                turn=bot._map.turn,
-            )
+        # Projections only exist once the concrete route actually reaches the
+        # enemy general's main island (or an enemy-city goal); a route
+        # truncated in our own territory or inside detached pockets gets N=0
+        # only - no made-up captures. maxLength keeps the eval denominators
+        # truthful for that N=0-only case (it equals remainingTurns whenever
+        # projections run).
+        maxCaptures = remainingTurns - path.length if reachedMainIsland or reachedCity else 0
+        if maxCaptures < 0:
+            return []
+        maxLength = path.length + maxCaptures
 
-            return newPlan
+        # Enemy-city goal bonus: reaching an enemy city at the concrete route tail
+        # earns (remaining turns after the route) // 4 extra projected captures,
+        # scaled by the city's loop exploitability against the predicted enemy
+        # general only (CityAnalyzer limits that analysis to the 3 closest enemy
+        # cities; get_enemy_city_loop_factor returns 1.0 on anchor mismatch).
+        cityBonus = 0.0
+        if reachedCity:
+            cityBonus = float(maxCaptures // 4)
+            city = path.tail.tile
+            cityScore = bot.cityAnalyzer.enemy_city_scores.get(city)
+            expectedEnemyGeneralPosition = bot.targetPlayerExpectedGeneralLocation
+            if (cityBonus > 0 and cityScore is not None
+                    and expectedEnemyGeneralPosition is not None
+                    and cityScore.loop_exploitability > 0):
+                loopExploitabilityValue = bot.cityAnalyzer.get_enemy_city_loop_factor(city, expectedEnemyGeneralPosition)
+                if loopExploitabilityValue > 1.0:
+                    cityBonus *= loopExploitabilityValue
+                    bot.viewInfo.add_info_line(f'LOOP EXPLOITABLE CITY {city} VS GEN {expectedEnemyGeneralPosition}: {loopExploitabilityValue}')
 
-        bot.viewInfo.add_info_line(f'---EXP Launch vt{launchValPerTurn:.2f} (en{enCaps} neut{neutCaps}) vs existing {existingValPerTurn:.2f} (en{existingPlan.en_tiles_captured} neut{existingPlan.neut_tiles_captured})')
+        launchTurn = BotExpansionOps.get_scheduled_launch_turn(bot)
+        baseValue = econValue + cityBonus
+        maxValue = baseValue + maxCaptures * ITERATIVE_EXPANSION_EN_CAP_VAL
+        bot.viewInfo.add_info_line(
+            f'EXP LAUNCH EVAL {path.start.tile}->{path.tail.tile} t{launchTurn} '
+            f'N=0 {baseValue:.2f}v/{path.length}t ({baseValue / path.length:.2f}v/t) '
+            f'N={maxCaptures} {maxValue:.2f}v/{maxLength}t ({maxValue / maxLength:.2f}v/t) '
+            f'cityBonus={cityBonus:.2f}')
+        return [LaunchPlanOption(path, n, launchTurn, baseValue + n * ITERATIVE_EXPANSION_EN_CAP_VAL)
+                for n in range(maxCaptures + 1)]
 
-        return existingPlan
+    @staticmethod
+    def commit_launch(bot: EklipZBot, path: LaunchPlanOption, move: Move) -> Move:
+        """
+        Commits an executed LaunchPlanOption: serializes the concrete route into
+        bot.curPath (already round-tripped through bot_cur_path) so later turns
+        continue the launch instead of restarting from the general, marks the
+        target-attack turn, and logs the fundamental launch decision.
+        """
+        bot.curPath = path.path.clone()
+        bot.lastTargetAttackTurn = bot._map.turn
+        bot.viewInfo.add_info_line(f'EXP LAUNCH PLAY {path.econValue:.2f}v/{path.length}t {move}')
+        return move
 
     @staticmethod
     def calculate_path_capture_econ_values(bot: EklipZBot, launchPath, turnsLeftInCycle, negativeTiles: typing.Set[Tile] | None = None) -> typing.Tuple[int, int, int, int, int, int, int]:
@@ -1949,11 +2257,17 @@ class BotExpansionOps:
             return None
 
         selectedPath = bot.expansion_plan.selected_option
+        # LaunchPlanOption routes are excluded here: this shortcut returns a bare first
+        # move with no commit_launch/curPath and no launch-turn check, so it must never
+        # bypass launch timing or strand the route.
         allPaths = [
             path
             for path in bot.expansion_plan.all_paths
-            if reservedGeneralCapture is None or reservedGeneralCapture not in path.tileSet
+            if not isinstance(path, LaunchPlanOption)
+            and (reservedGeneralCapture is None or reservedGeneralCapture not in path.tileSet)
         ]
+        if isinstance(selectedPath, LaunchPlanOption):
+            selectedPath = None
         if selectedPath is not None and reservedGeneralCapture is not None and reservedGeneralCapture in selectedPath.tileSet:
             selectedPath = allPaths[0] if len(allPaths) > 0 else None
         for path in allPaths:
@@ -1993,8 +2307,9 @@ class BotExpansionOps:
         0.5 means hella sketchy, half our army is outside the play area.
         @return:
         """
-        bot.force_far_gathers_turns = 0
         bot.out_of_play_tiles = set()
+        # UnitTests/test_BotExpansionOps.py::BotExpansionOpsUnitTests.test_out_of_play_scan_preserves_active_far_gather_budget:
+        # Expire the remaining budget, not a freshly reset one; the turn loop owns the countdown.
         if bot.force_far_gathers and bot.force_far_gathers_turns <= 0:
             bot.force_far_gathers_turns = 0
             bot.force_far_gathers_sleep_turns = 50
@@ -2086,6 +2401,48 @@ class BotExpansionOps:
             f' Tot{total} ogTot{realTotal} (huge {hugeGameOffset}, inCut {inPlayCutoff:.1f}, medCut {mediumRangeCutoff:.1f}), botShortestRat {bot.behavior_out_of_play_distance_over_shortest_ratio:.2f}, pathLen {pathLen}')
 
         return aboveOutOfPlay
+
+    @staticmethod
+    def get_far_gather_priority_matrix(bot: EklipZBot, negativeTiles: set[Tile]) -> MapMatrixInterface[float]:
+        """Add a PCST prize for rallying large out-of-play stacks toward the enemy general."""
+        matrix = BotGatherOps.get_gather_tiebreak_matrix(bot)
+        if not bot.out_of_play_tiles or bot.targetPlayer < 0:
+            return matrix
+        enemyGeneral = bot._map.generals[bot.targetPlayer]
+        if enemyGeneral is not None and enemyGeneral.discovered:
+            candidates = [enemyGeneral]
+        elif bot.targetPlayer < len(bot.alt_en_gen_positions):
+            candidates = [tile for tile in bot.alt_en_gen_positions[bot.targetPlayer]
+                          if not tile.discovered and not tile.isObstacle and tile not in negativeTiles]
+        else:
+            return matrix
+        if not candidates:
+            return matrix
+
+        # Tests/test_AllIn.py::AllInTests.test_should_probe_inbound_flank_with_out_of_position_army:
+        # Weight the stranded stack before PCST builds the forest; leaf ordering
+        # cannot bring in a stack that is absent from the forest.
+        dists = SearchUtils.build_distance_map_matrix_with_skip(bot._map, candidates, skipTiles=negativeTiles)
+        intergeneral = bot.board_analysis.intergeneral_analysis
+        directDistance = max(1, intergeneral.shortestPathWay.distance)
+        scores: dict[Tile, float] = {}
+        largestMovableArmy = 0
+        for tile in bot.out_of_play_tiles:
+            if tile in negativeTiles or tile.player != bot.general.player or tile.army <= 1 or dists[tile] >= 1000:
+                continue
+            path = intergeneral.pathWayLookupMatrix.raw[tile.tile_index]
+            if path is None or path.distance <= directDistance:
+                continue
+            movableArmy = tile.army - 1
+            outOfPlayFactor = (path.distance - directDistance) / directDistance
+            scores[tile] = movableArmy ** 2 * outOfPlayFactor / max(1, dists[tile])
+            largestMovableArmy = max(largestMovableArmy, movableArmy)
+        if scores:
+            # Keep the bonus in army units so squared scores cannot swamp the forest search.
+            scale = largestMovableArmy / max(scores.values())
+            for tile, score in scores.items():
+                matrix.raw[tile.tile_index] += score * scale
+        return matrix
 
     @staticmethod
     def _should_use_iterative_negative_expand(bot: EklipZBot) -> bool:
@@ -2278,6 +2635,10 @@ class BotExpansionOps:
         if bot.expansion_plan is None:
             return None
         for path in bot.expansion_plan.all_paths:
+            # Launch routes execute only through the timed commit path, never as a
+            # bare exploration first-move.
+            if isinstance(path, LaunchPlanOption):
+                continue
             firstMove = path.get_first_move()
             if firstMove is None:
                 continue
@@ -2364,6 +2725,10 @@ class BotExpansionOps:
 
         maxScoreVt = -1
         for path in bot.expansion_plan.all_paths:
+            # Launch routes execute only through the timed commit path, never as a
+            # bare quick-capture first-move.
+            if isinstance(path, LaunchPlanOption):
+                continue
             if highValueSet.isdisjoint(path.tileSet):
                 continue
 

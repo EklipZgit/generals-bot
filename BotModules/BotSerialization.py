@@ -1,4 +1,5 @@
 from __future__ import annotations
+from BehaviorAlgorithms.ExpansionPlanPersistence import deserialize_persisted_options
 
 import typing
 
@@ -254,6 +255,8 @@ class BotSerialization:
                 tile.discoveredAsNeutral = True
         if f'DefensiveSpanningTree' in resume_data:
             bot.defensive_spanning_tree = BotSerialization.convert_string_to_tile_set(bot, resume_data[f'DefensiveSpanningTree'])
+        # missing key (old txtmaps) -> empty list, i.e. no carried plans, matching a fresh game
+        bot.persisted_expansion_options = deserialize_persisted_options(resume_data.get('PersistedExpOpts', ''))
         if f'FriendlyCitySpanningTree' in resume_data:
             bot.friendly_city_spanning_tree = BotSerialization.convert_string_to_tile_set(bot, resume_data[f'FriendlyCitySpanningTree'])
 
@@ -287,6 +290,7 @@ class BotSerialization:
 
         bot.win_condition_analyzer.load_city_contestation_history_from_map_data(resume_data)
         bot.win_condition_analyzer.load_projected_loss_all_in_state_from_map_data(resume_data)
+        bot.win_condition_analyzer.load_recapture_lines_from_map_data(resume_data)
         logbook.info(
             f'BOT_SERIALIZATION_PRE_OT_LOAD turn={bot._map.turn} '
             f'targetPlayer={bot.targetPlayer} '

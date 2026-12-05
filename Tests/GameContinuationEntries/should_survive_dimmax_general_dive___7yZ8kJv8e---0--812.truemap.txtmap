@@ -1,0 +1,98 @@
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+     M              M         M    M                        M    M                   M
+M                        M                   M         M    M         M         M         M    M
+                              M                                  M              M              M
+                              M    M                             C50            M
+                         M              M    M    M    M                             M                        M
+                    M         M    b6   b6   b6   M    M                        M
+C50       C46  M    M         b14  b6   M    b6   b6   b6   M              b4                  M    M
+     M                   M    M    b6   b14  M    b4   b4   M         M    b4   M    M              M    M    M
+               M    M    b6   b6   b6   M    bC28 b2   b2   b2   M    bC76 b4   b4   b4   b4   M    b1   b1   bG7
+                    b3   b6   M    b6   b6   b2   M    b4   b2   b4   b4   b6   b6   b1   b1   b1   b1   b6   b1
+               M    b3   b5   b10  b2   b2   bC29 b7   b7   b2   b2   b2   b2   M    b1   b3   b3   M    b6   bC9
+          a1   b3   b3   b5   M    b2   b4   M    M         b2   M         b2   M    b1   M    a192 aC5  b3   b3
+M         a1   b3   b2   b2   b2   b2   b4   b4   M    b14  b14  M    M    b2   b2   b1   b2   M    a1   b11  M
+     M    a336 b3   b3   b2   b2   b7   M    b4   b4   b4        M    a10  M    b109 b1   aC7  a1   a1   M    M
+          a1   a1   b13  b14  b7   b7   M         a4   b4   M         a2   a11  b2   M              M    M
+     M    a2   C50  a5   C49  b7   M              b4   b4        M    a11  a4   b2   b2   M    M         M
+M         a2   a2   a2   a2   a2   M              a3   M              M    a4   M    b2        M              M
+C50                 M    a2   b7   M    M    a3   a3   b4   M    M         M    a8   b2   M         M         M
+M    M    M    M         a2   a6   a3   a6   M    M    b4   b4   M         a11  a8   b2   M    a11       M    M
+a7   a7   aC29 M    M    a2   M    a3   a3   a5   a6   M    b4   a4   M    a2   aC15 b2   a11  a11  M    a13  M
+a4   a4   a2   a2   a2   a2   a4   a4   M    a4   a4   a3   b4   M    a6   a6   a5   b2   M    M    a2   a11
+a3   a3   a5   M    aC27 a2   M    a4   a4   a4   a5   b3   b4   M    a6   M    a11  b2   b2   a24  a2   a5   a3
+a3   a3   a5   M    aC23 a2   a2   a2   a5   a5   a5   b4   b7   a3   a5   M    M    a5   a3   aG11 a2   a2   aC13
+M    a3   a3   a4   a2   M    M    a2   a2   a2   a2   a2   a4   a3   M    a3   a3   a3   a3   a7   a10  a12  a11
+a3   a3   a7   a4   a2   a3   a3   a3   a4   a4   a4   a3   a3   a3   a3   a3   M    a6   M    M    a10  M    a11
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+turn=812
+player_index=0
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=1
+mode=ffa
+aUsername=Human.exe
+aStars=44
+aScore=1229
+aTiles=138
+aStandingArmy=1091
+aCityCount=8
+aGeneral=19,22
+aDead=False
+aLeftGame=False
+aLeftGameTurn=-1
+aAggressionFactor=0
+aDelta25Tiles=-8
+aDelta25Score=56
+aCityGainedTurn=0
+aCityLostTurn=0
+aLastSeenMoveTurn=812
+aKnowsKingLocation=False
+bUsername=dimmax
+bStars=4
+bScore=757
+bTiles=125
+bStandingArmy=632
+bCityCount=5
+bGeneral=22,8
+bDead=False
+bLeftGame=False
+bLeftGameTurn=-1
+bAggressionFactor=865
+bDelta25Tiles=10
+bDelta25Score=-14
+bCityGainedTurn=780
+bCityLostTurn=778
+bLastSeenMoveTurn=812
+bKnowsKingLocation=True
+cUsername=Tim-donk
+cStars=0
+cScore=0
+cTiles=0
+cStandingArmy=0
+cCityCount=0
+cDead=True
+cLeftGame=False
+cLeftGameTurn=-1
+cAggressionFactor=0
+cDelta25Tiles=-47
+cDelta25Score=-102
+cCityGainedTurn=0
+cCityLostTurn=2
+cLastSeenMoveTurn=0
+cKnowsKingLocation=False
+dUsername=gigibond1
+dStars=0
+dScore=0
+dTiles=0
+dStandingArmy=0
+dCityCount=0
+dDead=True
+dLeftGame=False
+dLeftGameTurn=-1
+dAggressionFactor=0
+dDelta25Tiles=-46
+dDelta25Score=-127
+dCityGainedTurn=309
+dCityLostTurn=2
+dLastSeenMoveTurn=308
+dKnowsKingLocation=True

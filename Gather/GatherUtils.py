@@ -795,6 +795,15 @@ def build_capture_mst_from_root_and_contiguous_tiles(
         if isFurthest:
             all_furthest_tiles.add(t)
 
+    # Tests/test_Expansion.py::ExpansionTests.test_should_flow_toward_enemy_chain_not_gather_off_attack_line:
+    # a capture entry whose target flow nodes are all team-crossable friendly islands (pass-through staging
+    # toward the frontier) materializes with zero capture tiles, so every input tile here is friendly and the
+    # furthest-tile derivation above (which skips same-team tiles) yields an empty set. That is a legitimate
+    # pure-staging plan, not an error — seed the connectivity BFS from the intergeneral-furthest input tile
+    # instead of dying on next() of an empty iterator.
+    if len(all_furthest_tiles) == 0:
+        all_furthest_tiles = set(tiles)
+
     start_tile = next(iter(sorted(all_furthest_tiles, key=lambda t: genDistsRaw[t.tile_index], reverse=True)))
     # logbook.info(f'Calced build_capture_mst_from_root_and_contiguous_tiles start_tile to be {start_tile}')
     qq.appendleft((start_tile, 0))
@@ -1408,7 +1417,14 @@ def build_gather_capture_pure_value_matrix(
         elif map.is_tile_on_team_with(t, asPlayer):
             weightMatrix.raw[t.tile_index] += t.army - 1
             if gatherMatrix:
-                weightMatrix.raw[t.tile_index] += gatherMatrix.raw[t.tile_index]
+                gatherVal = gatherMatrix.raw[t.tile_index]
+                # Tests/test_Gather.py::GatherTests.test_should_gather_15_0_instead_of_expandable_18_1:
+                # no gather may ever add positive value to a friendly tile with army <= 1,
+                # regardless of what the input matrix says: traversing/moving a 1 transports
+                # zero army, so a positive bonus is always phantom value.
+                if t.army <= 1:
+                    gatherVal = min(0.0, gatherVal)
+                weightMatrix.raw[t.tile_index] += gatherVal
         else:
             if useTrueValueGathered:
                 weightMatrix.raw[t.tile_index] -= t.army + 1
@@ -1484,7 +1500,14 @@ def gather_approximate_turns_to_tiles(
         if map.is_tile_on_team_with(t, asPlayer):
             # weightMatrix.raw[t.tile_index] += t.army
             if gatherMatrix:
-                weightMatrix.raw[t.tile_index] += gatherMatrix.raw[t.tile_index]
+                gatherVal = gatherMatrix.raw[t.tile_index]
+                # Tests/test_Gather.py::GatherTests.test_should_gather_15_0_instead_of_expandable_18_1:
+                # no gather may ever add positive value to a friendly tile with army <= 1,
+                # regardless of what the input matrix says: traversing/moving a 1 transports
+                # zero army, so a positive bonus is always phantom value.
+                if t.army <= 1:
+                    gatherVal = min(0.0, gatherVal)
+                weightMatrix.raw[t.tile_index] += gatherVal
         else:
             # if prioritizeCaptureHighArmyTiles:
             #     weightMatrix.raw[t.tile_index] += t.army

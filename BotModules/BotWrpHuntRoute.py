@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 import logbook
 
 from Algorithms import WatchmanRouteUtils
+import BotModules as BM
 from BotModules.BotStateQueries import BotStateQueries
 from BotModules.WrpWorkerProcess import WrpWorkerProcess, WrpRequest
 from DistanceMapperImpl import DistanceMapperImpl
@@ -89,21 +90,32 @@ def _compute_signature(candidates: typing.List['Tile'], target_player: int) -> t
 
 def _submit_job(bot: 'EklipZBot', state: WrpHuntRouteState, candidates: typing.List['Tile'], target_player: int) -> None:
     """Submit a worker WRP job (or compute inline in sync/test mode) for the
-    hunt route rooted at our general. Rooting at the general is deliberate:
-    the root must be stable or the route itself becomes a source of flip-flop;
-    consumers attack TOWARD the route and then along it."""
-    start_tile = bot.general
+    hunt route rooted at the attacking mass. Rooting at the largest non-general
+    army is deliberate: the route's CONSUMERS are the field armies, not the
+    general - Tests/test_GeneralHunting.py::GeneralPredictionTests.test_should_wrp_hunt_forward_without_backtracking
+    showed the general-rooted route ordering its sweep from a position the
+    hunting army was nowhere near, so after every recompute the leading
+    unrevealed tiles landed BEHIND the army and the hunt marched backward
+    through already-revealed tiles for 5+ turns (the @13,15 retreat in the
+    lfr7ibgSm t438 repro). Rooting at the attacking mass makes the sweep order
+    radiate from where the hunt actually is, so the leading edge is always
+    ahead. Stability comes from the elimination-only invalidation, not from
+    root fixity: the route only recomputes when candidate chunks die, and each
+    recompute correctly re-roots wherever the attacking mass now stands."""
     target_indexes = [tile.tile_index for tile in candidates]
     weights = (
         [bot.armyTracker.get_tile_emergence_for_player(tile, target_player) for tile in candidates]
         if bot.armyTracker is not None
         else [])
-    # largest non-general friendly army - the crude attacking-mass approximation
-    # for combat pricing. Tweak-point, documented in the module docstring.
+    # largest non-general friendly army - both the route root AND the crude
+    # attacking-mass approximation for combat pricing. Tweak-point, documented
+    # in the module docstring.
     initial_army = 0
+    start_tile = bot.general
     for tile in bot._map.tiles_by_index:
         if tile.player == bot.general.player and not tile.isGeneral and tile.army > initial_army:
             initial_army = tile.army
+            start_tile = tile
     # share stealth's generation sequence: worker results are matched by
     # generation alone, so separate counters could collide and misassign.
     bot.stealth_all_in_generation += 1
@@ -112,27 +124,30 @@ def _submit_job(bot: 'EklipZBot', state: WrpHuntRouteState, candidates: typing.L
     if bot.run_background_work_synchronously:
         # sync/test path: compute inline on a pickled clone exactly like the
         # stealth sync path, so tests never touch multiprocessing.
-        cloned_map = pickle.loads(pickle.dumps(bot._map, protocol=pickle.HIGHEST_PROTOCOL))
-        cloned_map.distance_mapper = DistanceMapperImpl(cloned_map)
-        start_time = time.perf_counter()
-        start = cloned_map.tiles_by_index[start_tile.tile_index]
-        targets = [cloned_map.tiles_by_index[idx] for idx in target_indexes]
-        path = WatchmanRouteUtils.get_watchman_path(
-            cloned_map,
-            start,
-            targets,
-            timeLimit=1.0,
-            initialArmy=initial_army,
-            target_weights=(dict(zip(target_indexes, weights)) if weights else None))
-        state.route_tile_indexes = [tile.tile_index for tile in path.tileList] if path is not None else None
-        state.signature = _compute_signature(candidates, target_player)
-        state.target_player = target_player
-        state.computed_turn = bot._map.turn
-        state.start_tile_index = start_tile.tile_index
-        state.pending_generation = -1
-        logbook.info(
-            f'WRP-HUNT-ROUTE done turn={bot._map.turn} len={len(state.route_tile_indexes) if state.route_tile_indexes else 0} '
-            f'durationSec={time.perf_counter() - start_time:.3f} targets={len(target_indexes)} process=False')
+        # Tests/test_AllIn.py::AllInTests.test_should_dive_with_wrp_instead_of_cyclic_pcst:
+        # Attribute the inline clone and search to this turn, like other move work.
+        with bot.perf_timer.begin_move_event('WRP hunt route (sync)'):
+            cloned_map = pickle.loads(pickle.dumps(bot._map, protocol=pickle.HIGHEST_PROTOCOL))
+            cloned_map.distance_mapper = DistanceMapperImpl(cloned_map)
+            start_time = time.perf_counter()
+            start = cloned_map.tiles_by_index[start_tile.tile_index]
+            targets = [cloned_map.tiles_by_index[idx] for idx in target_indexes]
+            path = WatchmanRouteUtils.get_watchman_path(
+                cloned_map,
+                start,
+                targets,
+                timeLimit=1.0,
+                initialArmy=initial_army,
+                target_weights=(dict(zip(target_indexes, weights)) if weights else None))
+            state.route_tile_indexes = [tile.tile_index for tile in path.tileList] if path is not None else None
+            state.signature = _compute_signature(candidates, target_player)
+            state.target_player = target_player
+            state.computed_turn = bot._map.turn
+            state.start_tile_index = start_tile.tile_index
+            state.pending_generation = -1
+            logbook.info(
+                f'WRP-HUNT-ROUTE done turn={bot._map.turn} len={len(state.route_tile_indexes) if state.route_tile_indexes else 0} '
+                f'durationSec={time.perf_counter() - start_time:.3f} targets={len(target_indexes)} process=False')
         return
 
     map_payload = pickle.dumps(bot._map, protocol=pickle.HIGHEST_PROTOCOL)
@@ -175,14 +190,25 @@ def apply_worker_result(bot: 'EklipZBot', generation: int, tile_indexes: typing.
 
 
 def _should_maintain(bot: 'EklipZBot') -> bool:
-    """The hunt route only exists while an all-in with unknown enemy general
-    needs it (same precondition family as the probing-army rule)."""
+    """The hunt route only exists while an all-in or viable cyclic gather
+    with unknown enemy general needs it (same precondition family as the
+    probing-army rule)."""
     if bot.targetPlayer < 0:
         return False
+    # Tests/test_AllIn.py::AllInTests.test_should_dive_with_wrp_instead_of_cyclic_pcst:
+    # A latched cyclic all-in also needs the cache, even when none of the ordinary all-in flags are set.
+    # Tests/test_GeneralHunting.py::GeneralPredictionTests.test_should_wrp_hunt_forward_without_backtracking:
+    # a forced FFA-endgame attack (RETALIATE or ALL_IN mode) hunts exactly like an all-in
+    # does, but none of the ordinary all-in flags are set in retaliate mode - so the cache
+    # never computed at all in the lfr7ibgSm t438 repro and the hunt fell through to the
+    # greedy nearest-candidate dance (20,19->20,20->20,19 reversal loops all game). The
+    # cached route IS the hunt mechanism everywhere hunting happens.
+    if not (BotStateQueries.is_all_in(bot)
+            or BotStateQueries.is_cyclic_winning_gather_viable(bot)
+            or BM.BotFfaEndgame.is_forced_all_in(bot)):
+        return False
     target = bot.targetPlayerObj
-    if target is None or target.general is None:
-        return BotStateQueries.is_all_in(bot)
-    return BotStateQueries.is_all_in(bot) and not target.general.visible
+    return target is None or target.general is None or not target.general.visible
 
 
 def update_hunt_route(bot: 'EklipZBot') -> None:
@@ -219,10 +245,32 @@ def update_hunt_route(bot: 'EklipZBot') -> None:
     cached_chunks = set(state.signature[2]) if len(state.signature) > 2 else set()
     current_chunks = set(signature[2])
     chunks_eliminated = len(cached_chunks - current_chunks) > 0
+    # Tests/test_GeneralHunting.py::GeneralPredictionTests.test_should_wrp_hunt_forward_without_backtracking:
+    # route exhaustion is ALSO invalidation. In the lfr7ibgSm t438 repro the army
+    # finished sweeping the short initial route by t444, but the surviving
+    # candidates sat in fog beyond the route's end - and since nothing had been
+    # eliminated, no recompute ever fired. For 8 straight turns the cache held a
+    # fully-discovered, useless route while the frontier fallback dragged the
+    # hunt backward. A spent route covering nothing the hunt still needs must
+    # recompute from the army's new position, chaining the sweep forward.
+    route_exhausted = (
+        state.route_tile_indexes is not None
+        and len(state.route_tile_indexes) > 0
+        and all(bot._map.tiles_by_index[idx].discovered for idx in state.route_tile_indexes))
+    # Tests/test_GeneralHunting.py::GeneralPredictionTests.test_should_wrp_hunt_forward_without_backtracking:
+    # elimination-triggered recomputes are DISABLED while a route is live. In the
+    # repro the tracker churned candidates constantly (7->2->9->9->1) and every
+    # elimination recompute reshuffled the global sweep ordering mid-route: the
+    # army reversed onto the new ordering every 2-3 turns. A live route is a
+    # commitment - finishing it sweeps real fog even when a candidate inside
+    # died, because reveal is never worthless and the route is short. Staleness
+    # is bounded by the route length; reshuffle whiplash is unbounded.
+    # Eliminations are naturally accounted for at exhaustion time, when the
+    # recompute re-roots at the army's new position.
     needs_compute = (
         state.route_tile_indexes is None
         or state.target_player != target_player
-        or chunks_eliminated)
+        or route_exhausted)
     if state.pending_generation != -1:
         # dead-worker recovery: a pending job on an exited worker never
         # completes, so release it and let the resubmit happen below.
@@ -234,7 +282,7 @@ def update_hunt_route(bot: 'EklipZBot') -> None:
             return
     if not needs_compute:
         return
-    reason = 'no-route' if state.route_tile_indexes is None else ('target-changed' if state.target_player != target_player else 'candidates-eliminated')
+    reason = ('no-route' if state.route_tile_indexes is None else ('target-changed' if state.target_player != target_player else ('candidates-eliminated' if chunks_eliminated else 'route-exhausted')))
     logbook.info(
         f'WRP-HUNT-ROUTE recompute turn={bot._map.turn} reason={reason} '
         f'candidates={len(candidates)} chunks={len(signature[2])}')

@@ -324,7 +324,7 @@ class TestBase(unittest.TestCase):
                 if f'{enemyChar}LeftGameTurn' in gameData:
                     player.leftGameTurn = int(gameData[f'{enemyChar}LeftGameTurn'])
                 if f'{enemyChar}AggressionFactor' in gameData:
-                    player.aggression_factor = int(gameData[f'{enemyChar}AggressionFactor'])
+                    player.aggression_factor = float(gameData[f'{enemyChar}AggressionFactor'])
 
                 if botTargetPlayer != i and general.player != i and not player.dead:
                     newGen = self._generate_enemy_gen(map, gameData, i, isTargetPlayer=False)

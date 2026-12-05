@@ -775,6 +775,3 @@ class GeneralTradeStrategyE2ETests(TestBase):
         self.assertFalse(simHost.sim.players[0].dead)
         self.assertFalse(simHost.sim.players[1].dead)
         self.assertEqual(_ENEMY_GENERAL_XY, (simMap.generals[0].x, simMap.generals[0].y))
-
-if __name__ == '__main__':
-    unittest.main()

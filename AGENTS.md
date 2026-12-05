@@ -100,6 +100,18 @@ codify them into that file.
 
 ## Gather leaf move ordering vs gather-plan membership
 
+**When a bad tile is included in a gather plan (or a good tile is missing
+from it), the problem is always in the gather plan construction — the forest
+builder, its knapsack/prune passes, and their matrix/negative/skip inputs —
+and never in leaf selection.** Leaf selection cannot change the outcome of
+what tiles are gathered: it runs after the forest is fully built and fixed,
+and chooses only which leaf of that forest moves first. The correct debugging
+workflow for any gather-composition problem is to go straight to forest
+construction and its inputs, trace why the tile was included or excluded
+there, and fix it there. Reserve leaf-ordering analysis for the one case it
+owns: the forest membership is correct, but the leaves are being executed in
+the wrong order.
+
 - `Gather.get_tree_moves` / `BotGatherOps.get_tree_move_default` value funcs
   (including `leafMoveSelectionValueFunc` and the legacy
   `GatherCapturePlan.value_func`) only choose the next/order of leaf moves

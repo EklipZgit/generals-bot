@@ -131,14 +131,14 @@ class CityAnalyzer(object):
         changes - city captures / discovered city ownership flips) and by the
         distance_mapper.resets_total generation check in re_scan."""
         self._enemy_loop_analysis_cache: typing.Dict[Tile, LoopScoreResult] = {}
-        """Per-enemy-city loop exploitability against the ENEMY's own anchors (predicted enemy
-        general + the enemy's discovered owned cities) - how loop-abusable a city is for whoever
-        holds it, i.e. how well WE could dance a recapture defense around it."""
+        """Per-enemy-city loop exploitability against the PREDICTED enemy general only
+        (the sole enemy-side anchor now) - how loop-abusable a city is for whoever holds
+        it, i.e. how well WE could dance a recapture/launch around it."""
         self._loop_cache_generation: int = -1
-        self._enemy_loop_cache_key: typing.Tuple[int, typing.FrozenSet[int]] | None = None
-        """(enemy general tile_index, frozenset(enemy city tile_indexes)) the enemy cache was
-        built against - the predicted general moves without a pathability recalc, so the enemy
-        cache rebuilds when this key changes even if resets_total did not."""
+        self._enemy_loop_cache_key: int | None = None
+        """Enemy-general tile_index the enemy loop cache was built against. The predicted
+        general moves without a pathability recalc, so the enemy cache rebuilds when this
+        key changes even if resets_total did not."""
         self.new_loop_analyses: typing.List[typing.Tuple[Tile, LoopScoreResult]] = []
         """Freshly-computed positive loop analyses from the latest re_scan (cache misses only).
         Drained by BotRendering.render_city_loop_analysis for the pink band / CD## debug render."""
@@ -210,27 +210,20 @@ class CityAnalyzer(object):
                     loopGenerals.append(teammatePlayer.general)
         loopCities: typing.List[Tile] = list(self.map.players[self.general.player].cities)
 
-        # Enemy-side loop anchors: the PREDICTED enemy general (intergeneral_analysis.tileB,
-        # 3x weighted) plus every enemy's discovered owned cities. The same geometry from the
-        # defender's side - a high score on an enemy city means the enemy can't defend/retake it
-        # without getting run around the loop. The cache key folds the anchor set in, so a moved
-        # general prediction or a flipped enemy city rebuilds the enemy results without waiting
-        # for a pathability generation change.
+        # Enemy-side loop anchor: the PREDICTED enemy general only
+        # (intergeneral_analysis.tileB, 3x weighted inside the detector). Enemy-owned cities
+        # are no longer anchors - after the BFS the 3 closest discovered enemy cities are
+        # scored against just this general (how loop-abusable the city is for whoever holds
+        # it, i.e. how well WE could dance a recapture/launch around it). The cache key is
+        # the general's tile_index: it moves without a pathability recalc, so the enemy
+        # cache rebuilds when the key changes even if resets_total did not.
         enemyLoopGen: Tile | None = None
-        enemyLoopCities: typing.List[Tile] = []
         if board_analysis.intergeneral_analysis is not None:
             enemyLoopGen = board_analysis.intergeneral_analysis.tileB
-            enemyPlayers = SearchUtils.where(
-                self.map.players,
-                lambda pl: not self.map.is_player_on_team_with(self.general.player, pl.index) and not pl.dead)
-            for enPlayer in enemyPlayers:
-                for enCity in enPlayer.cities:
-                    if enCity.discovered and enCity.isCity:
-                        enemyLoopCities.append(enCity)
-            enemyCacheKey = (enemyLoopGen.tile_index, frozenset(t.tile_index for t in enemyLoopCities))
-            if self._enemy_loop_cache_key != enemyCacheKey:
+            enemyLoopKey = enemyLoopGen.tile_index if enemyLoopGen is not None else None
+            if self._enemy_loop_cache_key != enemyLoopKey:
                 self._enemy_loop_analysis_cache.clear()
-                self._enemy_loop_cache_key = enemyCacheKey
+                self._enemy_loop_cache_key = enemyLoopKey
 
         expensiveCities = []
         numCities = [0]
@@ -316,14 +309,6 @@ class CityAnalyzer(object):
                 self.enemy_city_scores[tile] = score
                 if self.is_contested(tile):
                     self.enemy_contested_cities.add(tile)
-                if enemyLoopGen is not None and tile.discovered:
-                    # Tests/test_CityAnalyzer.py: loop exploitability of this enemy city measured
-                    # against the ENEMY's own anchors - how badly the enemy would get loop-abused
-                    # defending/retaking it. Informational for now (contest-picking later); the
-                    # factor is NOT applied to distance scoring like the neutral-city one is.
-                    enemyLoopResult = self._get_cached_enemy_loop_analysis(tile, enemyLoopGen, enemyLoopCities)
-                    score.loop_exploitability = enemyLoopResult.score
-                    score.loop_exploitability_factor = LoopDetector.compute_exploitability_factor(enemyLoopResult.score)
             #
             # else:
             #     self.undiscovered_mountain_scores[tile] = score
@@ -335,6 +320,25 @@ class CityAnalyzer(object):
             foreachFunc=foreachFunc,
             bypassDefaultSkip=True
         )
+
+        # Enemy-city loop exploitability is now scoped to the predicted enemy general as
+        # the sole anchor and limited to the 3 closest discovered enemy cities (by distance
+        # from our general, then tile_index for determinism). distance_from_player_general
+        # was filled in by _calculate_distance_scores during the BFS above. This feeds the
+        # launch-plan enemy-city goal bonus in BotExpansionOps.get_launch_plan_options.
+        if enemyLoopGen is not None:
+            closestEnemyCities = sorted(
+                (score for score in self.enemy_city_scores.values() if score.tile.discovered),
+                key=lambda score: (score.distance_from_player_general, score.tile.tile_index))[:3]
+            for score in closestEnemyCities:
+                # Tests/test_CityAnalyzer.py: loop exploitability of this enemy city measured
+                # against the PREDICTED enemy general only - how loop-abusable the city is
+                # for whoever holds it. The factor is NOT applied to distance scoring like
+                # the neutral-city one is; it is informational/launch-bonus data only.
+                result = self._get_cached_enemy_loop_analysis(score.tile, enemyLoopGen)
+                score.loop_exploitability = result.score
+                score.loop_exploitability_factor = LoopDetector.compute_exploitability_factor(result.score)
+
         logbook.info(
             f'CENTRAL_DEFENSE_CITY_SCAN_SUMMARY turn={self.map.turn} playerCities={[str(city) for city in self.player_city_scores.keys()]} citiesInPlay={[str(city) for city in self.cities_in_play]}')
 
@@ -362,25 +366,38 @@ class CityAnalyzer(object):
             self.new_loop_analyses.append((city, result))
         return result
 
-    def _get_cached_enemy_loop_analysis(self, city: Tile, enemyGeneral: Tile, enemyCities: typing.List[Tile]) -> LoopScoreResult:
+    def _get_cached_enemy_loop_analysis(self, city: Tile, enemyGeneral: Tile) -> LoopScoreResult:
         """
-        Loop-attack exploitability of an enemy-owned city measured against the enemy's own
-        anchors (predicted enemy general 3x + other discovered enemy cities), cached until the
-        anchor set key or the pathability generation changes - see re_scan.
+        Loop-attack exploitability of an enemy-owned city measured against the PREDICTED
+        enemy general only (3x weighted inside the detector) - how loop-abusable the city
+        is for whoever holds it, i.e. how well we could dance a recapture/launch around it.
+        Cached until the anchor key or the pathability generation changes - see re_scan.
+        Only the 3 closest discovered enemy cities are analyzed per scan.
         """
         cached = self._enemy_loop_analysis_cache.get(city)
         if cached is not None:
             return cached
         if self._loop_detector is None:
             self._loop_detector = LoopDetector(self.map)
-        result = self._loop_detector.get_total_loop_exploitability_detail(
-            city,
-            [enemyGeneral],
-            [c for c in enemyCities if c is not city])
+        result = self._loop_detector.get_total_loop_exploitability_detail(city, [enemyGeneral], [])
         self._enemy_loop_analysis_cache[city] = result
         if result.score > 0:
             self.new_loop_analyses.append((city, result))
         return result
+
+    def get_enemy_city_loop_factor(self, city: Tile, expectedEnemyGeneral: Tile) -> float:
+        """
+        Loop-exploitability distance factor for an enemy city, valid only when the enemy
+        loop cache was built against `expectedEnemyGeneral` as its sole anchor. Returns
+        1.0 (no adjustment) when the cache key does not match or the city has no score in
+        the latest scan.
+        """
+        if self._enemy_loop_cache_key != expectedEnemyGeneral.tile_index:
+            return 1.0
+        score = self.enemy_city_scores.get(city)
+        if score is None:
+            return 1.0
+        return score.loop_exploitability_factor
 
     def ensure_reachability_matrix_built(self, force: bool = False):
         if self.reachability_costs_matrix is not None and not force:

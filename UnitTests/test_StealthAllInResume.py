@@ -124,3 +124,7 @@ class StealthAllInResumeTests(TestBase):
         self.assertIs(headTile, move.source)
         self.assertIs(midTile, move.dest)
         self.assertEqual([midTile, tailTile], restored.committed_route.tileList)
+        self.assertIn(
+            f"STEALTH_ALLIN_ROUTE_MOVE turn={gameMap.turn} move={move} "
+            f"remaining={restored.committed_route.length} replay=False",
+            bot.viewInfo.infoLines)

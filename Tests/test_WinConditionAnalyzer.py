@@ -290,3 +290,72 @@ class WinConditionAnalyzerTests(TestBase):
         self.assertTrue(contestedCity.isNeutral, 'bot must not take new neutral cities while defending an economic lead - consolidate instead')
 
 # 3f, 8p, 0s
+
+    def test_should_detect_recapture_lines_at_round_start(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_detect_recapture_lines_at_round_start___D48mSlH5o---0--199.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_detect_recapture_lines_at_round_start___D48mSlH5o---0--199.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 199, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=199)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 3 turns after turn 199
+        # simHost.queue_player_moves_str(general.player, '6,4->7,4  18,6->17,6  19,7->19,8')  # replay line for Human.exe
+        simHost.queue_player_moves_str(1, 'none  2,1->2,2  1,2->2,2')  # replay moves: CMO2026
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=3)
+        self.assertNoFriendliesKilled(map, general)
+
+        # turn 200 is the army bonus turn; detection must have fired exactly once and then
+        # stayed pinned for the rest of the round.
+        lines = bot.win_condition_analyzer.recapture_lines
+        self.assertGreater(len(lines), 0, 'army bonus turn t200 must detect at least one recapture line')
+
+        longest = lines[0]
+        longestIdxSet = {t.tile_index for t in longest.tiles}
+        expectedChainIdxs = {
+            map.At(16, 17).tile_index, map.At(15, 17).tile_index, map.At(14, 17).tile_index, map.At(13, 17).tile_index,
+            map.At(12, 17).tile_index, map.At(11, 17).tile_index, map.At(10, 17).tile_index, map.At(9, 17).tile_index, map.At(8, 17).tile_index,
+        }
+        missing = expectedChainIdxs - longestIdxSet
+        self.assertEqual(set(), missing, f'the row-17 enemy chain must be a recapture line; missing indexes {sorted(missing)}')
+
+        # tiles are ordered nearest-to-our-general first so recapture executes outward along the line
+        aMap = bot.board_analysis.intergeneral_analysis.aMap
+        orderedDists = [aMap.raw[t.tile_index] for t in longest.tiles]
+        self.assertEqual(sorted(orderedDists), orderedDists, 'recapture line tiles must be ordered nearest-first')
+
+        # every line tile must be closer to our general than to the enemy general
+        bMap = bot.board_analysis.intergeneral_analysis.bMap
+        for line in lines:
+            for tile in line.tiles:
+                self.assertLess(
+                    aMap.raw[tile.tile_index], bMap.raw[tile.tile_index],
+                    f'{tile} is not closer to us than to the enemy general and must not be a recapture target')
+
+        # the central corridor tiles the enemy is expected to rally through (on/near the
+        # inbound enemy attack path) must NOT be recapture lines
+        allLineTileIdxs = set()
+        for line in lines:
+            allLineTileIdxs.update(t.tile_index for t in line.tiles)
+        for x, y in [(13, 8), (13, 9), (13, 10), (13, 12), (14, 7)]:
+            contestedIdx = map.At(x, y).tile_index
+            self.assertNotIn(contestedIdx, allLineTileIdxs, f'{x},{y} is on/near the inbound enemy attack corridor and must not be marked as a free recapture')
+
+        # the round-pinned lines must round-trip through txtmap serialization unchanged
+        dumpLines = bot.win_condition_analyzer.dump_recapture_lines()
+        self.assertEqual(1, len(dumpLines), 'expected a single wca_recapture_lines serialization line')
+        key, rawVal = dumpLines[0].split('=', 1)
+        self.assertEqual('wca_recapture_lines', key)
+        bot.win_condition_analyzer.load_recapture_lines_from_map_data({key: rawVal})
+        reloaded = bot.win_condition_analyzer.recapture_lines
+        self.assertEqual(len(lines), len(reloaded), 'recapture lines must survive txtmap round trip')
+        for orig, rt in zip(lines, reloaded):
+            self.assertEqual(
+                [t.tile_index for t in orig.tiles], [t.tile_index for t in rt.tiles],
+                'recapture line tile order/content must survive txtmap round trip')

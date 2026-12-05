@@ -157,21 +157,6 @@ class BotEventHandlers:
             bot.win_condition_analyzer.record_city_capture(tile, tile.player, army=tile.army)
             bot.armyTracker.add_need_to_track_city(tile)
 
-            # Tests/test_CityContestation.py::CityContestationTests.test_should_capture_and_contest_city_3_17_when_winning:
-            # taking an enemy's city means they will retaliate: charge their aggression factor
-            # heavily up front, symmetric to the (tileScore+5)*10 the murderer pays below when
-            # they take one of OUR cities. The natural machinery then does the rest - the
-            # pacifism threshold, the exclusive-target lock, and target scoring all key off
-            # aggression_factor, which decays naturally if they never actually retaliate.
-            if (tile.delta.newOwner == bot._map.player_index
-                    and tile.delta.oldOwner >= 0
-                    and not bot._map.is_player_on_team_with(tile.delta.oldOwner, bot._map.player_index)):
-                previousOwner = bot._map.players[tile.delta.oldOwner]
-                previousOwner.aggression_factor += 150
-                bot.viewInfo.add_info_line(
-                    f'aggression +150 p{tile.delta.oldOwner} ({bot._map.usernames[tile.delta.oldOwner]}): '
-                    f'we captured their city {tile}, they will retaliate')
-
             if tile.delta.oldOwner == -1 or tile.delta.newOwner == -1:
                 bot.board_analysis.should_rescan = True
                 bot._map.distance_mapper.recalculate()
@@ -182,25 +167,42 @@ class BotEventHandlers:
         if not tile.delta.gainedSight:
             bot.armyTracker.notify_seen_player_tile(tile)
 
-        # Tests: Tests/test_GeneralTrade.py - during a general trade bot.general
-        # is mid-rebind (the cached general already flipped to the enemy), so
-        # self identity must come from the map's fixed player_index, not the
-        # possibly-stale bot.general.player.
-        if tile.delta.oldOwner == bot._map.player_index or tile.delta.oldOwner in bot._map.teammates:
-            if not bot._map.is_tile_friendly(tile):
-                murderer = bot._map.players[tile.player]
-
+        # Tests/test_GeneralTrade.py: use fixed map identity even before the cached general is rebound.
+        # UnitTests/test_BotEventHandlers.py::BotEventHandlerTests.test_outgoing_land_captures_provoke_at_half_the_incoming_rate:
+        # A captured tile uses the same territory/city weights in both directions; our captures
+        # are evidence of possible retaliation, so only charge the opposing player half.
+        oldOwner = tile.delta.oldOwner
+        newOwner = tile.delta.newOwner
+        if oldOwner >= 0 and newOwner >= 0:
+            ourPlayer = bot._map.player_index
+            lostOurTile = bot._map.is_player_on_team_with(oldOwner, ourPlayer)
+            gainedOurTile = bot._map.is_player_on_team_with(newOwner, ourPlayer)
+            if (lostOurTile != gainedOurTile
+                    and (lostOurTile or (not tile.delta.gainedSight and tile not in bot._map._capture_transfer_tiles))):
+                territory = bot.territories.territoryMap[tile]
                 tileScore = 10
-                if bot.territories.territoryMap[tile] == tile.delta.newOwner:
+                if territory == newOwner:
                     tileScore = 5
-                elif bot._map.is_player_on_team_with(bot.territories.territoryMap[tile], bot._map.player_index):
+                elif bot._map.is_player_on_team_with(territory, oldOwner):
                     tileScore = 30
 
                 if tile.isCity:
-                    tileScore += 5
-                    tileScore = tileScore * 10
+                    tileScore = (tileScore + 5) * 10
 
-                murderer.aggression_factor += tileScore
+                if lostOurTile:
+                    # Tests/test_FFA.py::FFATests.test_should_keep_targeting_general_threat_over_border_nibbler:
+                    # a capture within 3 euclid of our general is an army being run INTO our
+                    # general, not border noise - the aggressor is one move from killing us and
+                    # raw tile-count aggression (a distant nibbler outscoring them) must never
+                    # rank above that. Charge +1000 on top of the tile score, matching the
+                    # 3-euclid 'pressing on our general' radius the exclusive lock already uses;
+                    # the per-cycle halving decay still lets it die down naturally if they
+                    # never follow through.
+                    if bot._map.euclidDistExp(tile.x, tile.y, bot.general.x, bot.general.y) <= 9.0:
+                        bot._map.players[newOwner].aggression_factor += 1000
+                    bot._map.players[newOwner].aggression_factor += tileScore
+                else:
+                    bot._map.players[oldOwner].aggression_factor += tileScore / 2
 
         return None
 

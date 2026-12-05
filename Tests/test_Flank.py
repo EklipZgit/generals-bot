@@ -1,3 +1,5 @@
+import unittest
+
 import logbook
 
 import SearchUtils
@@ -133,3 +135,84 @@ class FlankTests(TestBase):
 # 0f, 2p
 # 0f, 4p
 # 0f, 5p after fixing flank calculation back to only including fog matrix areas...
+
+    # RED repro: the bot must leave the general by t152, direct the same stack
+    # west by t155, and hold a western staging capture by t169 while the main
+    # launch route is still low-value - currently no west-flank launch
+    # candidate/priority exists, so the early-launch assert fails. Remove
+    # @unittest.expectedFailure once west-flank launches compete in
+    # expansion/knapsack selection.
+    @unittest.expectedFailure
+    def test_should_start_west_flank_launch_early_when_main_route_is_low_value(self):
+        # Bot vision/state reconstructed from the turn-115 snapshot by replaying both sides to t150.
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_start_west_flank_launch_early_when_main_route_is_low_value___UD-FswSiV---1--150.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_start_west_flank_launch_early_when_main_route_is_low_value___UD-FswSiV---1--150.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 150, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=150)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 19 turns after turn 150
+        simHost.queue_player_moves_str(0, 'none  12,15->12,14->12,15  none  none  3,2->4,2  3,3->4,3  3,4->2,4  3,5->3,6->2,6->1,6  3,7->4,7->5,7->6,7->6,8  5,8->6,8->7,8->7,9  4,9->5,9')  # replay moves: Brunzyyyyy
+        # simHost.queue_player_moves_str(general.player, '15,14->15,15  12,10->11,10  19,0->18,0->18,1->17,1->17,2  18,2->17,2->16,2  18,6->17,6->16,6  16,8->16,7->16,6->15,6  15,1->16,1->16,2  17,5->16,5->15,5  13,4->14,4->15,4')  # replay line for Human.exe
+        # proof: the VERIFIED executable west-flank line on this fixture. The
+        # proof goes south first because the two tiles immediately west of the
+        # general (15,2 and 14,2) are mountains, and mountain 8,2 blocks the
+        # row-2 line further west. The intended test asserts route DIRECTION
+        # (leave early, same stack heads west, take staging) - not the initial
+        # hop, which the main route may share - and the path may widen onto
+        # x4/x5 tiles the opponent later claims:
+        #   16,2->16,3->15,3->14,3->13,3->13,2->12,2->11,2->10,2->9,2->9,3->8,3->7,3->6,3->5,3->4,3->3,3
+        # simHost.queue_player_moves_str(general.player, '16,2->16,3->15,3->14,3->13,3->13,2->12,2->11,2->10,2->9,2->9,3->8,3->7,3->6,3->5,3->4,3->3,3')  # proof west flank launch
+
+        # The asserted contract is directional, not a magic route: the SAME
+        # stack must leave the general by t152 (before the t180 main launch
+        # window), be heading west (decreasing x into the y<=4 staging band)
+        # by t155, and a western staging tile must be ours at t169.
+        westStagingTargets = ((3, 2), (3, 3), (3, 4), (3, 5), (3, 6), (4, 2), (4, 3), (2, 4))
+        departureTurn: int | None = None
+        westboundTurn: int | None = None
+        spearAt: Tile | None = None
+        capturedWestStaging: tuple[tuple[int, int], ...] = ()
+
+        def observe_launch() -> None:
+            nonlocal departureTurn, westboundTurn, spearAt, capturedWestStaging
+            turn = simHost.sim.turn
+            if turn == 169:
+                capturedWestStaging = tuple(
+                    (x, y) for x, y in westStagingTargets
+                    if map.At(x, y).player == general.player)
+            if not 150 <= turn <= 155:
+                return
+            move = simHost.sim.moves[general.player]
+            if move is None:
+                return
+            if departureTurn is None and move.source == general and not move.move_half:
+                departureTurn = turn
+                spearAt = move.dest
+            elif spearAt is not None and move.source == spearAt and not move.move_half:
+                spearAt = move.dest
+                if (move.dest.x < move.source.x and move.dest.x <= 14
+                        and move.dest.y <= 4 and move.army_moved >= 12):
+                    westboundTurn = turn
+
+        simHost.run_between_turns(observe_launch)
+
+        self.begin_capturing_logging()
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=20)
+        self.assertNoFriendliesKilled(map, general)
+
+        self.assertIsNotNone(
+            departureTurn,
+            'expected a move sourced at the general by t152, before the t180 main window')
+        self.assertLessEqual(
+            departureTurn, 152,
+            f'general departed too late for an early west launch: t{departureTurn}')
+        self.assertIsNotNone(
+            westboundTurn,
+            'expected the launched stack heading west (decreasing x, dest.x <= 14, dest.y <= 4, army >= 12) by t155')
+        self.assertTrue(
+            bool(capturedWestStaging),
+            f'expected a captured western staging tile by t169 from {westStagingTargets}; captured: {capturedWestStaging}')

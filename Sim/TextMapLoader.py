@@ -540,8 +540,10 @@ class TextMapLoader(object):
                 player.leftGame = data[f'{char}LeftGame'].lower() == 'true'
             if f'{char}LeftGameTurn' in data:
                 player.leftGameTurn = int(data[f'{char}LeftGameTurn'])
+            # UnitTests/test_BotEventHandlers.py::BotEventHandlerTests.test_fractional_aggression_resumes_from_txtmap:
+            # Half-rate land captures can contribute fractional hostility.
             if f'{char}AggressionFactor' in data:
-                player.aggression_factor = int(data[f'{char}AggressionFactor'])
+                player.aggression_factor = float(data[f'{char}AggressionFactor'])
             if f'{char}Delta25Tiles' in data:
                 player.delta25tiles = int(data[f'{char}Delta25Tiles'])
             if f'{char}Delta25Score' in data:

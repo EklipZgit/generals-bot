@@ -1,4 +1,5 @@
 from __future__ import annotations
+from BehaviorAlgorithms.ExpansionPlanPersistence import serialize_persisted_options
 
 import typing
 
@@ -238,7 +239,7 @@ class BotRendering:
         viewInfo.currentPath = bot.curPath
         viewInfo.gatherNodes = bot.gatherNodes
         viewInfo.redGatherNodes = bot.redGatherTreeNodes
-        viewInfo.territories = bot.territories
+        viewInfo.render_intergeneral_analysis_chokes = bot.info_render_intergeneral_analysis_chokes
         viewInfo.allIn = bot.is_all_in_losing
         viewInfo.timings = bot.timings
         viewInfo.allInCounter = bot.all_in_losing_counter
@@ -958,7 +959,9 @@ class BotRendering:
         data.append(f'DiscoveredNeutral={BotSerialization.convert_tile_set_to_string(bot, neutDiscSet)}')
         data.append(f'DefensiveSpanningTree={BotSerialization.convert_tile_set_to_string(bot, bot.defensive_spanning_tree)}')
         data.append(f'FriendlyCitySpanningTree={BotSerialization.convert_tile_set_to_string(bot, bot.friendly_city_spanning_tree)}')
+        data.append(f'PersistedExpOpts={serialize_persisted_options(bot.persisted_expansion_options)}')
         data.extend(bot.win_condition_analyzer.dump_city_contestation_history())
+        data.extend(bot.win_condition_analyzer.dump_recapture_lines())
         # Serialize lastMovedTurn as tile_index:turn pairs
         if lastMovedTiles:
             lastMovedStr = ','.join(f'{t.tile_index}:{turn}' for t, turn in lastMovedTiles.items())

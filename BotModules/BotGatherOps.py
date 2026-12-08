@@ -767,6 +767,9 @@ class BotGatherOps:
         for tile in bot._map.deserts:
             matRaw[tile.tile_index] -= desertPenalty
 
+        # Tests/test_Gather.py::GatherTests.test_should_not_late_gather_through_drained_1s:
+        # disabling these penalties produced a byte-identical flip-flop failure - they churn
+        # but are not causal for that repro, so they stay enabled.
         if bot.expansion_plan is not None:
             if bot.expansion_plan.selected_option is not None:
                 for tile in bot.expansion_plan.selected_option.tileSet:
@@ -824,7 +827,12 @@ class BotGatherOps:
         for city in bot.cities_gathered_this_cycle:
             matRaw[city.tile_index] = -1.0
 
-        for leafMove in bot.captureLeafMoves[0:20]:
+        # Tests/test_Gather.py::GatherTests.test_should_not_late_gather_through_drained_1s:
+        # penalize only the leaf moves frozen at round start, not the live re-ranked
+        # list - the live list's ranking/cutoff noise flickered these penalties turn to
+        # turn and re-priced gather items mid-execution.
+        leafMovesForPenalty = bot.round_capture_leaf_moves if bot.round_capture_leaf_moves is not None else bot.captureLeafMoves
+        for leafMove in leafMovesForPenalty[0:20]:
             if leafMove.source.army <= 1:
                 continue
 

@@ -2202,6 +2202,18 @@ def gather_max_set_iterative_plan(
 
     friendlyPlayers = map.get_teammates(searchingPlayer)
 
+    # UnitTests/test_GatherMaxSetDirection.py::test_continues_east_after_the_actual_first_gather_move:
+    # Price the five extra units from the forest's 6x depleted-tile routing cost in
+    # max-set construction too. Reconnect otherwise gets to buy a conduit the final
+    # router can't avoid once the productive alternative has been pruned. Roots don't
+    # spend a move, and the surcharge is not a change to combat army or reported value.
+    rewardMatrix = valueMatrix
+    for tile in map.pathable_tiles:
+        if tile.player == searchingPlayer and tile.army <= 1 and tile not in startTiles:
+            if rewardMatrix is valueMatrix:
+                rewardMatrix = valueMatrix.copy()
+            rewardMatrix.raw[tile.tile_index] = min(0.0, valueMatrix.raw[tile.tile_index]) - 5.0
+
     if shouldLog:
         logbook.info(f"Trying knapsack-max-iter-gather. Turns {turns}. Searching player {searchingPlayer}")
     if valueFunc is None:
@@ -2214,13 +2226,13 @@ def gather_max_set_iterative_plan(
                 priorityObject
         ):
             (
+                realDist,
+                xTie,
+                yTie,
                 prioVal,
                 negPrioTilesPerTurn,
-                realDist,  # realDist is
                 negGatheredSum,
                 negArmySum,
-                # xSum,
-                # ySum,
                 numPrioTiles
             ) = priorityObject
             # existingPrio = priosByTile.get(key, None)
@@ -2278,20 +2290,20 @@ def gather_max_set_iterative_plan(
 
         def default_priority_func(nextTile: Tile, currentPriorityObject):
             (
+                realDist,
+                xTie,
+                yTie,
                 prioVal,
                 negPrioTilesPerTurn,
-                realDist,  # realDist is
                 negGatheredSum,
                 negArmySum,
-                # xSum,
-                # ySum,
                 numPrioTiles
             ) = currentPriorityObject
             # if nextTile.x == 6 and nextTile.y == 2 and map.turn == 224:
             #     pass
 
             negArmySum -= armyCostMatrix.raw[nextTile.tile_index]
-            negGatheredSum -= valueMatrix.raw[nextTile.tile_index]
+            negGatheredSum -= rewardMatrix.raw[nextTile.tile_index]
 
             if priorityTiles and nextTile in priorityTiles:
                 numPrioTiles += 1
@@ -2317,14 +2329,24 @@ def gather_max_set_iterative_plan(
                 # then locked the tile into the worthless branch for good.
                 prioVal = realDist + negGatheredSum
 
+            # EXPERIMENT (per user directive, left active for evaluation):
+            # order the wavefront by pure hop distance with an x,y positional tiebreak
+            # BEFORE any value-sensitive terms, instead of letting prioVal (which blends
+            # distance with gathered value) dominate pop order. Value jitter on tiles
+            # (e.g. a chain tile dropping 2 -> 1 as the gather executes) can reshuffle
+            # near-tied pop order between turns, which re-seats which seed claims
+            # contested chain tiles and flips gather direction mid-execution.
+            # Tests/test_Gather.py::GatherTests.test_should_not_late_gather_through_drained_1s
+            # is the discriminator: if direction stops flip-flopping across turns with
+            # positional ordering, pop-order value sensitivity was the root cause.
             prioObj = (
+                realDist,
+                nextTile.x,
+                nextTile.y,
                 prioVal,
                 numPrioTiles / max(1, realDist),
-                realDist,
                 negGatheredSum,
                 negArmySum,
-                # xSum + nextTile.x,
-                # ySum + nextTile.y,
                 numPrioTiles
             )
             if shouldLog or GatherDebug.USE_DEBUG_ASSERTS:
@@ -2355,10 +2377,13 @@ def gather_max_set_iterative_plan(
             #     armyNegSum += tile.army
 
             prioObj = (
-                # starttiles always have max priority, must hever be revisited (or else we can pop paths that would pass through the start tiles again which screws everything.......?)
+                # start tiles sort before all expansions because realDist 0 < 1 always;
+                # x,y tiebreak positions 2/3 match the evolved prio shape.
+                0,  # realDist
+                tile.x,
+                tile.y,
                 -100000000000.0,
                 0,  # prioTilesPerTurn
-                0,  # realDist
                 gathNegSum,  # gath neg
                 armyNegSum,  # army neg
                 0
@@ -2403,7 +2428,7 @@ def gather_max_set_iterative_plan(
         itr=itr,
         map=map,
         startTilesDict=startTilesDict,
-        rewardMatrix=valueMatrix,
+        rewardMatrix=rewardMatrix,
         armyCostMatrix=armyCostMatrix,
         cutoffTime=cutoffTime,
         # gatherTreeNodeLookup=gatherTreeNodeLookup,

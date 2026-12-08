@@ -1,4 +1,4 @@
-import random
+﻿import random
 import time
 from unittest.mock import patch
 
@@ -97,6 +97,66 @@ class ArmyTrackerTests(TestBase):
                 violations.append(line)
 
         return record_state
+
+    def test_should_keep_split_fog_army_value_when_visible_half_moves_on(self):
+        """Copy of OffenseAnalyzer.test_should_abuse_loop_for_offense_evasion case 1:
+        the enemy splits at 6,12 - half visibly continues 6,11->8,11->8,15 while
+        the other half drops into fog toward 6,14. Since the visible half is
+        observed moving on, nothing can have touched the fog half: the tracker's
+        army on/near 6,14 must keep its split value (~30) instead of resetting
+        to 1/2 while still displaying as entangled."""
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/offense_evasion_turn_188___kdtPWfeUM---0--188.txtmap'
+        trueMapFile = 'GameContinuationEntries/offense_evasion_turn_188___kdtPWfeUM---0--188.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 188, fill_out_tiles=True)
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=188)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        simHost.queue_player_moves_str(1, '4,12->6,12->6,11z  6,12->6,14  6,11->8,11->8,15')  # replay moves: =xljf=
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        snapshots = []
+        violations = []
+
+        def record_split_state():
+            turn = playerMap.turn
+            trueTile = map.GetTile(6, 14)
+            visionTile = playerMap.GetTile(6, 14)
+            near = [
+                a for a in bot.armyTracker.armies.values()
+                if a.player == enemyGeneral.player
+                and abs(a.tile.x - 6) + abs(a.tile.y - 14) <= 2]
+            desc = ' '.join(
+                f'{a.name}@{a.tile.x},{a.tile.y} v{a.value} ls{a.last_seen_turn} ent{len(a.entangledArmies)}{" SCRAPPED" if a.scrapped else ""}'
+                for a in near)
+            trueDesc = f'{trueTile.army}' if trueTile.player == enemyGeneral.player else f'{trueTile.army}/p{trueTile.player}'
+            line = (
+                f't{turn}: vision 6,14={visionTile.army}/p{visionTile.player}{"V" if visionTile.visible else "F"}'
+                f' true 6,14={trueDesc} :: {desc}')
+            snapshots.append(line)
+            if not visionTile.visible and turn >= 193:
+                # The split half reached 6,14 at t193 (sim truth: ~28). Nothing can have
+                # touched it - the visible half is observed moving on every turn - so the
+                # fog hypothesis value must not decay back to garrison noise.
+                armyOnTile = playerMap.GetTile(6, 14) in bot.armyTracker.armies
+                if armyOnTile and visionTile.army < 20:
+                    violations.append(line)
+
+        simHost.run_between_turns(record_split_state)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=12)
+        for snap in snapshots:
+            logbook.info(f'SNAPSHOT {snap}')
+
+        # true value the split half ends up with on 6,14 (sim truth), for calibration output
+        trueTile = map.GetTile(6, 14)
+        logbook.info(f'FINAL true 6,14: owner={trueTile.player} army={trueTile.army}')
+        self.assertEqual(
+            [], violations,
+            f'fog army hypothesis on 6,14 decayed/reset while the visible half moved on observably. snapshots={snapshots}')
 
     def test_should_skip_stale_fog_revert_player_change_after_general_prediction_corrected(self):
         rawMap = """|  |  |  |
@@ -4114,3 +4174,77 @@ a1   b1   b1   bG1
 # 58-74
 # 55-77 May 29th commit, before fixing test_should_not_duplicate_army_out_of_fog
 # 65p-36f-7e-2s (Dec 4 2026, after blocking net-new armies from undiscovered fog predictions)
+
+    def test_should_not_compound_shared_revert_entries_in_emergence_scraps(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_compound_shared_revert_entries_in_emergence_scraps___6BogjdW-7---1--1055.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_compound_shared_revert_entries_in_emergence_scraps___6BogjdW-7---1--1055.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 1055, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=1055)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 85 turns after turn 1055
+        simHost.queue_player_moves_str(0, '19,10->18,10->18,9->18,8  13,12->13,11->13,10->13,9->13,8  15,11->15,10->15,9->15,8  16,13->16,12->16,11->16,10->16,9->16,8  15,8->14,8->13,8->13,9->13,10->13,11->13,12  1,12->0,12  8,17->9,17  10,16->10,17  10,8->10,7  11,9->11,8  14,6->13,6->13,5  14,7->13,7  14,9->14,8  15,7->15,8  13,12->12,12  16,8->16,9->16,10->16,11->15,11->15,10  18,8->17,8->17,7->17,6  15,10->15,9  17,14->17,15->17,16  17,6->17,7->17,6->17,7->17,8->17,7->17,8->17,7->17,6->17,7->17,6  19,11->19,10  12,12->13,12  17,6->17,7->17,6  13,12->14,12  15,9->15,10->15,11  19,10->18,10  0,12->0,13  17,11->17,10  14,10->15,10->16,10->17,10->18,10->18,9->18,8  17,9->17,8  12,15->12,16  13,15->14,15  15,16->15,17  19,8->18,8->17,8->17,7->17,6->17,5->17,4->16,4->16,5->15,5->15,6  10,9->10,8  8,10->7,10')  # replay moves: zzd_bot EK
+        # simHost.queue_player_moves_str(general.player, '6,5->7,5->8,5->9,5  12,1->11,1->11,2  10,7->11,7->11,8  18,16->19,16->19,15  11,8->12,8->12,9->13,9->13,10->13,11->13,12  11,2->12,2->11,2  9,5->9,6->9,7  11,2->12,2->12,3->12,4->12,5->13,5->13,6->13,7->13,8->14,8->15,8->15,9->15,10->15,11  2,1->2,2  3,2->2,2->2,3->2,4  3,4->2,4->2,5->2,6->2,7->2,8  2,12->1,12  9,7->9,8  16,16->17,16  16,14->15,14  9,8->10,8->11,8->11,9->11,10->11,11->12,11->13,11->13,12->14,12->15,12->15,11  15,14->15,13  15,11->15,12->14,12  4,6->5,6  9,0->9,1  3,2->2,2->2,1->2,0->3,0->4,0->5,0->6,0->7,0  1,12->0,12  10,6->10,7  12,10->13,10->14,10  16,3->16,4  7,13->8,13  3,15->2,15  2,8->3,8->4,8->5,8->5,9->5,10->6,10->7,10->7,9->8,9')  # replay line for Human.exe
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        snapshots = []
+
+        def record_emergence_state():
+            turn = playerMap.turn
+            visionTile = playerMap.GetTile(17, 7)
+            trueTile = map.GetTile(17, 7)
+            near = [
+                a for a in bot.armyTracker.armies.values()
+                if abs(a.tile.x - 17) + abs(a.tile.y - 7) <= 2]
+            desc = ' '.join(
+                f'{a.name}@{a.tile.x},{a.tile.y} v{a.value} p{a.player} ent{len(a.entangledArmies)}{" SCR" if a.scrapped else ""}'
+                for a in near)
+            snapshots.append(
+                f't{turn}: vision 17,7={visionTile.army}/p{visionTile.player}{"V" if visionTile.visible else "F"}'
+                f' true 17,7={trueTile.army}/p{trueTile.player} :: {desc}')
+
+        simHost.run_between_turns(record_emergence_state)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=80)
+        self.assertNoFriendliesKilled(map, general)
+        for snap in snapshots:
+            logbook.info(f'SNAPSHOT {snap}')
+
+        # The live 6BogjdW-7 cascade: at t1133 the family's shared departure undo
+        # compounded onto fogged 17,7 once per dying sibling (1 -> 160 -> 319 ->
+        # 478 -> 637), minting phantom s v636 that snowballed to entangled v3816
+        # copies by t1143 - while truth on 17,7 was 1. This continuation reproduces
+        # the organically-formed entangled family and its emergence resolution, but
+        # NOT the exact multi-sibling armiesFromFog collection of the live cascade
+        # (the live fixture reconstruction does not place every entangled clone on
+        # its hypothesis tile in self.armies, so armiesFromFog collects fewer family
+        # members than live play did). The invariant pinned here is the behavioral
+        # bound the cascade violated live: after the emergence resolves, vision on
+        # the departed-through tiles must settle back to truth-adjacent residue and
+        # no hypothesis may carry value beyond the real emergent army (~v271).
+        settleSnaps = [s for s in snapshots if int(s.split(':')[0][1:]) >= 1134]
+        maxPostVisionArmy = 0
+        maxHypothesisValue = 0
+        for snap in snapshots:
+            visionArmy = int(snap.split('vision 17,7=')[1].split('/')[0])
+            if snap in settleSnaps:
+                maxPostVisionArmy = max(maxPostVisionArmy, visionArmy)
+            armySection = snap.split(' :: ')[1] if ' :: ' in snap else ''
+            for armyToken in armySection.split(' v')[1:]:
+                digits = ''
+                for ch in armyToken:
+                    if ch.isdigit():
+                        digits += ch
+                    else:
+                        break
+                if digits:
+                    maxHypothesisValue = max(maxHypothesisValue, int(digits))
+        self.assertLessEqual(maxPostVisionArmy, 2,
+            f'17,7 vision army did not settle to truth residue after emergence: {settleSnaps}')
+        self.assertLessEqual(maxHypothesisValue, 300,
+            f'hypothesis value inflation beyond the real emergent army: {snapshots[-8:]}')

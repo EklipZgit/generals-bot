@@ -1,5 +1,5 @@
 from __future__ import annotations
-from BehaviorAlgorithms.ExpansionPlanPersistence import deserialize_persisted_options
+from BehaviorAlgorithms.ExpansionPlanPersistence import deserialize_persisted_options, restore_segmented_option
 
 import typing
 
@@ -115,6 +115,25 @@ class BotSerialization:
             bot.curPath = TextMapLoader.parse_path(bot._map, resume_data[f'bot_cur_path'])
         else:
             bot.curPath = None
+        # A segmented flow plan committed to curPath round-trips as a persisted-option
+        # record (bot_cur_flow_path) plus priority/delay/turn metadata instead of the
+        # legacy Path string.  Restore it as a ReinjectedPlanOption via
+        # restore_segmented_option - exact moves and segment boundaries, no revalue -
+        # and stamp flow_cur_path_advanced_turn with the dumped board turn so init_turn
+        # does not advance an already-advanced snapshot a second time on this board.
+        if f'bot_cur_flow_path' in resume_data:
+            _cur_flow_records = deserialize_persisted_options(resume_data[f'bot_cur_flow_path'])
+            if len(_cur_flow_records) > 0:
+                bot.curPath = restore_segmented_option(
+                    bot._map, _cur_flow_records[0],
+                    int(resume_data.get('bot_cur_flow_path_delay', '0')))
+                bot.curPathPrio = int(resume_data.get('bot_cur_flow_path_prio', '-1'))
+                bot.flow_cur_path_advanced_turn = int(resume_data.get('bot_cur_flow_path_turn', '-1'))
+        committedQuickKill = resume_data.get('bot_committed_quick_kill')
+        bot.committed_quick_kill = (
+            TextMapLoader.parse_path(bot._map, committedQuickKill) if committedQuickKill is not None else None)
+        bot.committed_quick_kill_cutoff = (
+            int(resume_data.get('bot_committed_quick_kill_cutoff', '0')) if bot.committed_quick_kill is not None else 0)
         if f'bot_last_move' in resume_data:
             bot.last_move = BotSerialization.convert_string_to_move(bot, resume_data[f'bot_last_move'])
         else:
@@ -129,6 +148,20 @@ class BotSerialization:
             bot.last_leaf_gather_move = None
         bot.last_leaf_moves.clear()
         bot.skip_leaf_gather_move_update_for_resume = True
+
+        # Tests/test_Gather.py::GatherTests.test_should_not_late_gather_through_drained_1s:
+        # restore the round-frozen leaf snapshot. Absent on legacy fixtures: stays None
+        # and the first post-resume scan snapshots that turn instead (frozen from there).
+        if 'bot_round_capture_leaf_moves' in resume_data:
+            leafData = resume_data['bot_round_capture_leaf_moves']
+            bot.round_capture_leaf_moves = [
+                BotSerialization.convert_string_to_move(bot, moveStr)
+                for moveStr in leafData.split(';') if moveStr
+            ]
+            bot.round_capture_leaf_moves_round = int(resume_data.get('bot_round_capture_leaf_moves_round', '-1'))
+        else:
+            bot.round_capture_leaf_moves = None
+            bot.round_capture_leaf_moves_round = -1
 
         # UnitTests/test_ArmyTrackerEmergence.py::First25SpawnEliminationTests - restore the accumulation cursor
         # with the per-player combat losses so a pre-turn-50 resume cannot double-count the same update.
@@ -332,6 +365,22 @@ class BotSerialization:
             bot.armyTracker.armies = loadedArmies
 
         bot.history = History()
+
+        # Rehydrate the scoped prior-turn move BotRendering dumped next to segmented
+        # persisted flow options (bot_flow_prior_move=<turn>:<moves>).  Only the entry
+        # whose turn equals this board's turn-1 is restored into the fresh History, so
+        # a stale or mismatched key cannot inject an unrelated move; next turn's
+        # reinjection and the init_turn cache advance then classify the real submitted
+        # move.  The resumed bot_last_move is deliberately NOT copied into history:
+        # the production dump is taken after submission on the same board turn, before
+        # that turn's move has executed, so it is not a completed prior-turn move.
+        prior_move_raw = resume_data.get('bot_flow_prior_move')
+        if prior_move_raw:
+            prior_turn_raw, _, prior_moves_raw = prior_move_raw.partition(':')
+            if prior_turn_raw.isdigit() and int(prior_turn_raw) == bot._map.turn - 1:
+                bot.history.move_history[int(prior_turn_raw)] = [
+                    BotSerialization.convert_string_to_move(bot, mv)
+                    for mv in prior_moves_raw.split(';') if mv]
 
         # force a rebuild
         bot.cityAnalyzer.reset_reachability()

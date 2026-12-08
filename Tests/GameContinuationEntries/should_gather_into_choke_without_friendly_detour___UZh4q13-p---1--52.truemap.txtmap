@@ -1,0 +1,63 @@
+|   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   
+M       M                                               M       M
+
+                    M           M           M   M   M       M
+        a2  a2              M   M   M           M       M
+M       a2  C50                 M   M
+        a2  a1  M       M                           M               M
+M   a2  a2  aG2 a6  C41 M                           M           M
+M   a2      a2  a2  a2  a2
+                a2  a2  a2  a2  a2  M                   C42 M
+    M   C43                     a2  a2      C44 M       b1      M   M
+            M       M   M           a2          b1  b1  b1          M
+M                   M               a2  a2              b2  b2
+                                            C44 M           b2
+                M                   C42                     b2
+    M           M                               M           b2
+M   M                   M           M               M       b2
+    M           M   M       M                   M       M   b2      M
+M       M   M       M                       b2          b2  b2  C43
+M                       M                   b2          b2  b2
+M   M                               M       b2  C41     b2  b2
+                                    M       b2  b2  b2  bG4 b2
+                                        M           b2  b2  C50
+|   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   
+turn=52
+player_index=1
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=0
+mode=1v1
+aUsername=zzd_bot release
+aStars=66
+aScore=51
+aTiles=24
+aStandingArmy=27
+aCityCount=1
+aGeneral=3,6
+aDead=False
+aLeftGame=False
+aLeftGameTurn=-1
+aAggressionFactor=0
+aDelta25Tiles=23
+aDelta25Score=49
+aCityGainedTurn=0
+aCityLostTurn=0
+aLastSeenMoveTurn=0
+aKnowsKingLocation=False
+bUsername=Human.exe
+bStars=72
+bScore=52
+bTiles=27
+bStandingArmy=25
+bCityCount=1
+bGeneral=14,20
+bDead=False
+bLeftGame=False
+bLeftGameTurn=-1
+bAggressionFactor=0
+bDelta25Tiles=26
+bDelta25Score=50
+bCityGainedTurn=0
+bCityLostTurn=0
+bLastSeenMoveTurn=52
+bKnowsKingLocation=False

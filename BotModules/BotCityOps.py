@@ -1958,7 +1958,8 @@ class BotCityOps:
             armyBonusDefense = 1 * max(0, defTurns - cycleLeft)
             hackToEnsureCity = 30 if bot.was_allowing_neutral_cities_last_turn and bot.targetPlayerObj.tileCount > 60 else 0
             defAfterCity = defValue + cityDefVal + armyBonusDefense
-            if bot.opponent_tracker.even_or_up_on_cities(bot.targetPlayer):
+            evenOrUpOnCities = bot.opponent_tracker.even_or_up_on_cities(bot.targetPlayer)
+            if evenOrUpOnCities:
                 # Tests/test_CityGather.py::CityGatherTests.test_should_not_take_city_with_incoming_threat:
                 # when defending the GENERAL, gate on requiredDefenseArmy (the army we would
                 # need to cover the incoming attack AND still pay cityCost for the city), not
@@ -1991,7 +1992,17 @@ class BotCityOps:
             if risk <= defAfterCity:
                 bot.viewInfo.add_stats_line(f'ALLOW neut cities, danger {risk} in {threatTurns} <= {defAfterCity} ({defValue} + cityDefVal {cityDefVal}) (defTurns {defTurns}, cycleLeft {cycleLeft}, distPenalty {distPenalty}, enDistPenalty {enDistPenalty}, rtOffs {roundTimingOffset})')
             else:
-                bot.viewInfo.add_stats_line(f'ALLOW neut cities DESPITE danger {risk} in {threatTurns} > {defAfterCity} ({defValue} + cityDefVal {cityDefVal}) (defTurns {defTurns}, cycleLeft {cycleLeft}, distPenalty {distPenalty}, enDistPenalty {enDistPenalty}, rtOffs {roundTimingOffset})')
+                # Tests/test_CityGather.py::CityGatherTests.test_should_take_neutral_city_immediately_when_behind_on_cities:
+                # DESPITE previously read as though an explicit commitment override had fired, but the
+                # dominant reason can be that being behind on cities skipped the hard safety gates entirely.
+                despiteReason = 'unvetoed'
+                if not evenOrUpOnCities:
+                    despiteReason = 'behind'
+                elif hackToEnsureCity > 0 and risk <= defAfterCity + hackToEnsureCity:
+                    despiteReason = 'hysteresis'
+                elif risk <= 5:
+                    despiteReason = 'lowrisk'
+                bot.viewInfo.add_stats_line(f'ALLOW neut cities DESPITE ({despiteReason}) danger {risk} in {threatTurns} > {defAfterCity} ({defValue} + cityDefVal {cityDefVal}) (defTurns {defTurns}, cycleLeft {cycleLeft}, distPenalty {distPenalty}, enDistPenalty {enDistPenalty}, rtOffs {roundTimingOffset})')
 
         proactivelyTakeCity = BotCityOps.should_proactively_take_cities(bot, ) or forceNeutralCapture
         safeFromThreat = (

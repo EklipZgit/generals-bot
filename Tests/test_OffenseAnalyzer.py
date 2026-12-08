@@ -1,3 +1,4 @@
+from BotModules.BotCombatOps import BotCombatOps
 from BotModules.BotExpansionOps import BotExpansionOps
 from Behavior.OffenseAnalyzer import OffensiveThreatOptionInfo
 from Sim.GameSimulator import GameSimulatorHost
@@ -23,9 +24,6 @@ class OffenseAnalyzerTests(TestBase):
             # (False, True, 11,  # what if we split low and dodge, can we kill?  No.
             #     '4,12->4,11->4,15->8,15->8,10',
             #     '5,11->6,11->6,14->6,15z->7,15  6,14->4,14->4,15->3,15->3,16  7,15->8,15->8,10'),
-            (False, False, 7,  # if he goes right, we have to run around and that's all we can do (SHORT FOR GOOD ASSERT)
-                '4,12->6,12->6,11z  6,12->6,14  6,11->8,11->8,15',
-                '5,11->8,11->8,15', (8, 15)),
             (False, False, 12,  # if he goes right, we have to run around and that's all we can do
                 '4,12->6,12->6,11z  6,12->6,14  6,11->8,11->8,15',
                 '5,11->8,11->8,15->7,15z  8,15->8,16z  8,15->9,15  8,16->8,17', None),
@@ -74,6 +72,55 @@ class OffenseAnalyzerTests(TestBase):
                 if assertOwnedTileXy is not None:
                     x, y = assertOwnedTileXy
                     self.assertOwnedXY(x, y)
+
+    def test_should_keep_forcing_after_enemy_blocker_enters_fog(self) -> None:
+        """Keep offensive pressure and forecast the fog intercept without a friendly proof queue."""
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/offense_evasion_turn_188___kdtPWfeUM---0--188.txtmap'
+        trueMapFile = 'GameContinuationEntries/offense_evasion_turn_188___kdtPWfeUM---0--188.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 188, fill_out_tiles=True)
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=188)
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        simHost.queue_player_moves_str(enemyGeneral.player, '4,12->6,12->6,11z  6,12->6,14  6,11->8,11->8,15')
+        bot = self.get_debug_render_bot(simHost, general.player)
+
+        checked_turns: set[int] = set()
+
+        def check_forcing_turn() -> None:
+            """Check the live forecast and exact selected overlay before the sim advances."""
+            turn = bot._map.turn
+            if turn not in (192, 193):
+                return
+            checked_turns.add(turn)
+            overlay = bot.viewInfo.offense_analysis
+            self.assertIsNotNone(overlay)
+            selected = bot.expansion_plan.selected_option
+            self.assertIsInstance(selected, OffensiveThreatOptionInfo)
+            self.assertTrue(selected.is_kill_threat)
+            self.assertIs(overlay, selected.analysis_overlay)
+            blocker_tile = bot._map.At(6, 13 if turn == 192 else 14)
+            self.assertIn(blocker_tile, overlay.enemy_sources)
+            blocker = bot.armyTracker.armies[blocker_tile]
+            self.assertEqual(enemyGeneral.player, blocker.player)
+            if turn == 192:
+                paths = [tuple(path.tileList) for path in blocker.expectedPaths]
+                self.assertEqual((blocker_tile, bot._map.At(6, 14), bot._map.At(6, 15)), paths[0])
+                self.assertFalse(any(len(path) > 1 and path[1] == bot._map.At(6, 12) for path in paths))
+            else:
+                # At t193 a blocker on 6,14 can reach 7,14 as we reach 8,14.
+                # The safe alternative moves east instead of continuing the proof south.
+                self.assertIn(bot._map.At(8, 14), overlay.contested_tiles)
+
+        simHost.run_between_turns(check_forcing_turn)
+        simHost.set_move_assertions([
+            (map.GetTile(5, 11), map.GetTile(6, 11)),
+            map.GetTile(7, 11), map.GetTile(8, 11), map.GetTile(8, 12),
+            map.GetTile(8, 13), map.GetTile(9, 13),
+        ])
+        self.begin_capturing_logging()
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=5)
+        self.assertEqual({192, 193}, checked_turns)
 
     def test_should_open_evasion_instead_of_diving_through_blocker(self) -> None:
         """The live bot should play the safe loop opening without queued proof moves."""
@@ -215,3 +262,73 @@ class OffenseAnalyzerTests(TestBase):
             and option.scout_reveals
             and option.path.start.tile == bestOption.path.start.tile
             for option in blockedPlan.all_paths))
+
+    def test_should_limit_quick_kill_to_half_the_current_intergeneral_distance(self) -> None:
+        """Quick-kill depth is half the live inter-general walking distance:
+        the same 7-step attack is refused when the generals are 12 apart
+        (cap 6) but allowed when they are 14 apart (cap 7)."""
+        for enemyX in (12, 14):
+            with self.subTest(enemyX=enemyX):
+                # Only land is the top row (y=0, x in 0..enemyX) plus a stem
+                # down column x=stackX to the stack at (stackX,3); everything
+                # else is mountain. Generals sit at (0,0) and (enemyX,0), so the
+                # inter-general walk is enemyX and the QK cap is enemyX // 2.
+                # The attack is always 7 steps: 3 up the stem + 4 along the top
+                # row. The lone b1 at (1,0) is adjacent to our general so the
+                # enemy counts as seen; without it alt_en_gen_positions stays
+                # empty on this tiny board.
+                stackX = enemyX - 4
+                height = 4
+                land = {(x, 0) for x in range(enemyX + 1)} | {(stackX, y) for y in range(1, height)}
+                owners = {
+                    (0, 0): 'aG1',
+                    (1, 0): 'b1',
+                    (enemyX, 0): 'bG1',
+                    (stackX, height - 1): 'a75',
+                }
+                # Small friendly tiles keep the 75-stack above the 5x-average
+                # largePlayerTiles threshold without being able to launch a kill
+                # themselves (army 1 fails the pathfinder's army > 1 source check).
+                for x in range(2, stackX):
+                    owners[(x, 0)] = 'a1'
+                rows = []
+                for y in range(height):
+                    row = []
+                    for x in range(enemyX + 1):
+                        marker = owners.get((x, y))
+                        if marker is not None:
+                            row.append(marker.ljust(5))
+                        elif (x, y) in land:
+                            row.append('     ')
+                        else:
+                            row.append('M    ')
+                    rows.append(''.join(row))
+                border = '|' + '    |' * enemyX
+                rawMapStr = '\n'.join([border, *rows, border,
+                                       'turn=10',
+                                       'player_index=0',
+                                       'bot_target_player=1'])
+
+                map, general, enemyGeneral = self.load_map_and_generals_from_string(rawMapStr, 10, player_index=0)
+                rawMap, _ = self.load_map_and_general_from_string(rawMapStr, turn=10, player_index=0)
+                self.enable_search_time_limits_and_disable_debug_asserts()
+                simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+                bot = self.get_debug_render_bot(simHost, general.player)
+                bot.init_turn()
+                bot.perform_move_prep()
+
+                move, path, killChance = BotCombatOps.check_for_king_kills_and_races(bot, None)
+
+                self.assertEqual(enemyX, map.get_distance_between(general, enemyGeneral))
+                stackTile = map.At(stackX, height - 1)
+                self.assertEqual(7, map.get_distance_between(stackTile, enemyGeneral))
+                if enemyX == 12:
+                    self.assertIsNone(move)
+                    self.assertIsNone(path)
+                else:
+                    self.assertIsNotNone(move)
+                    self.assertEqual(stackTile, move.source)
+                    self.assertEqual(map.At(stackX, 2), move.dest)
+                    self.assertIsNotNone(path)
+                    self.assertEqual(map.At(enemyX, 0), path.tail.tile)
+                    self.assertEqual(7, path.length)

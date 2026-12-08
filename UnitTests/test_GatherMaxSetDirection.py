@@ -1,0 +1,146 @@
+import json
+from pathlib import Path
+from typing import Any
+from unittest import TestCase
+
+from Gather.GatherCapturePlan import GatherCapturePlan
+from Gather.GatherMaxIterativeSet import gather_max_set_iterative_plan
+from MapMatrix import MapMatrix
+from Models import GatherTreeNode
+from base.client.map import MapBase
+from base.client.tile import Tile, TILE_MOUNTAIN
+
+
+_FIXTURE = Path(__file__).with_name('GatherMaxSetFixtures') / 'gather_drained_ones.json'
+
+
+def _load_call(turn: int) -> tuple[MapBase, list[Tile], MapMatrix[float], MapMatrix[float], dict[str, Any]]:
+    """Rebuild a planner call without simulating any game turns or regenerating its matrices."""
+    fixture = json.loads(_FIXTURE.read_text(encoding='ascii'))
+    call = fixture['calls'][str(turn)]
+    cols = fixture['cols']
+    grid: list[list[Tile]] = [[] for _ in range(fixture['rows'])]
+    tileStates = call['tile_updates']
+    for i, row in enumerate(fixture['tiles']):
+        (kind, owner, army, city, general, mountain, swamp, desert, lookout, observatory,
+         discovered, visible, override) = tileStates.get(str(i), row[:-2])
+        y, x = divmod(i, cols)
+        tile = Tile(x, y, tile=kind, player=owner, army=army, isCity=city, isGeneral=general, isMountain=mountain,
+                    isSwamp=swamp, isDesert=desert, isLookout=lookout, isObservatory=observatory, tileIndex=i)
+        tile.discovered = discovered
+        tile.visible = visible
+        tile.overridePathable = override
+        tile._recalc_derived()
+        grid[y].append(tile)
+
+    board = MapBase(fixture['player_index'], fixture['teams'], fixture['usernames'], turn, grid, '',
+                    modifiers=[i for i, on in enumerate(fixture['modifiers']) if on])
+    tiles = board.tiles_by_index
+    for tile, row in zip(tiles, fixture['tiles'], strict=True):
+        movable, adjacent = row[-2:]
+        tile.movable = [tiles[i] for i in movable]
+        tile.adjacents = [tiles[i] for i in adjacent]
+        tile.overridePathable = tileStates.get(str(tile.tile_index), row[:-2])[-1]
+        tile._recalc_derived()
+    board.generals = [None if i is None else tiles[i] for i in call['generals']]
+    board.pathable_tiles = {tiles[i] for i in call['pathable']}
+    board.reachable_tiles = {tiles[i] for i in call['reachable']}
+
+    valueMatrix = MapMatrix[float](board, 0)
+    valueMatrix.raw[:] = fixture['value_and_army_matrix']
+    for i, value in call['matrix_updates'].items():
+        valueMatrix.raw[int(i)] = value
+    return board, [tiles[i] for i in call['targets']], valueMatrix, valueMatrix.copy(), call['options']
+
+
+def _route_to_root(plan: GatherCapturePlan, start: Tile) -> list[Tile]:
+    """Read the proposed route from a tile to its destination, or [] if left alone."""
+    pending: list[tuple[GatherTreeNode, list[Tile]]] = [(node, [node.tile]) for node in plan.root_nodes]
+    while pending:
+        node, route = pending.pop()
+        if node.tile == start:
+            return route
+        pending.extend((child, [child.tile, *route]) for child in node.children)
+    return []
+
+
+class GatherMaxSetDirectionTests(TestCase):
+    """Captured main-gather calls from the drained-1 continuation in Tests/test_Gather.py."""
+
+    def test_continues_east_after_the_actual_first_gather_move(self) -> None:
+        """After moving 2,5 -> 3,5, a shorter all-2s route to the same sink still exists."""
+        before, beforeTargets, beforeValue, beforeCost, beforeOptions = _load_call(151)
+        after, afterTargets, afterValue, afterCost, afterOptions = _load_call(152)
+        self.assertEqual([2, 2, 2], [before.At(x, 5).army for x in (2, 3, 4)])
+        self.assertEqual([1, 3, 2], [after.At(x, 5).army for x in (2, 3, 4)])
+
+        # Absolute wall-clock deadlines are deliberately not replayed in algorithm-only tests.
+        initial = gather_max_set_iterative_plan(before, beforeTargets, valueMatrix=beforeValue,
+                                                armyCostMatrix=beforeCost, **beforeOptions)
+        route = _route_to_root(initial, before.At(2, 5))
+        self.assertEqual([(2, 5), (3, 5)], [t.coords for t in route[:2]])
+        self.assertEqual((9, 5), route[-1].coords)
+
+        self._assert_continues_east(after, afterTargets, afterValue, afterCost, afterOptions)
+
+    def test_does_not_reverse_when_only_its_eastward_move_has_changed(self) -> None:
+        """Apply only the move to the t151 snapshot; keep the enemy, targets and weights fixed."""
+        board, targets, value, cost, options = _load_call(151)
+        source, dest = board.At(2, 5), board.At(3, 5)
+        movedArmy = source.army - 1
+        source.army = 1
+        dest.army += movedArmy
+        options['turns'] -= 1
+        # Neither matrix is regenerated: isolate the transferable army change.
+        for matrix in (value, cost):
+            matrix.raw[source.tile_index] -= movedArmy
+            matrix.raw[dest.tile_index] += movedArmy
+        self._assert_continues_east(board, targets, value, cost, options)
+
+    def _assert_continues_east(self, board: MapBase, targets: list[Tile], value: MapMatrix[float],
+                               cost: MapMatrix[float], options: dict[str, Any]) -> None:
+        """Check the remaining plan, not just the unrelated move chosen first."""
+        plan = gather_max_set_iterative_plan(board, targets, valueMatrix=value, armyCostMatrix=cost, **options)
+        self.assertIsNotNone(plan)
+        route = _route_to_root(plan, board.At(3, 5))
+        self.assertNotIn(board.At(2, 5), route, f'Gather reversed through the tile it drained: {route}')
+        self.assertLessEqual(plan.length, options['turns'])
+        self.assertEqual([(3, 5), (4, 5)], [t.coords for t in route[:2]])
+        self.assertEqual((9, 5), route[-1].coords)
+        self.assertTrue(all(t.army > 1 for t in route), route)
+
+    def test_does_not_plan_the_late_crossing_onto_the_drained_tile(self) -> None:
+        """Replay the exact call that planned 3,5 -> 2,5 onto a friendly 1."""
+        board, targets, value, cost, options = _load_call(156)
+        self.assertEqual(1, board.At(2, 5).army)
+        self.assertEqual(6, board.At(3, 5).army)
+        plan = gather_max_set_iterative_plan(board, targets, valueMatrix=value, armyCostMatrix=cost, **options)
+        route = _route_to_root(plan, board.At(3, 5))
+        self.assertNotIn(board.At(2, 5), route, f'Gather planned to re-cross its drained tile: {route}')
+        self.assertLessEqual(plan.length, options['turns'])
+
+    def test_valuable_army_can_still_use_a_one_army_conduit(self) -> None:
+        """Price the transit without banning it, charging the root, or losing physical army."""
+        for sourceArmy in (3, 12):
+            with self.subTest(sourceArmy=sourceArmy):
+                root = Tile(0, 0, tile=0, army=1, isGeneral=True, tileIndex=0)
+                conduit = Tile(1, 0, tile=0, army=1, tileIndex=1)
+                source = Tile(2, 0, tile=0, army=sourceArmy, tileIndex=2)
+                grid = [[root, conduit, source],
+                        [Tile(x, 1, tile=TILE_MOUNTAIN, isMountain=True, tileIndex=x + 3) for x in range(3)]]
+                for tile in grid[0]:
+                    tile.discovered = True
+                board = MapBase(0, None, ['friendly', 'enemy'], 150, grid, '')
+                value = MapMatrix[float](board, 0)
+                value.raw[source.tile_index] = sourceArmy - 1
+                cost = value.copy()
+                plan = gather_max_set_iterative_plan(board, [root], 2, value, cost, searchingPlayer=0, fastMode=True)
+                self.assertEqual([0, 0, sourceArmy - 1], value.raw[:3])
+                self.assertEqual(value.raw, cost.raw)
+                if sourceArmy == 3:
+                    self.assertIsNone(plan)
+                else:
+                    self.assertIsNotNone(plan)
+                    self.assertEqual([source, conduit, root], _route_to_root(plan, source))
+                    self.assertEqual(2, plan.length)
+                    self.assertEqual(sourceArmy - 1, plan.gathered_army)

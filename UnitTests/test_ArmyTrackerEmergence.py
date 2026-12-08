@@ -1,5 +1,6 @@
 from unittest.mock import patch
 
+from Army import Army
 from ArmyTracker import ArmyTracker
 from TestBase import TestBase
 from base.client.map import MapBase
@@ -269,3 +270,108 @@ class First25SpawnEliminationTests(TestBase):
         tracker._record_first25_player_combat_losses()
 
         self.assertEqual([0, 0, 0, 0], tracker.first25_annihilated_army_by_player)
+
+
+class ArmyTrackerFogDiscountTests(TestBase):
+    """Unit coverage for ArmyTracker.get_recently_tracked_fog_army_amount.
+
+    The QK fog-risk discount must count each linked fog-split component once
+    (aliases share entangledArmies links) while genuinely independent stacks -
+    even same-named ones - each contribute their own estimate. Only hidden
+    armies concretely seen within max_age turns are eligible.
+    """
+    __slots__ = ()
+
+    def _load_map(self) -> MapBase:
+        rawMap = """|  |  |
+aG1f58gG1
+a1 M
+|  |  |
+aTiles=2
+fTiles=1
+gTiles=1
+"""
+        map, _ = self.load_map_and_general_from_string(rawMap, turn=200, player_index=0)
+        map.turn = 200
+        return map
+
+    @staticmethod
+    def _fog_army(tracker: ArmyTracker, tile: Tile, player: int, value: int, last_seen: int,
+                  entangled_value: int | None = None) -> Army:
+        tile.visible = False
+        army = Army(tile)
+        army.player = player
+        army.value = value
+        army.entangledValue = entangled_value
+        army.last_seen_turn = last_seen
+        tracker.armies[tile] = army
+        return army
+
+    @staticmethod
+    def _fresh_tiles(map: MapBase, count: int) -> list[Tile]:
+        return sorted(map.tiles_by_index, key=lambda t: t.tile_index)[:count]
+
+    def test_discount_counts_recent_hidden_armies_up_to_max_age(self) -> None:
+        """Age 1 and boundary age 5 count; stale age 6 and never-seen do not."""
+        map = self._load_map()
+        tracker = ArmyTracker(map)
+        tiles = self._fresh_tiles(map, 4)
+        self._fog_army(tracker, tiles[0], 5, 10, 199)   # age 1
+        self._fog_army(tracker, tiles[1], 5, 20, 195)   # age 5 boundary
+        self._fog_army(tracker, tiles[2], 5, 30, 194)   # age 6 stale
+        self._fog_army(tracker, tiles[3], 5, 40, 0)     # never concretely seen
+
+        self.assertEqual(30, tracker.get_recently_tracked_fog_army_amount(5))
+
+    def test_discount_counts_transitive_alias_component_once(self) -> None:
+        """A-B-C entanglement is one component: only the largest member counts."""
+        map = self._load_map()
+        tracker = ArmyTracker(map)
+        tiles = self._fresh_tiles(map, 3)
+        a = self._fog_army(tracker, tiles[0], 5, 10, 199)
+        b = self._fog_army(tracker, tiles[1], 5, 25, 198)
+        c = self._fog_army(tracker, tiles[2], 5, 15, 196)
+        a.entangledArmies.append(b)
+        b.entangledArmies.extend([a, c])
+        c.entangledArmies.append(b)
+
+        self.assertEqual(25, tracker.get_recently_tracked_fog_army_amount(5))
+
+    def test_discount_same_name_unlinked_armies_count_separately(self) -> None:
+        """Independent stacks sharing a wrapped letter name are not aliases."""
+        map = self._load_map()
+        tracker = ArmyTracker(map)
+        tiles = self._fresh_tiles(map, 2)
+        first = self._fog_army(tracker, tiles[0], 5, 7, 199)
+        second = self._fog_army(tracker, tiles[1], 5, 9, 198)
+        first.name = 'Q'
+        second.name = 'Q'
+
+        self.assertEqual(16, tracker.get_recently_tracked_fog_army_amount(5))
+
+    def test_discount_ignores_wrong_player_visible_and_scrapped(self) -> None:
+        """Only the queried player's hidden live recently-seen armies count."""
+        map = self._load_map()
+        tracker = ArmyTracker(map)
+        tiles = self._fresh_tiles(map, 5)
+        self._fog_army(tracker, tiles[0], 5, 10, 199)              # counts
+        self._fog_army(tracker, tiles[1], 6, 50, 199)              # wrong player
+        visible = self._fog_army(tracker, tiles[2], 5, 20, 199)    # tile visible
+        visible.tile.visible = True
+        scrapped = self._fog_army(tracker, tiles[3], 5, 30, 199)   # scrapped
+        scrapped.scrapped = True
+        self._fog_army(tracker, tiles[4], 5, 40, 199, entangled_value=4)  # entangledValue wins
+
+        # tiles[4] adds its entangledValue 4, not its raw value 40.
+        self.assertEqual(14, tracker.get_recently_tracked_fog_army_amount(5))
+
+    def test_discount_sums_components_and_empty_tracker_returns_zero(self) -> None:
+        """Two unlinked components each contribute; no armies -> 0."""
+        map = self._load_map()
+        tracker = ArmyTracker(map)
+        self.assertEqual(0, tracker.get_recently_tracked_fog_army_amount(5))
+        tiles = self._fresh_tiles(map, 2)
+        self._fog_army(tracker, tiles[0], 5, 6, 199)
+        self._fog_army(tracker, tiles[1], 5, 8, 198)
+
+        self.assertEqual(14, tracker.get_recently_tracked_fog_army_amount(5))

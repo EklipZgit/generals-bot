@@ -38,6 +38,13 @@ class BotPathingUtils:
     def is_move_safe_valid(bot: EklipZBot, move, allowNonKill=True):
         if move is None:
             return False
+        # Tests/test_Expansion.py::ExpansionTests.test_should_continue_flow_expansion_plan_after_first_move
+        # A cached GatherCapturePlan leaf is re-evaluated against live tile objects after the
+        # board changes. The plan may still contain the tile, but once that tile was drained
+        # to 1 (or recaptured by an enemy) the leaf is no longer an executable move: generals.io
+        # always leaves 1 behind, so a 1-army source transports zero army and wastes the turn.
+        if move.source.player != bot.general.player or move.source.army <= 1:
+            return False
         if move.source == bot.general:
             return BM.BotDefense.BotDefense.general_move_safe(bot, move.dest)
         if move.source.player != move.dest.player and move.source.army - 2 < move.dest.army and not allowNonKill:
@@ -85,6 +92,24 @@ class BotPathingUtils:
         if nextMove.source not in nextMove.dest.movable:
             bot.info(f'!!!!!! curPath returned invalid move {nextMove}, nuking curPath and continuing...')
             bot.curPath = None
+            return (False, None)
+
+        # Segmented flow plans keep independent executable segment heads, so the
+        # legacy stale-head recovery below - which pops via pop_first_move (always
+        # flat index 0) - can silently realign concrete segment state when the
+        # drained/enemy-owned source actually belongs to a different segment.  For a
+        # segmented curPath a non-owned or zero-army head source means that segment's
+        # feed broke, so abandon the stored plan and fall through to fresh planning
+        # rather than skipping the move silently.  Unsegmented paths keep the legacy
+        # pop-and-continue recovery unchanged.
+        if (bot.curPath.flow_paths
+                and (nextMove.source.army <= 1
+                     or nextMove.source.player != bot._map.player_index)):
+            logbook.info(
+                f"Abandoning segmented curPath: head {nextMove.source.x},{nextMove.source.y} "
+                f"army={nextMove.source.army} player={nextMove.source.player} is stale")
+            bot.curPath = None
+            bot.curPathPrio = -1
             return (False, None)
 
         inc = 0
@@ -336,6 +361,16 @@ class BotPathingUtils:
 
         if bot.curPath.length == 0:
             bot.curPath = None
+            return
+
+        # Segmented flow plans (explicit gather+capture schedules committed to
+        # curPath) already encode their executable segment structure.  The
+        # GatherCapturePlan threshold-pop and the legacy Path head-guessing below
+        # both assume one contiguous run and would silently realign concrete
+        # segment state, so skip them entirely; the plan's own advance/invalidate
+        # logic owns its segment heads.  Unsegmented plans (flow_paths == ()) keep
+        # the legacy cleanup unchanged.
+        if bot.curPath.flow_paths:
             return
 
         if isinstance(bot.curPath, GatherCapturePlan):

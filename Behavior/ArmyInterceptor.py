@@ -80,6 +80,17 @@ class ArmyInterceptor(object):
         if len(threatValues) == 0:
             return None
 
+        # Tests/test_Defense.py::DefenseTests.test_should_not_move_general_toward_incoming_eight:
+        # A lethal threat was priced with the general's garrison in place. Do not
+        # let an intercept against that stack spend the same army from the general.
+        general = self.map.generals[self.map.player_index]
+        if general is not None and any(
+                threat.threatType == ThreatType.Kill
+                and threat.threatValue > 0
+                and threat.path.tail.tile == general
+                for threat in threats):
+            excludedSourceTiles = excludedSourceTiles.union((general,))
+
         interception = ArmyInterception(threatValues, ignoredThreats)
         interception.excluded_source_tiles = excludedSourceTiles
         interception.distance_from_threat_to_contestable_en_city = self._get_distance_from_threat_to_contestable_enemy_city(

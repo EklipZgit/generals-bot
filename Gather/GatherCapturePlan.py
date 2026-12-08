@@ -211,7 +211,16 @@ class GatherCapturePlan(TilePlanInterface):
     def pop_first_move(self) -> Move | None:
         if self.value_func:
             move = GatherPrune.get_tree_move(self.root_nodes, self.value_func, pop=True)
-            self._move_list = None
+            if move is not None:
+                # Tests/test_Expansion.py::ExpansionTests.test_should_continue_flow_expansion_plan_after_first_move
+                # The cross-turn flow-option cache advances committed plans by popping the
+                # move that just executed. That pop must make the plan one turn shorter and
+                # invalidate the cached footprint/move materialization, or consumers keep
+                # seeing the already-executed leaf as a full-length pending option.
+                self._turns = max(0, self._turns - 1)
+                self._move_list = None
+                self._tileList = None
+                self._tileSet = None
             return move
         else:
             raise AssertionError(f'cannot call pop move when value_func is None (after pickling)')

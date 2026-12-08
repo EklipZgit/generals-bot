@@ -40,6 +40,7 @@ from Models.Move import Move
 from base import Colors
 from base.client.map import Tile, Player
 from DangerAnalyzer import ThreatType, ThreatObj
+from DistanceMapperImpl import UNREACHABLE
 import typing
 
 
@@ -108,6 +109,10 @@ class BotCombatOps:
                 (source,), blockers, target_player, targets, True,
                 bot.board_analysis.inter_general_distance, bot._map.remainingCycleTurns,
             )
+            # Cache by source even with zero options: same-turn offensive-micro
+            # discovery must treat this source as already analyzed (cache ownership),
+            # and QK later stamps forcing_intercept_paths on these same option objects.
+            bot.offense_micro_results[source] = result
             bot.viewInfo.offense_analysis = result.overlay
             # The WRP sweep reveals positions but its score is not the capture margin.
             dive = attack if result.allows_dive(attack) else None
@@ -120,6 +125,7 @@ class BotCombatOps:
                     bot._map, safe_targets, max(target_army, 1), 0.005, max_depth,
                     attack_negatives, bot.general.player, skipTiles=skip_tiles,
                     ignoreGoalArmy=bot.has_defenseless_modifier, additionalIncrement=additional_increment,
+                    sourceTiles={source},
                 )
             if (dive is not None and dive.length > 0 and dive.start.tile == source
                     and (dive.value > effective_cutoff or turns_to_death is not None) and result.allows_dive(dive)):
@@ -132,6 +138,14 @@ class BotCombatOps:
 
         blocker_tiles = '|'.join(f'{army.tile.x},{army.tile.y}' for army in blockers)
         if result.options:
+            # Tests/test_OffenseAnalyzer.py::test_should_keep_forcing_after_enemy_blocker_enters_fog
+            # Carry the concrete capture corridor (attack = ogQuickKill) on each option so a
+            # selected kill threat can keep its fog blockers' interception forecasts alive.
+            # The WRP reveal sweep is only a fog-race scorer - it can introduce extra corridor
+            # tiles (e.g. via scout routes) that are not the path we actually capture along.
+            forcing_paths = analyzer.get_forced_fog_intercept_paths(blockers, attack)
+            for option in result.options:
+                option.forcing_intercept_paths = forcing_paths
             best = max(result.options, key=lambda option: (option.econValue / option.turns, option.econValue))
             bot.offense_evasion_options.extend(result.options)
             for army in blockers:
@@ -250,15 +264,15 @@ class BotCombatOps:
 
             nonGenArmy = 0
             addlIncrement = 0.0
+            trackedFogArmy = bot.armyTracker.get_recently_tracked_fog_army_amount(enPlayer)
 
             if not enemyGeneral.visible:
                 defTurns = 0
-                optTargetArmy = BotCombatOps.get_fog_defense_amount_available_for_tiles(
-                    bot,
-                    altEnGenPositions,
-                    enPlayer,
-                    fog_defense_turns=defTurns,
-                    fog_reach_turns=5)
+                # Tests/test_OffenseAnalyzer.py::test_should_keep_forcing_after_enemy_blocker_enters_fog
+                # Known fog stacks participate as concrete blockers, not as a second
+                # copy of the same army guarding the general.
+                optTargetArmy = max(0, bot.opponent_tracker.get_approximate_fog_army_risk(
+                    enPlayer, cityLimit=None, inTurns=defTurns) - trackedFogArmy)
                 newTargetArmyOption = optTargetArmy
 
                 if enemyGeneral.isGeneral:
@@ -278,42 +292,73 @@ class BotCombatOps:
                 if not BotTargeting.is_ffa_situation(bot):
                     thisPlayerDepth = max(3, thisPlayerDepth - 5)
 
-            qkDist = 8
-            if bot.target_player_gather_path is not None:
-                qkDist = 2 * bot.target_player_gather_path.length // 3
             if len(altEnGenPositions) < 20:
-                quickKill = SearchUtils.dest_breadth_first_target(
-                    bot._map,
-                    altEnGenPositions,
-                    max(targetArmy, 1),
-                    0.05,
-                    qkDist,
-                    attackNegTiles,
-                    bot.general.player,
-                    ignoreGoalArmy=bot.has_defenseless_modifier,
-                    additionalIncrement=addlIncrement,
-                    noLog=True)
-                logbook.info(f'QK @{enPlayer} turns {qkDist} for targetArmy {max(1, targetArmy)} addlInc {addlIncrement} returned {quickKill}   --  @ {" | ".join([str(t) for t in altEnGenPositions])},  attackNegs {" | ".join([str(t) for t in attackNegTiles])}')
-
-                # Tests/test_AllIn.py::AllInTests.test_should_continue_committed_kill_attack_instead_of_slow_gather:
-                # targetArmy is the same pessimistic fog-defense estimate used for the cutoff;
-                # once it climbs past the committed stack's size the search returns no path at
-                # all and the in-flight attack dies before the continuation gate can see it.
-                # Retry unbounded so the committed route can still be evaluated on its merits.
-                if ((quickKill is None or quickKill.length == 0)
-                        and bot.committed_quick_kill is not None
-                        and bot.committed_quick_kill.tail.tile in altEnGenPositions):
-                    relaxedQuickKill = SearchUtils.dest_breadth_first_target(
+                # Tests/test_OffenseAnalyzer.py::OffenseAnalyzerTests.test_should_limit_quick_kill_to_half_the_current_intergeneral_distance
+                # Forward positioning alone can include long off-axis detours.
+                # Bound fresh QKs by the current distance between these generals.
+                enemyDistances = bot._map.get_distance_matrix_including_obstacles(enemyGeneral).raw
+                interGeneralDistance = enemyDistances[bot.general.tile_index]
+                qkDist = interGeneralDistance // 2 if interGeneralDistance < UNREACHABLE else 0
+                homeDistances = bot._map.get_distance_matrix_including_obstacles(bot.general).raw
+                targetDistances = [bot._map.get_distance_matrix_including_obstacles(tile).raw for tile in altEnGenPositions]
+                committed = bot.committed_quick_kill
+                committedSources: set[Tile] = set()
+                if committed is not None and committed.tail.tile in altEnGenPositions:
+                    # The already-committed column can shrink below the fresh launch threshold.
+                    committedSources = {
+                        tile for tile in committed.tileSet
+                        if tile.player == bot.general.player and tile.army > 1
+                    }
+                # Committed sources may already be mid-route past the cap; fresh
+                # sources must sit inside it and still be closer to a target
+                # than to our general.
+                qkSources: set[Tile] = set(committedSources)
+                for source in bot.largePlayerTiles:
+                    if source.army <= 5:
+                        continue
+                    index = source.tile_index
+                    closestTarget = min((distances[index] for distances in targetDistances), default=UNREACHABLE)
+                    if closestTarget < homeDistances[index] and closestTarget <= qkDist:
+                        qkSources.add(source)
+                quickKill = None
+                if qkSources and qkDist > 0:
+                    quickKill = SearchUtils.dest_breadth_first_target(
                         bot._map,
                         altEnGenPositions,
-                        1,
+                        max(targetArmy, 1),
                         0.05,
                         qkDist,
                         attackNegTiles,
                         bot.general.player,
                         ignoreGoalArmy=bot.has_defenseless_modifier,
                         additionalIncrement=addlIncrement,
-                        noLog=True)
+                        noLog=True,
+                        sourceTiles=qkSources)
+                    logbook.info(f'QK @{enPlayer} turns {qkDist} for targetArmy {max(1, targetArmy)} addlInc {addlIncrement} returned {quickKill}   --  @ {" | ".join([str(t) for t in altEnGenPositions])},  attackNegs {" | ".join([str(t) for t in attackNegTiles])}')
+
+                # Tests/test_AllIn.py::AllInTests.test_should_continue_committed_kill_attack_instead_of_slow_gather:
+                # targetArmy is the same pessimistic fog-defense estimate used for the cutoff;
+                # once it climbs past the committed stack's size the search returns no path at
+                # all and the in-flight attack dies before the continuation gate can see it.
+                # Retry with the committed sources and without the fog-defense
+                # reserve; only the committed path may look past the cap.
+                if ((quickKill is None or quickKill.length == 0)
+                        and committed is not None and committedSources):
+                    committedDistances = bot._map.get_distance_matrix_including_obstacles(committed.tail.tile).raw
+                    committedDepth = max((committedDistances[tile.tile_index] for tile in committedSources
+                                          if committedDistances[tile.tile_index] < UNREACHABLE), default=0)
+                    relaxedQuickKill = SearchUtils.dest_breadth_first_target(
+                        bot._map,
+                        (committed.tail.tile,),
+                        1,
+                        0.05,
+                        max(qkDist, committedDepth),
+                        attackNegTiles,
+                        bot.general.player,
+                        ignoreGoalArmy=bot.has_defenseless_modifier,
+                        additionalIncrement=addlIncrement,
+                        noLog=True,
+                        sourceTiles=committedSources)
                     if (relaxedQuickKill is not None and relaxedQuickKill.length > 0
                             and relaxedQuickKill.tail.tile == bot.committed_quick_kill.tail.tile
                             and relaxedQuickKill.start.tile in bot.committed_quick_kill.tileSet):
@@ -344,7 +389,7 @@ class BotCombatOps:
 
                         cutoffKillArmy = bestDef + 2 * additionalKillDist - 5
 
-                    cutoffKillArmy = max(0, cutoffKillArmy)
+                    cutoffKillArmy = max(0, cutoffKillArmy - trackedFogArmy)
 
                     # Tests/test_AllIn.py::AllInTests.test_should_continue_committed_kill_attack_instead_of_slow_gather:
                     # cutoffKillArmy is a worst-case fog-defense estimate that drifts +-30+
@@ -445,7 +490,7 @@ class BotCombatOps:
                             # A winning race is still only a forcing threat while a nearby stack can block us.
                             offense_result, dive, diveChance = BotCombatOps._screen_quick_kill_for_evasion(
                                 bot, ogQuickKill, tuple(altEnGenPositions), enPlayer, targetArmy,
-                                effectiveKillCutoff, set(attackNegTiles), qkDist, addlIncrement, threat,
+                                effectiveKillCutoff, set(attackNegTiles), max(qkDist, ogQuickKill.length), addlIncrement, threat,
                                 turnsToDeath, killRaceCutoff, cutoffEmergence + 0.1, cutoffKillArmy,
                             )
                             if offense_result is not None:

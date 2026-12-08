@@ -7,6 +7,7 @@ import KnapsackUtils
 import SearchUtils
 from Algorithms import TileIslandBuilder, TileIsland
 from Behavior.ArmyInterceptor import NEUTRAL_CAP_VALUE, TARGET_CAP_VALUE, InterceptionOptionInfo, ThreatBlockInfo, ArmyInterception
+from BehaviorAlgorithms.IterativeExpansion import ITERATIVE_EXPANSION_EN_CAP_VAL
 from BehaviorAlgorithms.LaunchPlanOption import LaunchPlanOption
 from BoardAnalyzer import BoardAnalyzer
 from Gather import GatherCapturePlan
@@ -22,7 +23,11 @@ from base.client.map import Tile, MapBase
 
 
 USE_DEBUG_LOGGING = False
-ENEMY_TILE_CAP_VALUE = 2.05
+# Single source of truth lives in BehaviorAlgorithms.IterativeExpansion
+# (ITERATIVE_EXPANSION_EN_CAP_VAL). IterativeExpansion cannot import ExpandUtils back -
+# ExpandUtils -> ArmyInterceptor -> Strategy -> WinConditionAnalyzer -> IterativeExpansion
+# is already a dependency chain - so the alias must live on this side.
+ENEMY_TILE_CAP_VALUE = ITERATIVE_EXPANSION_EN_CAP_VAL
 
 
 def _format_plan_first_move_for_log(plan: TilePlanInterface | None) -> str:
@@ -2157,6 +2162,59 @@ def _execute_expansion_gather_to_borders(
     return paths
 
 
+def _append_direct_capture_prefix_paths(
+        move: Move,
+        teams: typing.List[int],
+        targetTeam: int,
+        skipTiles: TileSet | EmptyTileSet,
+        army_of: typing.Callable[[Tile], int],
+        paths: list[Path],
+        max_capture_turns: int,
+) -> None:
+    """
+    Emit affordable multi-hop direct-capture prefixes (path length >= 2) that continue a one-move-cappable
+    leaf move through additional enemy-team tiles, bounded by max_capture_turns hops.
+
+    Tests/test_FlowExpansion.py::FlowExpansionTests.test_should_capture_four_enemy_tiles_before_round_end:
+    phase-3.5 edge extensions only built 1-2 tile combos, so a strong stack on the border of a multi-tile
+    enemy column produced no candidate capturing more than the single leaf move. The gathered
+    opposite-direction score then outbid the border entry even though the stack could afford every enemy
+    tile in the column before round end. This bounded simple-path traversal surfaces those
+    straight/turning prefixes so the knapsack can price the full capture chain; threat/exposure pricing is
+    unchanged because each emitted path still flows through the same value/econ pipeline.
+
+    @param move: the one-move-cappable leaf move whose source army seeds the traversal.
+    @param teams: per-player team ids (MapBase.get_teams_array).
+    @param targetTeam: the team whose tiles count as enemy captures.
+    @param skipTiles: tiles that may not be used in any produced path.
+    @param army_of: per-tile army reader (honors the army override matrix when present).
+    @param paths: output list the produced Path objects are appended to.
+    @param max_capture_turns: maximum number of capture hops (path length) to emit, >= 2.
+    """
+    frontier: list[tuple[tuple[Tile, ...], int]] = [
+        ((move.source, move.dest), army_of(move.source) - 1 - army_of(move.dest))
+    ]
+    while frontier:
+        tiles, remaining = frontier.pop()
+        if len(tiles) - 1 >= max_capture_turns:
+            continue
+        for dest in sorted(tiles[-1].movableNoObstacles, key=lambda t: t.tile_index, reverse=True):
+            if (dest in tiles or dest in skipTiles or dest.player < 0
+                    or teams[dest.player] != targetTeam or dest.isSwamp
+                    or dest.isCity or dest.isGeneral):
+                continue
+            next_remaining = remaining - 1 - army_of(dest)
+            if next_remaining <= 0:
+                continue
+            next_tiles = (*tiles, dest)
+            path = Path(next_remaining)
+            for tile in next_tiles:
+                path.add_next(tile)
+            path.econValue = ENEMY_TILE_CAP_VALUE * (len(next_tiles) - 1)
+            paths.append(path)
+            frontier.append((next_tiles, next_remaining))
+
+
 def find_all_two_move_edge_cap_combinations(
         map: MapBase,
         leafMoves: list[Move],
@@ -2166,6 +2224,7 @@ def find_all_two_move_edge_cap_combinations(
         bonusMatrix: MapMatrixInterface[float] | None = None,
         shouldLog=True,
         armyOverrideMatrix: MapMatrixInterface[int] | None = None,
+        direct_capture_turns: int = 0,
 ) -> typing.List[Path]:
     """
     For every not-one-move-cappable enemy leaf tile that has a non-1 us-tile next to it:
@@ -2181,6 +2240,8 @@ def find_all_two_move_edge_cap_combinations(
     @param shouldLog: whether to log the produced paths.
     @param armyOverrideMatrix: if provided, per-tile army amounts read instead of tile.army (the same matrix flow expansion
         uses for predicted fog armies), so these combos don't claim captures of tiles the flow considers far more defended.
+    @param direct_capture_turns: when >= 2, also emit affordable multi-hop direct-capture prefixes (up to this many
+        capture hops, capped at 4) continuing one-move-cappable leaf moves into enemy-team tiles; 0 disables them.
     @return: the produced edge capture combo paths.
     """
 
@@ -2215,6 +2276,18 @@ def find_all_two_move_edge_cap_combinations(
 
         deficit = _army(move.dest) - _army(move.source) + 2
         if deficit <= 0:
+            # Tests/test_FlowExpansion.py::FlowExpansionTests.test_should_capture_four_enemy_tiles_before_round_end:
+            # a one-move-cappable leaf move is normally covered by leafMoves alone, but when the stack can keep
+            # affording additional enemy tiles past the first capture, the single-capture candidate hides the
+            # full multi-tile capture chain from the knapsack. Emit those bounded direct-capture prefixes here;
+            # they still compete by the same Path.value/econ pipeline so threat pricing is preserved.
+            if (direct_capture_turns >= 2
+                    and move.dest.player >= 0
+                    and teams[move.dest.player] == targetTeam
+                    and not move.source.isSwamp and not move.dest.isSwamp
+                    and not move.dest.isCity and not move.dest.isGeneral):
+                _append_direct_capture_prefix_paths(
+                    move, teams, targetTeam, skipTiles, _army, paths, min(4, direct_capture_turns))
             continue  # these are covered under leafmoves.
 
         for adjacentTile in move.source.movableNoObstacles:
@@ -2560,6 +2633,62 @@ def _get_tile_path_value(
             value += valueAdd
 
     return value
+
+
+# Tests/test_Expansion.py::ExpansionTests.test_should_not_waste_expansion_move_into_enemy_imminent_capture:
+# plain predicted-army paths need expansion pricing before they enter additional-option knapsacking.
+def evaluate_simple_expansion_path_value(
+        map: MapBase,
+        path: Path,
+        searchingPlayer: int,
+        targetPlayer: int,
+        turns: int,
+        boardAnalysis: BoardAnalyzer,
+        territoryMap: MapMatrixInterface[int],
+        negativeTiles: typing.Set[Tile],
+        bonusCapturePointMatrix: MapMatrixInterface[float] | None = None) -> float:
+    """Value a simple tile path with the normal expansion tile and recapture-penalty model.
+
+    This is for externally generated plain Paths (for example predicted enemy army routes) whose
+    Path.value is remaining army rather than expansion economics. Composite plans such as
+    interceptions must keep their own valuation and must not be routed through this evaluator.
+    """
+    teams = MapBase.get_teams_array(map)
+    targetPlayers = [p for p, t in enumerate(teams) if teams[targetPlayer] == t]
+    enemyDistMap = boardAnalysis.intergeneral_analysis.bMap
+    generalDistMap = boardAnalysis.intergeneral_analysis.aMap
+
+    enemyDistPenaltyPoint = boardAnalysis.inter_general_distance // 3
+    if turns < 12:
+        enemyDistPenaltyPoint -= 1
+    if turns < 8:
+        enemyDistPenaltyPoint = boardAnalysis.inter_general_distance // 4
+    if turns < 5:
+        enemyDistPenaltyPoint = boardAnalysis.inter_general_distance // 6
+    if turns < 3:
+        enemyDistPenaltyPoint = 0
+
+    value = 0.0
+    last = path.start.tile
+    nextNode = path.start.next
+    while nextNode is not None:
+        tile = nextNode.tile
+        value += _get_tile_path_value(
+            map,
+            tile,
+            last,
+            negativeTiles,
+            targetPlayers,
+            searchingPlayer,
+            enemyDistMap,
+            generalDistMap,
+            territoryMap,
+            enemyDistPenaltyPoint,
+            bonusCapturePointMatrix)
+        last = tile
+        nextNode = nextNode.next
+
+    return value - get_tile_plan_recapture_penalty(map, path, searchingPlayer)
 
 
 def add_path_to_try_avoid_paths_crossing_tiles(
@@ -3265,64 +3394,82 @@ def find_optimal_expansion_path_to_move_first(
     pathUncertaintyRatings: typing.Dict[TilePlanInterface, float] = {}
     cityCapturePaths: typing.Set[TilePlanInterface] = set()
     preferredCapturePaths: set[TilePlanInterface] = set()
+    primaryPaths: list[TilePlanInterface] = []
+    deferredLaunches: list[LaunchPlanOption] = []
     for p in maxPaths:
-        # A launch option whose earliest start is still in the future cannot execute
-        # this turn; it stays in the bundle (all_paths) but is not an executable
-        # candidate for first-move selection.
         if isinstance(p, LaunchPlanOption) and p.launch_turn > map.turn:
-            continue
-        thisVal = postPathEvalFunction(p, originalNegativeTiles)
-        thisTurns = p.length
-        if valueOverrides is not None:
-            overrides = valueOverrides.get(p, None)
-            if overrides is not None:
-                thisVal, thisTurns = overrides
+            deferredLaunches.append(p)
+        else:
+            primaryPaths.append(p)
 
-        thisVt = thisVal / thisTurns
-        thisUncertainty = _get_uncertainty_capture_rating(friendlyPlayers, p, deferringCityGen)
-        thisUncertainty = thisUncertainty / (thisTurns + 1)
+    def evaluate_path(p: TilePlanInterface) -> None:
+            thisVal = postPathEvalFunction(p, originalNegativeTiles)
+            thisTurns = p.length
+            if valueOverrides is not None:
+                overrides = valueOverrides.get(p, None)
+                if overrides is not None:
+                    thisVal, thisTurns = overrides
 
-        pathVals[p] = thisVal
-        pathTurns[p] = thisTurns
-        pathUncertaintyRatings[p] = thisUncertainty
-        if _plan_captures_city(p, friendlyPlayers):
-            cityCapturePaths.add(p)
+            thisVt = thisVal / thisTurns
+            thisUncertainty = _get_uncertainty_capture_rating(friendlyPlayers, p, deferringCityGen)
+            thisUncertainty = thisUncertainty / (thisTurns + 1)
 
-        # UnitTests/test_ExpansionCorridorPriority.py::
-        # test_preferred_capture_target_beats_city_waiting_and_lower_econ_per_turn,
-        # test_real_tree_capture_qualifies_via_tile_set_membership, and
-        # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_attack_early_without_gather_repetition:
-        # prioritize an existing actionable flow capture at the defensive frontier.
-        # A nonfriendly tree tile is an executable capture; approximate_capture_tiles
-        # contains only captures outside that tree. Friendly gathers and external options
-        # with unrelated jobs do not qualify.
-        if (
-                preferredCaptureTarget is not None
-                and preferredCaptureTarget.player not in friendlyPlayers
-                and isinstance(p, GatherCapturePlan)
-                and preferredCaptureTarget in p.tileSet
-                and p.requiredDelay == 0
-                and p.get_first_move() is not None
-        ):
-            preferredCapturePaths.add(p)
+            pathVals[p] = thisVal
+            pathTurns[p] = thisTurns
+            pathUncertaintyRatings[p] = thisUncertainty
+            if _plan_captures_city(p, friendlyPlayers):
+                cityCapturePaths.add(p)
 
-        if valueOverrides is not None and p in valueOverrides:
-            continue
-        # UnitTests/test_ExpansionCorridorPriority.py::
-        # test_required_delay_plan_never_gets_preference_or_delay_bypass:
-        # a committed defensive-frontier attack must not wait behind unrelated flank moves
-        # just to earn more city income; real plan delays still apply.
-        shouldWait = p.requiredDelay > 0 or (
-                p not in preferredCapturePaths
-                and not isinstance(p, LaunchPlanOption)
-                and path_has_cities_and_should_wait(
-                    p,
-                    friendlyPlayers,
-                    negativeTiles,
-                    territoryMap,
-                    remainingTurns))
-        if shouldWait:
-            waitingPaths.add(p)
+            # UnitTests/test_ExpansionCorridorPriority.py::
+            # test_preferred_capture_target_beats_city_waiting_and_lower_econ_per_turn,
+            # test_real_tree_capture_qualifies_via_tile_set_membership, and
+            # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_attack_early_without_gather_repetition:
+            # prioritize an existing actionable flow capture at the defensive frontier.
+            # A nonfriendly tree tile is an executable capture; approximate_capture_tiles
+            # contains only captures outside that tree. Friendly gathers and external options
+            # with unrelated jobs do not qualify.
+            if (
+                    preferredCaptureTarget is not None
+                    and preferredCaptureTarget.player not in friendlyPlayers
+                    and isinstance(p, GatherCapturePlan)
+                    and preferredCaptureTarget in p.tileSet
+                    and p.requiredDelay == 0
+                    and p.get_first_move() is not None
+            ):
+                preferredCapturePaths.add(p)
+
+            if valueOverrides is not None and p in valueOverrides:
+                return
+            # UnitTests/test_ExpansionCorridorPriority.py::
+            # test_required_delay_plan_never_gets_preference_or_delay_bypass:
+            # a committed defensive-frontier attack must not wait behind unrelated flank moves
+            # just to earn more city income; real plan delays still apply.
+            shouldWait = p.requiredDelay > 0 or (
+                    p not in preferredCapturePaths
+                    and not isinstance(p, LaunchPlanOption)
+                    and path_has_cities_and_should_wait(
+                        p,
+                        friendlyPlayers,
+                        negativeTiles,
+                        territoryMap,
+                        remainingTurns))
+            if shouldWait:
+                waitingPaths.add(p)
+
+    for p in primaryPaths:
+        evaluate_path(p)
+
+    # Tests/test_Expansion.py::ExpansionTests.test_should_not_defer_usable_launch_into_round_end:
+    # the launch_turn gate protects pre-launch expansion and timing-synced attacks, but when no
+    # non-launch candidate evaluates to positive value, the gate only manufactures dead turns:
+    # in the fQ6kJJI6Q t76 repro the bundles other entries were city/gen-deferral-penalized
+    # nonstarters (v -10000) while the launch was the only productive use of the army, and the
+    # bot no-opd 6 straight turns waiting for t82. A launch chain also self-uses regen as the
+    # general feeds the moving column, so round-end capacity is not a reason to wait. Never
+    # release in FFA, where holding back while others fight is correct.
+    if deferredLaunches and map.remainingPlayers <= 2 and not any(v > 0 for v in pathVals.values()):
+        for p in deferredLaunches:
+            evaluate_path(p)
 
     sumWaiting = 0
     for waitingPath in waitingPaths:
@@ -3340,10 +3487,11 @@ def find_optimal_expansion_path_to_move_first(
     maxUncertainty = -10000
     path: TilePlanInterface | None = None
     for p in maxPaths:
-        # Same launch-timing gate as the scoring loop above: deferred launches have no
-        # entry in pathVals/pathTurns/pathUncertaintyRatings and must be skipped before
-        # those dicts are read.
-        if isinstance(p, LaunchPlanOption) and p.launch_turn > map.turn:
+        # Un-evaluated paths have no entry in pathVals/pathTurns/pathUncertaintyRatings and
+        # must be skipped before those dicts are read. Deferred launches are un-evaluated
+        # while their launch_turn gate holds, but DO carry entries once the dead-turn release
+        # above evaluates them - evaluation membership, not the gate, decides candidacy here.
+        if p not in pathVals:
             continue
         thisVal = pathVals[p]
         thisTurns = pathTurns[p]

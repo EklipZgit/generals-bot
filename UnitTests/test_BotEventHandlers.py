@@ -58,3 +58,23 @@ class BotEventHandlerTests(unittest.TestCase):
         TextMapLoader.load_map_data_into_map(map, {'bAggressionFactor': '2.5', 'cAggressionFactor': '45'})
         self.assertEqual(2.5, map.players[1].aggression_factor)
         self.assertEqual(45, map.players[2].aggression_factor)
+
+    def test_player_last_move_round_trips_through_txtmap_metadata(self) -> None:
+        """The exact inferred per-turn enemy move, including half-ness, must survive txtmap resume."""
+        tiles = [[Tile(x, y, tileIndex=y * 3 + x) for x in range(3)] for y in range(3)]
+        map = MapBase(0, None, ['enemy', 'us'], 80, tiles, '')
+        source = map.GetTile(1, 2)
+        dest = map.GetTile(1, 1)
+        map.players[0].last_move = (source, dest, True)
+
+        serialized = TextMapLoader.dump_player_last_move(map.players[0].last_move)
+        self.assertEqual('1,2>1,1>True', serialized)
+
+        map.players[0].last_move = None
+        TextMapLoader.load_map_data_into_map(map, {'aLastMove': serialized})
+        restored = map.players[0].last_move
+        self.assertIsNotNone(restored)
+        restoredSource, restoredDest, restoredMoveHalf = restored
+        self.assertIs(source, restoredSource)
+        self.assertIs(dest, restoredDest)
+        self.assertTrue(restoredMoveHalf)

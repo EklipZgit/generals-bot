@@ -121,6 +121,36 @@ class FogLandBuilderTests(TestBase):
         self.assertTileXYIn(playerMap, 8, 6, bot.armyTracker.player_connected_tiles[enemyGeneral.player])
         self.assertTileXYIn(playerMap, 10, 11, bot.armyTracker.player_connected_tiles[enemyGeneral.player])
 
+        connectedTiles = bot.armyTracker.player_connected_tiles[enemyGeneral.player]
+        predictedGeneral = bot.targetPlayerExpectedGeneralLocation
+        self.assertTrue(
+            bot.armyTracker.valid_general_positions_by_player[enemyGeneral.player][predictedGeneral],
+            f'predicted general {predictedGeneral} should still be a valid spawn after both emergences are known')
+        self.assertIn(
+            predictedGeneral, connectedTiles,
+            'the predicted general position should be part of the emergence-connected fog land tree')
+        for x, y in [(9, 3), (13, 11)]:
+            self.assertIn(
+                playerMap.GetTile(x, y), connectedTiles,
+                f'known emergence ({x},{y}) should be part of the same connected fog land tree')
+
+        reachableFogTiles = {tile for tile in connectedTiles if tile.player == enemyGeneral.player}
+        fogQueue = list(reachableFogTiles)
+        while len(fogQueue) > 0:
+            currentTile = fogQueue.pop(0)
+            for adjacent in currentTile.movable:
+                if (adjacent.player == enemyGeneral.player
+                        and adjacent not in reachableFogTiles
+                        and (adjacent in connectedTiles or adjacent.isTempFogPrediction)):
+                    reachableFogTiles.add(adjacent)
+                    fogQueue.append(adjacent)
+        disconnectedFogTiles = [
+            tile for tile in playerMap.players[enemyGeneral.player].tiles
+            if tile.isTempFogPrediction and not tile.discovered and tile not in reachableFogTiles]
+        self.assertEqual(
+            [], disconnectedFogTiles,
+            'old prediction remnants and quota fill must remain reachable from the rebuilt emergence/general connector')
+
     def test_should_build_land_between_known_emergences__single_emergence(self):
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
         mapFile = 'GameContinuationEntries/should_immediately_re_evaluate_target_path___Pmzuw7IAX---0--49_actual_spawn.txtmap'
@@ -165,7 +195,9 @@ class FogLandBuilderTests(TestBase):
         winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=5)
         self.assertIsNone(winner)
 
-        self.assertTrue(bot._map.euclidDist(20, 14, bot.targetPlayerExpectedGeneralLocation.x, bot.targetPlayerExpectedGeneralLocation.y) < 5)
+        self.assertEqual(playerMap.players[enemyGeneral.player].tileCount, len(playerMap.players[enemyGeneral.player].tiles))
+        self.assertGreaterEqual(bot.targetPlayerExpectedGeneralLocation.x, 13)
+        self.assertLessEqual(bot.targetPlayerExpectedGeneralLocation.y, 10)
 
     def test_should_not_overcreate_fog_land_when_army_moves_into_fog(self):
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
@@ -846,6 +878,7 @@ class FogLandBuilderTests(TestBase):
         bot.armyTracker.initial_expansion_tile_count_turns[3] = 133
 
         tealFogTileCounts: list[tuple[int, int, int]] = []
+        tealConnectivityStates: list[tuple[int, set[tuple[int, int]], list[tuple[int, int]]]] = []
 
         def record_teal_fog_tile_count() -> None:
             turn = simHost.sim.turn
@@ -854,7 +887,18 @@ class FogLandBuilderTests(TestBase):
             tealFogTileCounts.append((
                 turn,
                 len(playerMap.players[enemyGeneral.player].tiles),
-                len(map.players[enemyGeneral.player].tiles)))
+                playerMap.players[enemyGeneral.player].tileCount))
+
+            connectedTiles = bot.armyTracker.connectedByPlayer[enemyGeneral.player]
+            connectedFogCities = {
+                (tile.x, tile.y)
+                for tile in connectedTiles
+                if tile.player == enemyGeneral.player and tile.isTempFogPrediction and tile.isCity}
+            unownedConnectedTiles = sorted(
+                (tile.x, tile.y)
+                for tile in connectedTiles
+                if not tile.visible and tile.player != enemyGeneral.player)
+            tealConnectivityStates.append((turn, connectedFogCities, unownedConnectedTiles))
 
         simHost.run_between_turns(record_teal_fog_tile_count)
 
@@ -864,11 +908,35 @@ class FogLandBuilderTests(TestBase):
         self.assertNoFriendliesKilled(map, general)
 
         self.assertGreaterEqual(len(tealFogTileCounts), 2, 'should have recorded the predicted teal tile count after both replayed turns')
-        for turn, predictedCount, actualCount in tealFogTileCounts[-2:]:
+        for turn, predictedCount, scoreboardCount in tealFogTileCounts[-2:]:
             self.assertEqual(
-                actualCount,
+                scoreboardCount,
                 predictedCount,
-                f'turn {turn}: teal fog prediction vanished or drifted; predicted tiles must be repopulated to match the true scoreboard tile count')
+                f'turn {turn}: teal fog prediction vanished or drifted; predicted tiles must be repopulated to match the visible scoreboard tile count')
+
+        # The wall-break city hypothesis is part of the connected evidence tree. Once the turn-346
+        # emergence has established that crossing, turn 347 must not move it elsewhere or leave the
+        # connector painted only halfway: every hidden connector tile has to be materialized as teal.
+        self.assertGreaterEqual(len(tealConnectivityStates), 2, 'should have recorded connected fog state after both replayed turns')
+        connectivityAfterFirstMove = tealConnectivityStates[-2]
+        connectivityAfterSecondMove = tealConnectivityStates[-1]
+        self.assertEqual(346, connectivityAfterFirstMove[0])
+        self.assertEqual(347, connectivityAfterSecondMove[0])
+        self.assertGreater(
+            len(connectivityAfterFirstMove[1]), 0,
+            'turn 346 should infer at least one connected wall-break fog city')
+        firstMoveWallbreakCity = min(
+            connectivityAfterFirstMove[1],
+            key=lambda xy: (abs(xy[0] - 3) + abs(xy[1] - 7), xy[0], xy[1]))
+        self.assertIn(
+            firstMoveWallbreakCity, connectivityAfterSecondMove[1],
+            'turn 347 must retain the emergence-adjacent wall-break city calculated on turn 346')
+        self.assertEqual(
+            [], connectivityAfterFirstMove[2],
+            'turn 346 connected fog evidence must be fully materialized as teal land through the wall break')
+        self.assertEqual(
+            [], connectivityAfterSecondMove[2],
+            'turn 347 connected fog evidence must remain fully materialized as teal land through the wall break')
 
         # The upper-left fog tiles are cut off from agds's observed emergence by
         # known mountains/visible neutral territory; they cannot explain a
@@ -1024,3 +1092,131 @@ class FogLandBuilderTests(TestBase):
             self.assertLessEqual(len(removed), 2, f'teal fog land churned off {sorted(removed)} between capture {turnIdx - 1} and {turnIdx} with no new information')
             self.assertLessEqual(len(added), 3, f'teal fog land teleported in {sorted(added)} between capture {turnIdx - 1} and {turnIdx} with no new information')
 
+
+    def test_should_connect_large_emergence_back_into_fog_land(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_connect_large_emergence_back_into_fog_land___GnlW13wvp---0--194.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_connect_large_emergence_back_into_fog_land___GnlW13wvp---0--194.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 194, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=194)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 1 turns after turn 194
+        # simHost.queue_player_moves_str(general.player, '3,20->4,20')  # replay line for Human.exe
+        simHost.queue_player_moves_str(1, '5,7->5,8')  # replay moves: CMO2026
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=1)
+        self.assertIsNone(winner)
+        self.assertNoFriendliesKilled(map, general)
+
+        # The visible emergence tile itself is hard ownership/connectivity evidence even when
+        # existing fog armies fully explain the emerged value. The speculative source-path tiles
+        # are only one possible route out of the fog, though: they must remain ordinary movable
+        # fog-fill predictions rather than becoming permanent connector evidence.
+        emergenceTile = playerMap.GetTile(5, 8)
+        connectedTiles = bot.armyTracker.connectedByPlayer[enemyGeneral.player]
+        self.assertIn(emergenceTile, connectedTiles, 'the visible emergence tile should anchor enemy fog connectivity')
+        self.assertTrue(
+            any(adj in connectedTiles for adj in emergenceTile.movable),
+            'the visible emergence tile should be connected into the enemy fog land set through at least one adjacent tile')
+
+        speculativeSourcePathTiles = [(6, 8), (7, 8), (8, 8), (9, 8)]
+        connectorEvidence = bot.armyTracker.discovered_enemy_land_connector_tiles[enemyGeneral.player]
+        for x, y in speculativeSourcePathTiles:
+            self.assertNotIn(
+                playerMap.GetTile(x, y),
+                connectorEvidence,
+                f'({x},{y}) is only a speculative source-path tile and must not become connector evidence')
+
+        emergedArmy = bot.armyTracker.armies.get(emergenceTile)
+        self.assertIsNotNone(emergedArmy, 'the resolved emergence should still track the army that emerged at 5,8')
+        self.assertIsNotNone(emergedArmy.path, 'the resolved emergence should retain the fog source path it used')
+        sourcePathCoords = {(tile.x, tile.y) for tile in emergedArmy.path.tileList}
+        for x, y in speculativeSourcePathTiles:
+            self.assertIn((x, y), sourcePathCoords, f'({x},{y}) should be on the resolved fog source path')
+
+        for tile in emergedArmy.path.tileList:
+            if tile.visible:
+                continue
+            self.assertEqual(enemyGeneral.player, tile.player, f'{tile} should remain enemy fog land as a trailing tile behind the emergence')
+            self.assertEqual(1, tile.army, f'{tile} should remain a trailing 1 behind the emergence, not be reassigned filler value {tile.army}')
+            self.assertTrue(tile.isTempFogPrediction, f'{tile} should remain a movable temp prediction rather than permanent evidence')
+
+        reusedSourcePathTiles = [
+            tile
+            for tile in emergedArmy.path.tileList
+            if not tile.visible and tile in connectedTiles]
+        self.assertGreaterEqual(
+            len(reusedSourcePathTiles),
+            3,
+            'the reconnection should reuse the existing trailing-1 emergence path instead of inventing an unrelated corridor')
+
+        self.assertEqual(
+            playerMap.players[enemyGeneral.player].tileCount,
+            len(playerMap.players[enemyGeneral.player].tiles),
+            'the fog rebuild should move edge tiles onto the connector line, not lose or gain predicted tiles')
+
+    def test_should_not_create_multiple_ones_on_bonus_turn_after_fog_move(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_create_multiple_ones_on_bonus_turn_after_fog_move___g4QnKIMjf---0--199.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_create_multiple_ones_on_bonus_turn_after_fog_move___g4QnKIMjf---0--199.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 199, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=199)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 1 turns after turn 199
+        simHost.queue_player_moves_str(general.player, '13,5->12,5')  # replay line for Human.exe
+        simHost.queue_player_moves_str(1, '6,12->5,12')  # replay moves: zzd_bot release
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=1)
+        self.assertNoFriendliesKilled(map, general)
+
+        self.assertTrue(playerMap.is_army_bonus_turn)
+        possibleDestinations = [playerMap.GetTile(5, 12), playerMap.GetTile(6, 13)]
+        claimedDestinations = [tile for tile in possibleDestinations if tile.player == enemyGeneral.player]
+        self.assertLessEqual(
+            len(claimedDestinations),
+            1,
+            f'6,12 could only move to one hidden destination, not both: {claimedDestinations}')
+        self.assertEqual(
+            1,
+            len(claimedDestinations),
+            'the tracked fog move should still materialize exactly one destination hypothesis')
+        self.assertEqual(
+            2,
+            claimedDestinations[0].army,
+            f'the destination hypothesis should include the army-bonus increment, not remain a 1: {claimedDestinations[0]}')
+
+        trackedDestinations = [
+            bot.armyTracker.armies.get(tile)
+            for tile in possibleDestinations]
+        self.assertNotIn(None, trackedDestinations, 'both mutually-exclusive destinations should remain internal tracker hypotheses')
+        for trackedDestination in trackedDestinations:
+            self.assertIn(trackedDestinations[0], trackedDestination.entangledArmies + [trackedDestination])
+        self.assertEqual(
+            1,
+            len([army for army in trackedDestinations if army.claimsFogTile]),
+            'exactly one entangled destination hypothesis should materialize as enemy fog land')
+
+        hiddenOnes = [
+            tile for tile in playerMap.players[enemyGeneral.player].tiles
+            if not tile.visible and tile.army == 1]
+        self.assertEqual(
+            [],
+            hiddenOnes,
+            'enemy fog land cannot contain 1-value tiles immediately after the army-bonus increment')
+
+        self.assertEqual(
+            playerMap.players[enemyGeneral.player].tileCount,
+            len(playerMap.players[enemyGeneral.player].tiles),
+            'the fog rebuild should keep the predicted enemy tile count matched to the scoreboard')

@@ -3179,3 +3179,67 @@ setting bestInterceptTable[dist 1]:
                 tileDiff = self.get_tile_differential(simHost)
                 self.assertGreaterEqual(tileDiff, maxEconDifferentialByThisManyMoves,
                                         f'expected tile differential >= {maxEconDifferentialByThisManyMoves} after {numMovesToAssertCaughtTheEnemyArmyAfter} moves, found {tileDiff}')
+
+    def test_should_intercept_directly_from_3_6_to_4_6(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_intercept_directly_from_3_6_to_4_6___IxeqXBMTc---1--334.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_intercept_directly_from_3_6_to_4_6___IxeqXBMTc---1--334.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 334, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=334)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 10 turns after turn 334
+        simHost.queue_player_moves_str(0, '8,6->7,6->6,6->5,6->4,6  none  14,8->14,7  16,10->16,11  12,0->11,0  14,10->14,11  8,5->7,5')  # replay moves: zzd_bot release
+        # simHost.queue_player_moves_str(general.player, '3,6->2,6->2,5->3,5->3,6->4,6->5,6  5,5->5,6->6,6->7,6->8,6')  # replay line for Human.exe
+        # proof: the enemy stack is already walking down row 6, so step directly into its lane.
+        # simHost.queue_player_moves_str(general.player, '3,6->4,6')
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        simHost.set_move_assertions([
+            (map.At(3, 6), map.At(4, 6)),
+        ], general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=1)
+        self.assertNoFriendliesKilled(map, general)
+
+    def test_should_gather_2_5_before_intercepting_3_6(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_gather_2_5_before_intercepting_3_6___IxeqXBMTc---1--328.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_gather_2_5_before_intercepting_3_6___IxeqXBMTc---1--328.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 328, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=328)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 10 turns after turn 328
+        simHost.queue_player_moves_str(0, '14,6->13,6->12,6->11,6->10,6->9,6->8,6->7,6->6,6->5,6->4,6')  # replay moves: zzd_bot release
+        # simHost.queue_player_moves_str(general.player, '2,4->2,5  2,6->3,6  1,1->1,2->1,3  2,5->3,5->3,6->2,6->2,5->3,5->3,6')  # replay line for Human.exe
+        # proof: the slow correct gather line consolidates the column behind 2,4 before reinforcing 2,6.
+        # simHost.queue_player_moves_str(general.player, '4,3->3,3->3,4->2,4->2,5->2,6->3,6')
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=7)
+        self.assertNoFriendliesKilled(map, general)
+
+        playedMoves: list[tuple[int, int, int, int]] = [
+            (move.source.x, move.source.y, move.dest.x, move.dest.y)
+            for move in simHost.sim.players[general.player].move_history
+            if move is not None
+        ]
+        gatherFirstMove = (2, 4, 2, 5)
+        gatherSecondMove = (2, 5, 2, 6)
+        interceptMove = (2, 6, 3, 6)
+        requiredMoves = [gatherFirstMove, gatherSecondMove, interceptMove]
+        missingMoves = [move for move in requiredMoves if move not in playedMoves]
+        self.assertEqual([], missingMoves, f'expected reinforcement and intercept moves within 7 turns; played {playedMoves}')
+        moveIndexes = [playedMoves.index(move) for move in requiredMoves]
+        self.assertEqual(sorted(moveIndexes), moveIndexes,
+                         f'2,4->2,5->2,6 must consolidate onto 2,6 before 2,6->3,6 intercepts; played {playedMoves}')
+

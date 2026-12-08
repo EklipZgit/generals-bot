@@ -160,7 +160,8 @@ def dest_breadth_first_target(
         ignoreGoalArmy=False,
         noLog=True,
         additionalIncrement: float = 0.0,
-        preferCapture: bool = False
+        preferCapture: bool = False,
+        sourceTiles: typing.AbstractSet[Tile] | None = None
 ) -> Path | None:
     """
     Gets a path that results in {targetArmy} army on one of the goalList tiles.
@@ -169,6 +170,7 @@ def dest_breadth_first_target(
 
     additionalIncrement can be set if for example capturing one of two nearby cities and you want to kill with enough to kill both.
     Positive means gather EXTRA, negative means gather LESS.
+    If sourceTiles is given, only those tiles can terminate the search; other tiles may still be traversed and contribute army.
     """
     if searchingPlayer == -2:
         searchingPlayer = map.player_index
@@ -294,7 +296,8 @@ def dest_breadth_first_target(
 
         visited.raw[current.tile_index] = (nextArmy, fromTile)
 
-        if nextArmy >= targetArmy and nextArmy > foundArmy and current.player == searchingPlayer and current.army > 1:
+        if (nextArmy >= targetArmy and nextArmy > foundArmy and current.player == searchingPlayer
+                and current.army > 1 and (sourceTiles is None or current in sourceTiles)):
             foundDist = newDist
             foundArmy = nextArmy
             endNode = current
@@ -3230,6 +3233,7 @@ def breadth_first_find_queue(
         ignoreStartTile=False,
         prioFunc: typing.Callable[[Tile], typing.Any] | None = None,
         noLog: bool = False,
+        allowUndiscoveredObstacles: bool = False,
 ) -> Path | None:
     """
     ALWAYS slower than a-star-find. Do not use except when the goalFunc is actually dynamic...
@@ -3237,6 +3241,8 @@ def breadth_first_find_queue(
     goalFunc is goalFunc(current, army, dist)
     prioFunc is prioFunc(tile) - bigger is better, tuples supported, True comes before False etc.
     bypassDefaultSkipLogic allows you to search through undiscovered mountains etc.
+    allowUndiscoveredObstacles treats only undiscovered obstacles as traversable while still blocking known mountains;
+    this is for optimistic fog-feasibility lower bounds, not normal movement pathing.
     """
 
     if searchingPlayer == -2:
@@ -3308,7 +3314,7 @@ def breadth_first_find_queue(
                                 and (
                                         nextTile.isMountain
                                         or (noNeutralCities and nextTile.isCostlyNeutral)
-                                        or (not nextTile.discovered and nextTile.isNotPathable)
+                                        or (not nextTile.discovered and nextTile.isNotPathable and not (allowUndiscoveredObstacles and nextTile.isUndiscoveredObstacle))
                                 )
                         )
                 ):

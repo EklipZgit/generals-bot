@@ -7,6 +7,7 @@ import logbook
 import time
 import typing
 from collections import deque
+import heapq
 
 import DebugHelper
 import KnapsackUtils
@@ -599,59 +600,71 @@ def convert_contiguous_tile_tree_to_gather_capture_plan(
 
 
 def build_mst_from_root_and_contiguous_tiles(map: MapBase, rootTiles: typing.Iterable[Tile], tiles: TileSet, maxDepth: int = 1000, ignoreTiles: typing.Iterable[Tile] | None = None, searchingPlayer: int = -1) -> typing.List[GatherTreeNode]:
-    """Does NOT calculate values"""
+    """
+    Does NOT calculate values.
+
+    Parents tiles by cheapest weighted traversal cost from the roots rather than raw hop
+    flood order. This ONLY affects the parenting/tree shape within the already-selected
+    tile membership - never which tiles are included, and never any army/value accounting.
+    """
 
     if searchingPlayer == -1:
         searchingPlayer = map.player_index
 
     visited = MapMatrixSet(map, ignoreTiles)
 
-    q = deque()
-    for tile in rootTiles:
-        q.appendleft((tile, None, None, 0))
+    # Tests/test_Gather.py::GatherTests.test_should_not_late_gather_through_drained_1s:
+    # the old value-blind hop flood parented every tile to whichever root was closest in
+    # hops, so gather direction was re-litigated from scratch every turn over a churning
+    # membership - chains flipped destination mid-execution and the bot reversed back
+    # across tiles it had already drained to 1. Weighted routing makes the committed
+    # direction self-defending: executing a chain drains its tail tiles to 1, and crossing
+    # those 1s then costs the opposing root's flood 6x, so the flip stops winning.
+    #   friendly army <= 1: 6 (transports nothing; crossing it is pure wasted moves)
+    #   friendly army == 2: 2 (fully consumed by the flow passing through)
+    #   friendly army >= 3: 1 (passes army through losslessly)
+    #   non-friendly:       7 (preserves the old enemy-after-friendly parenting deferral)
+    def traversalCost(t: Tile) -> int:
+        if t.player == searchingPlayer:
+            if t.army <= 1:
+                return 6
+            if t.army == 2:
+                return 2
+            return 1
+        return 7
 
-    if not q:
+    heap: typing.List[typing.Tuple[int, int, int, Tile, Tile | None, GatherTreeNode | None, int]] = []
+    counter = 0
+    for startTile in rootTiles:
+        heapq.heappush(heap, (0, startTile.tile_index, counter, startTile, None, None, 0))
+        counter += 1
+
+    if not heap:
         return []
 
     rootNodes = []
     tile: Tile
     fromTile: Tile | None
     fromNode: GatherTreeNode | None
-    while q:
-        (tile, fromTile, fromNode, fromDepth) = q.pop()
-        if visited.raw[tile.tile_index]:
-            continue
-        if fromTile:
-            # break and continue in the next loop. The double loop lets us be hyper efficient here
-            q.append((tile, fromTile, fromNode, fromDepth))
-            break
-
-        newNode = GatherTreeNode(tile, None)
-        rootNodes.append(newNode)
-        visited.raw[tile.tile_index] = True
-
-        for t in tile.movable:
-            if t in tiles:
-                q.appendleft((t, tile, newNode, 1))
-
-    while q:
-        (tile, fromTile, fromNode, fromDepth) = q.pop()
+    while heap:
+        (cost, _, _, tile, fromTile, fromNode, fromDepth) = heapq.heappop(heap)
         if visited.raw[tile.tile_index]:
             continue
         if fromDepth > maxDepth:
-            break
+            continue
 
         newNode = GatherTreeNode(tile, fromTile)
         visited.raw[tile.tile_index] = True
 
-        fromNode.children.append(newNode)
+        if fromNode is None:
+            rootNodes.append(newNode)
+        else:
+            fromNode.children.append(newNode)
 
         for t in tile.movable:
             if t in tiles:
-                if t.player == searchingPlayer:
-                    q.appendleft((t, tile, newNode, fromDepth + 1))
-                else:
-                    q.append((t, tile, newNode, fromDepth + 1))
+                counter += 1
+                heapq.heappush(heap, (cost + traversalCost(t), t.tile_index, counter, t, tile, newNode, fromDepth + 1))
 
     return rootNodes
 

@@ -33,6 +33,8 @@ from BehaviorAlgorithms.Flow.NetworkXFlowDirectionFinder import NetworkXFlowDire
 # from BehaviorAlgorithms.Flow.PyMaxFlowDirectionFinder import PyMaxFlowDirectionFinder
 from BehaviorAlgorithms.Flow.OrToolsFlowDirectionFinder import OrToolsFlowDirectionFinder
 
+# Single source of truth for enemy-tile capture value: ExpandUtils.ENEMY_TILE_CAP_VALUE
+# aliases this constant so tuning it here reprices every expansion capture-value consumer.
 ITERATIVE_EXPANSION_EN_CAP_VAL = 2.05
 
 

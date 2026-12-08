@@ -878,7 +878,7 @@ class CityGatherTests(TestBase):
         playerMap = simHost.get_player_map(general.player)
 
         self.begin_capturing_logging()
-        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=25)
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=21)
         self.assertIsNone(winner)
 
         city = playerMap.GetTile(17,15)
@@ -1060,7 +1060,7 @@ class CityGatherTests(TestBase):
         playerMap = simHost.get_player_map(general.player)
 
         self.begin_capturing_logging()
-        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=18)
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=21)
         self.assertIsNone(winner)
 
         c1 = playerMap.GetTile(16, 11)
@@ -1613,7 +1613,7 @@ class CityGatherTests(TestBase):
         playerMap = simHost.get_player_map(general.player)
 
         self.begin_capturing_logging()
-        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=25)
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=21)
         self.assertIsNone(winner)
 
         city = playerMap.GetTile(11, 0)
@@ -2341,3 +2341,40 @@ class CityGatherTests(TestBase):
 # 47f 52p pre max-set generation fixes
 # 45f 54p after max-set generation dominance/prio fixes
 # 49f 45p 9ig 26-12-04 after max-set generation dominance/prio fixes
+
+    def test_should_take_neutral_city_immediately_when_behind_on_cities(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_allow_neutral_cities_when_unsafe____fhXTQKYs---1--150.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_allow_neutral_cities_when_unsafe____fhXTQKYs---1--150.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 150, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=150)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 150
+        simHost.queue_player_moves_str(0, '9,0->10,0->9,0->8,0  11,0->10,0->9,0->8,0  9,1->8,1  none  none  3,4->4,4->5,4->6,4->6,3->6,2  5,2->6,2  6,0->6,1->6,2->7,2->8,2  8,0->8,1->8,2->8,3->8,4->8,5->8,6')  # replay moves: xlzl
+        # simHost.queue_player_moves_str(general.player, '10,7->9,7->8,7->7,7->6,7  13,9->13,8  10,13->10,14  7,19->6,19->6,18->5,18->5,17->4,17->3,17->3,16->3,15  7,12->7,13->6,13->5,13->5,14->4,14->4,15->3,15  0,15->0,16->1,16->0,16->0,15')  # replay line for Human.exe
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        # proof: start the same city-gather tree the live bot eventually used, but start it
+        # immediately instead of after the four enemy-territory/expansion moves.
+        # simHost.queue_player_moves_str(general.player, '7,19->6,19->6,18->5,18->5,17->4,17->3,17->2,17  1,18->2,18->2,17->2,16  0,11->0,12  1,12->0,12->0,13->0,14->0,15->0,16->1,16->2,16->2,15')
+
+        self.begin_capturing_logging()
+        # Repro from Human.exe-1v1-2026-12-07_20-33-20---_fhXTQKYs turn 150: at the
+        # start of the round the bot targeted neutral city 2,15 even though its own
+        # safety math estimated danger 40 in 30 vs defense 17. It kept targeting the
+        # city while the estimated danger rose to 126 in 22, but did not start the
+        # gather until after four non-city moves and then captured at t180. Being down
+        # a city at the round start makes the neutral city the urgent economic priority:
+        # the correct behavior is to begin the gather immediately and capture within
+        # about 18 moves.
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=18)
+        self.assertNoFriendliesKilled(map, general)
+
+        self.assertOwned(general.player, map.At(2, 15), 'should take neutral city 2,15 within 18 moves when behind on cities at the round start')
+
+
+

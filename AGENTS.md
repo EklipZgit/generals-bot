@@ -150,6 +150,14 @@ a proof line to be playable verbatim:
   the correct move was not selected (threat evaluation, plan selection,
   post-selection vetoes), not why the proof was wrong — unless the proof
   violates the visibility rule above.
+- Before counting any replay test developed in this session that went from
+  failing to passing, inspect the current test source and verify that its
+  friendly `# proof:` / `#proof` move-queueing calls (such as
+  `queue_player_moves_str(general.player, ...)`) are commented out. The user
+  may have enabled them to validate the proof and forgotten to turn them off
+  or mention it. If enabled, comment them out and rerun before reporting a
+  pass. An opponent's scripted moves may stay queued; the bot under test must
+  choose its own moves.
 
 ## Per-turn move assertions in sim tests
 

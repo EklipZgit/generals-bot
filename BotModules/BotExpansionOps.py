@@ -49,6 +49,11 @@ from base.client.map import Tile
 if typing.TYPE_CHECKING:
     from bot_ek0x45 import EklipZBot
 
+# Round budget / fog-recency window for offensive-micro discovery: a large friendly
+# stack in enemy territory next to a recently-seen enemy stack that could contest it.
+OFFENSIVE_MICRO_TURNS: int = 6
+OFFENSIVE_MICRO_FOG_AGE: int = 5
+
 class BotExpansionOps:
     @staticmethod
     def _add_super_careful_flank_gath_capture_bonuses(bot: EklipZBot, matrix: MapMatrixInterface[float]) -> None:
@@ -756,8 +761,33 @@ class BotExpansionOps:
                     interceptOptionsSet.add(option)
                     interceptOptionsToLog.append(option)
 
-            addlOptions.extend(bot.offense_evasion_options)
-            addlOptions.extend(BotExpansionOps._get_offensive_scout_options(bot, expansionNegatives, remainingCycleTurns))
+            # Only the QK screen itself can offer kill routes; a cached safe-dive
+            # analysis is not permission to add its unpublished alternatives.
+            omOptionsBySource: dict[Tile, list[OffensiveThreatOptionInfo]] = {}
+            for option in bot.offense_evasion_options:
+                if option.length + option.requiredDelay <= remainingCycleTurns:
+                    omOptionsBySource.setdefault(option.path.start.tile, []).append(option)
+
+            BotExpansionOps._discover_offensive_micro(bot, expansionNegatives)
+            omSources = set(bot.offense_micro_results)
+            for source, result in bot.offense_micro_results.items():
+                for option in result.options:
+                    if (not option.is_kill_threat
+                            and option.length + option.requiredDelay <= remainingCycleTurns
+                            and option.tileSet.isdisjoint(expansionNegatives)):
+                        omOptionsBySource.setdefault(source, []).append(option)
+
+            for source in sorted(omOptionsBySource, key=lambda tile: tile.tile_index):
+                candidates = omOptionsBySource[source]
+                addlOptions.extend(candidates)
+                densest = max(candidates, key=lambda option: (option.econValue / max(1, option.length), option.econValue))
+                for option in candidates:
+                    optionInfo = f'opt OM {option.econValue / max(option.length, 1):.2f} ({option.econValue:.1f}e/{option.length}t) {option.str_no_vals()}'
+                    if option is densest:
+                        bot.viewInfo.add_info_line(optionInfo)
+                    else:
+                        logbook.info(optionInfo)
+            addlOptions.extend(BotExpansionOps._get_offensive_scout_options(bot, expansionNegatives | omSources, remainingCycleTurns))
             botInfoInterceptOptions = set(BotExpansionOps._get_condensed_intercept_options_for_info(interceptOptionsToLog))
             i = 0
             for option in interceptOptionsToLog:
@@ -939,7 +969,7 @@ class BotExpansionOps:
                         # so pre-launch slack stays available to compatible plans in the
                         # same solve while the route footprint still reserves the corridor.
                         additionalOptionsToInclude.extend(
-                            BotExpansionOps.get_launch_plan_options(bot, expansionNegatives, remainingCycleTurns))
+                            BotExpansionOps.get_launch_plan_options(bot, expansionNegatives | omSources, remainingCycleTurns))
                         # Tests/test_Expansion.py::ExpansionTests.test_should_not_expand_then_launch_with_same_army:
                         # re-inject last turn's selected flow-expansion knapsack plans with values
                         # recalculated on the current board, as raw additional options. A committed
@@ -950,22 +980,33 @@ class BotExpansionOps:
                         if (len(bot.persisted_expansion_options) > 0
                                 and not bot._map.is_army_bonus_turn
                                 and bot.persisted_expansion_options[0].selected_turn == bot._map.turn - 1):
-                            lastSubmittedMove = None
-                            if bot._map.turn - 1 in bot.history.move_history:
-                                lastSubmittedMove = bot.history.move_history[bot._map.turn - 1][0]
+                            # Advancement must key off the move that actually EXECUTED
+                            # (inferred by the client map's delta analysis), not the
+                            # submission: a dropped/cancelled move leaves the persisted
+                            # chain fully intact on the board, and popping its first
+                            # quad would discard a still-valid plan.
+                            lastExecutedMove = bot.get_last_executed_move()
                             reinjectedOptions = advance_and_revalue_options(
                                 bot._map,
                                 bot.persisted_expansion_options,
-                                lastSubmittedMove,
+                                lastExecutedMove,
                                 bot.player.index,
                                 bonusCapturePointMatrixForFlow,
                                 ITERATIVE_EXPANSION_EN_CAP_VAL)
                             for reinjected in reinjectedOptions:
+                                # A persisted plan whose footprint still covers an
+                                # offensive-micro source would spend the reserved stack.
+                                if not reinjected.tileSet.isdisjoint(omSources):
+                                    continue
                                 additionalOptionsToInclude.append(reinjected)
                                 bot.info(f'opt persisted {reinjected.econValue / max(reinjected.length, 1):.2f} ({reinjected.econValue:.1f}e/{reinjected.length}t) {reinjected}')
                         if bot.expansion_allow_leaf_moves:
                             for leafMove in bot.captureLeafMoves:
                                 if leafMove.source.army - 1 <= leafMove.dest.army:
+                                    continue
+                                # One-hop leaf candidates are plain FE externals; skip any
+                                # that would move an offensive-micro source stack.
+                                if leafMove.source in omSources or leafMove.dest in omSources:
                                     continue
                                 leafPath = Path(leafMove.source.army - leafMove.dest.army - 1)
                                 leafPath.add_next(leafMove.source)
@@ -1005,6 +1046,7 @@ class BotExpansionOps:
                             enemyAttackPathTiles=enemyAttackPathTiles,
                             constrainedFlowPaths=constrainedFlowPaths,
                             leafMoves=bot.leafMoves,  # frontier edge moves used as gather-plan-extension inputs (not gather-tree leaf ordering)
+                            offensive_micro_sources=frozenset(omSources),
                         )
                         cumulative = 0.0
                         cumulativeTurns = 0
@@ -1120,7 +1162,7 @@ class BotExpansionOps:
                 boardAnalysis=bot.board_analysis,
                 territoryMap=territoryMap,
                 tileIslands=islands,
-                negativeTiles=expansionNegatives,
+                negativeTiles=expansionNegatives | omSources,
                 leafMoves=bot.captureLeafMoves,
                 useLeafMovesFirst=bot.expansion_use_leaf_moves_first,
                 viewInfo=bot.viewInfo,
@@ -1330,7 +1372,7 @@ class BotExpansionOps:
             # Only promote packed routes; if both offensive evasion and intercept fit, move the forcing stack first.
             packedEvasion = max(
                 (option for option in plan.all_paths
-                 if isinstance(option, OffensiveThreatOptionInfo) and not option.scout_reveals),
+                 if isinstance(option, OffensiveThreatOptionInfo) and option.is_kill_threat and not option.scout_reveals),
                 key=lambda option: (option.econValue / option.length, option.econValue),
                 default=None,
             )
@@ -1349,6 +1391,66 @@ class BotExpansionOps:
                         f'EXP LAUNCH DEFER {deferredLaunch.econValue:.2f}v/{deferredLaunch.length}t until t{deferredLaunch.launch_turn}')
 
         return plan
+
+    @staticmethod
+    def _discover_offensive_micro(bot: EklipZBot, expansion_negatives: set[Tile]) -> None:
+        """Cache same-turn evasion analyses for large stacks sitting in enemy territory.
+
+        A big friendly army deep in hostile land next to an enemy stack big enough to
+        contest it is an offensive-micro opportunity even without a quick-kill race:
+        the stack can spend the round capturing while the blocker answers. Reuses
+        OffenseAnalyzer.analyze_evasion with no kill target so results feed the normal
+        expansion knapsack as non-kill options, and their sources get reserved from
+        ordinary flow expansion. Sources already present in bot.offense_micro_results
+        (including zero-option QK screens, which own their source for the whole turn)
+        are skipped.
+        """
+        if not bot.largePlayerTiles:
+            return
+        cache = bot.offense_micro_results
+        unattackable = BotStateQueries.get_ffa_unattackable_players(bot) or set()
+        blocked = expansion_negatives | get_reserved_tiles(bot)
+        if unattackable:
+            blocked.update(tile for tile in bot._map.pathable_tiles if tile.player in unattackable)
+        tracked = [army for army in bot.armyTracker.armies.values()
+                   if not army.scrapped and army.player >= 0 and army.player not in unattackable
+                   and not bot._map.players[army.player].dead
+                   and (army.tile.visible or (army.last_seen_turn > 0
+                        and 0 < bot._map.turn - army.last_seen_turn <= OFFENSIVE_MICRO_FOG_AGE))]
+        if not tracked:
+            return
+        max_contact_distance = 2 * OFFENSIVE_MICRO_TURNS + 1
+        analyzer: OffenseAnalyzer | None = None
+        for source in sorted(bot.largePlayerTiles, key=lambda tile: tile.tile_index):
+            if (source in cache or source in blocked or source.isGeneral
+                    or source.player != bot._map.player_index or source.army < BotProbeHunt.PROBE_MIN_ARMY):
+                continue
+            target = bot.territories.get_tile_territory(source)
+            if (target < 0 or target in unattackable or bot._map.players[target].dead
+                    or bot._map.is_player_on_team_with(target, source.player)):
+                continue
+            # Same one-third / minimum-8 first-pass blocker eligibility as the scout;
+            # the contact range admits stacks that could reach adjacency within either
+            # side's OFFENSIVE_MICRO_TURNS moves.
+            min_blocker = max(8, (source.army - 1) // 3)
+            nearby = [army for army in tracked
+                      if bot._map.is_player_on_team_with(army.player, target)
+                      and army.value >= min_blocker
+                      and abs(source.x - army.tile.x) + abs(source.y - army.tile.y) <= max_contact_distance]
+            if not nearby:
+                continue
+            distances = SearchUtils.build_distance_map_matrix_with_max_depth(bot._map, (source,), max_contact_distance)
+            blockers = tuple(sorted((army for army in nearby if distances[army.tile] <= max_contact_distance),
+                                    key=lambda army: army.tile.tile_index))
+            if not blockers:
+                continue
+            if analyzer is None:
+                analyzer = OffenseAnalyzer(bot._map, bot.board_analysis, bot.armyTracker, bot.opponent_tracker, bot.perf_timer)
+            with bot.perf_timer.begin_move_event('Offensive micro'):
+                result = analyzer.analyze_evasion((source,), blockers, target, (), False, 0, OFFENSIVE_MICRO_TURNS,
+                                                   skip_tiles=blocked)
+                cache[source] = result
+                bot.viewInfo.offense_analysis = result.overlay
 
     @staticmethod
     def _get_offensive_scout_options(bot: EklipZBot, expansion_negatives: set[Tile], turns: int) -> list[OffensiveThreatOptionInfo]:
@@ -1609,6 +1711,30 @@ class BotExpansionOps:
             bot.board_analysis.intergeneral_analysis.bMap = oldA
             if DebugHelper.IS_DEBUGGING:
                 timeLimit *= 4
+            # Tests/test_Expansion.py::ExpansionTests.test_should_not_waste_expansion_move_into_enemy_imminent_capture:
+            # enemy expansion must compete on the same predicted army routes the tracker already uses for
+            # threat analysis. Without these options, multi-capture leaf branches are skipped and EN EXP AVAIL
+            # collapses to terminal one-tile captures.
+            enemyExpectedPaths: typing.List[Path] = []
+            for army in bot.armyTracker.armies.values():
+                if army.player not in enFrTiles or army.scrapped:
+                    continue
+                for expectedPath in army.expectedPaths:
+                    if expectedPath is not None and expectedPath.start.tile == army.tile:
+                        expectedPathClone = expectedPath.clone()
+                        # Predicted army paths use Path.value for remaining army, not expansion
+                        # economics. Price only these plain paths before adding them; composite
+                        # additional options such as interceptions must keep their own valuation.
+                        expectedPathClone.econValue = ExpandUtils.evaluate_simple_expansion_path_value(
+                            bot._map,
+                            expectedPathClone,
+                            bot.targetPlayer,
+                            bot.player.index,
+                            remainingCycleTurns,
+                            bot.board_analysis,
+                            territoryMap,
+                            negativeTiles)
+                        enemyExpectedPaths.append(expectedPathClone)
             try:
                 expUtilPlan = ExpandUtils.get_round_plan_with_expansion(
                     bot._map,
@@ -1636,6 +1762,7 @@ class BotExpansionOps:
                     smallTileExpansionTimeRatio=bot.expansion_small_tile_time_ratio,
                     threatBlockingTiles=None,
                     colors=pathColor,
+                    additionalOptionValues=enemyExpectedPaths,
                     bonusCapturePointMatrix=None)
             finally:
                 bot.board_analysis.intergeneral_analysis.aMap = oldA
@@ -2077,9 +2204,20 @@ class BotExpansionOps:
                     or (tile.isGeneral and not bot._map.is_tile_friendly(tile))):
                 break
             if bot._map.is_tile_friendly(tile):
-                if army <= 1:
-                    break
-                army += tile.army - 1
+                # Tests/test_Expansion.py::ExpansionTests.test_should_not_defer_usable_launch_into_round_end:
+                # plain friendly land tiles never contribute launch army: a big stack sitting on
+                # ordinary land along the route is the attack already in progress (its column
+                # drains the corridor behind it to 1s, so any big land-tile stack IS the moving
+                # force), not reinforcements waiting to join. In the fQ6kJJI6Q t78 repro a phantom
+                # 2-army general re-launch priced itself at 29.5v by counting the 15+ army of its
+                # own advancing chain and trickled the general down the corridor behind the launch.
+                # Cities still resupply normally - a city is infrastructure, not corridor.
+                if not tile.isCity:
+                    pass
+                else:
+                    if army <= 1:
+                        break
+                    army += tile.army - 1
             else:
                 defenders = max(tile.army, 0)
                 if tile.isCity and tile.player >= 0:
@@ -2156,7 +2294,14 @@ class BotExpansionOps:
         continue the launch instead of restarting from the general, marks the
         target-attack turn, and logs the fundamental launch decision.
         """
-        bot.curPath = path.path.clone()
+        # Tests/test_Expansion.py::ExpansionTests.test_should_not_defer_usable_launch_into_round_end:
+        # never curpath the whole launch: the committed route only needs to carry the launch head
+        # far enough that the attack is visibly rolling. A full-length curpath keeps pulling the
+        # general's regen trickle into the corridor behind the launch instead of letting the bot
+        # re-evaluate toward real enemy land as information emerges. Cap at the first third of the
+        # route (never more than half).
+        curpathLen = max(1, min(path.path.length // 3, path.path.length // 2))
+        bot.curPath = path.path.get_subsegment(curpathLen)
         bot.lastTargetAttackTurn = bot._map.turn
         bot.viewInfo.add_info_line(f'EXP LAUNCH PLAY {path.econValue:.2f}v/{path.length}t {move}')
         return move

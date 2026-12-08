@@ -328,12 +328,12 @@ class TextMapLoader(object):
             revertsStr = ";".join(
                 [
                     f'{revert.tile.x},{revert.tile.y},{revert.army},{revert.player},{1 if revert.isTempFogPrediction else 0},'
-                    f'{revert.postArmy if revert.postArmy is not None else "None"}'
+                    f'{revert.postArmy if revert.postArmy is not None else "None"},{1 if revert.restored else 0}'
                     for revert in army.fogTileReverts.values()
                 ]
             )
 
-            armyStr = f'{army.name}+{army.value}!{army.entangledValue}^{army.last_seen_turn}*{army.last_moved_turn}&{pathsStr}%{tileStr}@{revertsStr}'
+            armyStr = f'{army.name}+{army.value}!{army.entangledValue}^{army.last_seen_turn}*{army.last_moved_turn}&{pathsStr}%{tileStr}~{1 if army.claimsFogTile else 0}@{revertsStr}'
 
             armyStrs.append(armyStr)
 
@@ -376,6 +376,7 @@ class TextMapLoader(object):
         """
 
         armies = {}
+        pendingEntangledLinks = []
 
         if 'Armies' not in data:
             return armies
@@ -405,6 +406,10 @@ class TextMapLoader(object):
             revertsRaw = ''
             if '@' in everythingElse:
                 everythingElse, revertsRaw = everythingElse.split('@', 1)
+            claimsFogTile = True
+            if '~' in everythingElse:
+                everythingElse, claimsFogTileRaw = everythingElse.split('~', 1)
+                claimsFogTile = claimsFogTileRaw != '0'
             tilesRaw = everythingElse.split('|')
 
             xRaw, yRaw = tilesRaw[0].split(',')
@@ -416,6 +421,7 @@ class TextMapLoader(object):
                 armies[curTile] = army
             army.name = name
             army.value = int(value)
+            army.claimsFogTile = claimsFogTile
             if entangledValue != "None" and entangledValue:
                 army.entangledValue = int(entangledValue)
 
@@ -428,11 +434,25 @@ class TextMapLoader(object):
                 for tileRaw in tilesRaw[1:]:
                     xRaw, yRaw = tileRaw.split(',')
                     entangledTile = map.GetTile(int(xRaw), int(yRaw))
-                    entangled = armies.get(entangledTile, None)
-                    if not entangled:
-                        entangled = Army(entangledTile)
-                        armies[entangledTile] = entangled
-                    army.entangledArmies.append(entangled)
+                    pendingEntangledLinks.append((army, entangledTile))
+
+        # Tests/test_ArmyTracker.py::ArmyTrackerTests::test_should_not_compound_shared_revert_entries_in_emergence_scraps
+        # - entanglement used to reconstruct one-directionally, and pipe tiles
+        # with no entry of their own materialized as value-0 hollow armies
+        # keyed into the tracker: no entangledValue, no paths, no ledger, no
+        # player. Those pipes are dead references serialized before scrapped
+        # clones were scrubbed from entanglement lists - a dead clone carries
+        # no decision-relevant state and must not reconstruct as a phantom
+        # tracker. Link only entry-backed armies, mutually, in a second pass
+        # so forward references resolve regardless of entry order.
+        for army, entangledTile in pendingEntangledLinks:
+            entangled = armies.get(entangledTile, None)
+            if entangled is None or entangled is army:
+                continue
+            if entangled not in army.entangledArmies:
+                army.entangledArmies.append(entangled)
+            if army not in entangled.entangledArmies:
+                entangled.entangledArmies.append(army)
 
         return armies
 
@@ -451,6 +471,9 @@ class TextMapLoader(object):
             fields = revertRaw.split(',')
             xRaw, yRaw, armyRaw, playerRaw, isTempFogPredictionRaw = fields[:5]
             postArmyRaw = fields[5] if len(fields) > 5 else 'None'
+            # restored is the optional 7th field; txtmaps serialized before
+            # revert-consumption tracking lack it and default unconsumed.
+            restoredRaw = fields[6] if len(fields) > 6 else '0'
             tile = map.GetTile(int(xRaw), int(yRaw))
             reverts[tile] = FogTileRevert(
                 tile=tile,
@@ -458,8 +481,31 @@ class TextMapLoader(object):
                 player=int(playerRaw),
                 isTempFogPrediction=isTempFogPredictionRaw == '1',
                 postArmy=None if postArmyRaw == 'None' else int(postArmyRaw),
+                restored=restoredRaw == '1',
             )
         return reverts
+
+    @staticmethod
+    def dump_player_last_move(lastMove: tuple[Tile | None, Tile | None, bool]) -> str:
+        """Serialize the map-inferred move for this turn, preserving unknown endpoints as blank fields."""
+        source, dest, moveHalf = lastMove
+        sourceStr = '' if source is None else f'{source.x},{source.y}'
+        destStr = '' if dest is None else f'{dest.x},{dest.y}'
+        return f'{sourceStr}>{destStr}>{moveHalf}'
+
+    @staticmethod
+    def load_player_last_move(map: MapBase, data: str) -> tuple[Tile | None, Tile | None, bool]:
+        """Restore the map-inferred move tuple serialized by dump_player_last_move."""
+        sourceRaw, destRaw, moveHalfRaw = data.split('>')
+        source: Tile | None = None
+        if sourceRaw:
+            sourceXRaw, sourceYRaw = sourceRaw.split(',')
+            source = map.GetTile(int(sourceXRaw), int(sourceYRaw))
+        dest: Tile | None = None
+        if destRaw:
+            destXRaw, destYRaw = destRaw.split(',')
+            dest = map.GetTile(int(destXRaw), int(destYRaw))
+        return source, dest, moveHalfRaw.lower() == 'true'
 
     @staticmethod
     def load_map_data_into_map(map: MapBase, data: typing.Dict[str, str]) -> None:
@@ -554,6 +600,11 @@ class TextMapLoader(object):
                 player.cityLostTurn = int(data[f'{char}CityLostTurn'])
             if f'{char}LastSeenMoveTurn' in data:
                 player.last_seen_move_turn = int(data[f'{char}LastSeenMoveTurn'])
+            # Tests/test_Expansion.py::ExpansionTests.test_should_not_waste_expansion_move_into_enemy_imminent_capture:
+            # the exact inferred move from the resume turn is decision-relevant enemy-movement state;
+            # legacy fixtures simply omit the key and keep last_move None.
+            if f'{char}LastMove' in data:
+                player.last_move = TextMapLoader.load_player_last_move(map, data[f'{char}LastMove'])
             # BotGeneralSafety: absent on old fixtures -> stays -1, which must
             # never activate general-safety episodes (knowsKingLocation=True
             # without a timestamp is baseline behavior, not a fresh reveal).

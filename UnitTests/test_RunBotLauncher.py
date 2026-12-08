@@ -18,6 +18,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from dataclasses import dataclass
 
@@ -184,14 +185,15 @@ class RunBotLauncherTests(unittest.TestCase):
         return markers
 
     def _load_functions_prelude(self) -> str:
-        """Builds a pwsh prelude loading only run-bot.ps1 function definitions.
+        """Builds a pwsh prelude loading run-bot.ps1 functions and script constants.
 
-        Only AST-extracted function definitions are written to a fixture script
-        and sourced, giving the functions a real $PSScriptRoot without running
-        the launcher's top-level Initialize-RunConfig call. Script state and
-        Get-RunConfigFilePath are set to per-test fixtures. Test-Path/Get-Content
-        are overridden only for the 'block_bot.txt' leaf so the user-owned real
-        file is never touched and tests behave identically with bots blocked.
+        AST-extracted function definitions plus top-level ``$Script:`` variable
+        assignments are written to a fixture script and sourced, giving the
+        functions a real $PSScriptRoot without running the launcher's top-level
+        Initialize-RunConfig call. Script state and Get-RunConfigFilePath are
+        set to per-test fixtures. Test-Path/Get-Content are overridden only for
+        the 'block_bot.txt' leaf so the user-owned real file is never touched
+        and tests behave identically with bots blocked.
         """
         return f"""
 $scriptTokens = $null
@@ -199,7 +201,13 @@ $scriptParseErrors = $null
 $scriptAst = [System.Management.Automation.Language.Parser]::ParseFile({_ps_literal(RUN_BOT_PS1)}, [ref]$scriptTokens, [ref]$scriptParseErrors)
 if ($scriptParseErrors.Count -ne 0) {{ throw 'run-bot.ps1 has PowerShell parse errors.' }}
 $functionDefinitions = foreach ($definition in $scriptAst.EndBlock.Statements) {{
-    if ($definition -is [System.Management.Automation.Language.FunctionDefinitionAst]) {{
+    $isFunction = $definition -is [System.Management.Automation.Language.FunctionDefinitionAst]
+    $isScriptConstant = (
+        $definition -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+        $definition.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+        $definition.Left.VariablePath.UserPath.StartsWith('Script:')
+    )
+    if ($isFunction -or $isScriptConstant) {{
         $definition.Extent.Text
     }}
 }}
@@ -974,6 +982,24 @@ Write-Output "VIEWER|$(Join-Path (Split-Path (Get-BlobBotPath) -Parent) 'base\\v
         return _ps_literal(value)
 
     @staticmethod
+    def _write_purge_fixture(directory: str, age_hours: float, now: float) -> str:
+        """Creates one purge candidate whose directory and content share the requested age.
+
+        :param directory: Fixture directory to create.
+        :param age_hours: Age of the fixture relative to ``now``.
+        :param now: Base timestamp for the test so all fixture ages line up.
+        :return: Path of the payload file inside the fixture directory.
+        """
+        os.makedirs(directory, exist_ok=True)
+        artifact_path = os.path.join(directory, 'payload.txt')
+        with open(artifact_path, 'w', encoding='utf-8') as file_handle:
+            file_handle.write('purge fixture\n')
+        timestamp = now - age_hours * 3600
+        os.utime(artifact_path, (timestamp, timestamp))
+        os.utime(directory, (timestamp, timestamp))
+        return artifact_path
+
+    @staticmethod
     def _capture_fixture_text(lines: list[str]) -> str:
         """Serializes synthetic capture lines with LF endings plus a trailing newline.
 
@@ -1139,6 +1165,7 @@ Write-Output "VIEWER|$(Join-Path (Split-Path (Get-BlobBotPath) -Parent) 'base\\v
         replay_dir_id: str | None,
         create_grouped_write_blocker: bool,
         stub_move_item_error: bool,
+        random_result: int,
         inner_marker_path: str,
     ) -> str:
         """Writes a Windows PowerShell 5.1 wrapper that stubs the inner bot launch.
@@ -1151,6 +1178,8 @@ Write-Output "VIEWER|$(Join-Path (Split-Path (Get-BlobBotPath) -Parent) 'base\\v
         ``Continue`` like a real ``powershell.exe -File`` invocation so the
         generated child's own ``ErrorActionPreference = 'Stop'`` is what governs.
 
+        :param random_result: Deterministic value returned by the wrapper's
+            Get-Random stub; pass 0 to force the randomized log-retention purge.
         :return: Absolute wrapper script path.
         """
         wrapper_path = os.path.join(self.fixture_root, 'cleanup-wrapper.ps1')
@@ -1170,7 +1199,7 @@ if ($global:StubMoveItemError) {{
         Write-Error 'injected Move-Item failure for cleanup test'
     }}
 }}
-function Get-Random {{ param($Min, $Max, $Minimum, $Maximum) return 1 }}
+function Get-Random {{ param($Min, $Max, $Minimum, $Maximum) return {random_result} }}
 function Start-Sleep {{ param($Seconds) [IO.File]::AppendAllText($global:InnerMarkerPath, "SLEEP|$Seconds`r`n") }}
 function Start-Process {{
     param($FilePath, $ArgumentList, [switch]$Wait, [switch]$NoNewWindow, [switch]$PassThru,
@@ -1202,6 +1231,7 @@ try {{
         replay_dir_id: str | None = None,
         create_grouped_write_blocker: bool = False,
         stub_move_item_error: bool = False,
+        random_result: int = 1,
         use_windows_powershell: bool = False,
     ) -> tuple[dict[str, list[str]], str]:
         """Runs Run-BotOnce with the real generated cleanup script executed.
@@ -1212,8 +1242,9 @@ try {{
         in-process under pwsh, or under ``powershell.exe`` via a stub wrapper
         when ``use_windows_powershell`` is set — and the inner python launch
         writes the configured synthetic captures to the redirected paths and
-        returns ``$null`` so no bot process runs. ``Get-Random`` is pinned to 1
-        so the 1% log-retention purge can never fire during tests.
+        returns ``$null`` so no bot process runs. ``Get-Random`` is pinned to
+        ``random_result`` (1 by default) so the 1% log-retention purge only
+        fires in tests that explicitly opt into it.
 
         :param stdout_mode: 'copy' a fixture, 'empty' a zero-byte capture,
             'existing-log' to place the fixture at the merged ``.txt`` path
@@ -1233,6 +1264,8 @@ try {{
             non-terminating Write-Error, proving the generated child's own
             ErrorActionPreference=Stop aborts cleanup before sources are
             deleted.
+        :param random_result: Deterministic value returned by the Get-Random
+            stub; pass 0 to force the randomized log-retention purge.
         :param use_windows_powershell: When True the generated script runs under
             ``powershell.exe`` (Windows PowerShell 5.1) via a stub wrapper
             instead of in-process pwsh, matching the shell the real launcher
@@ -1256,6 +1289,7 @@ try {{
                 replay_dir_id=replay_dir_id,
                 create_grouped_write_blocker=create_grouped_write_blocker,
                 stub_move_item_error=stub_move_item_error,
+                random_result=random_result,
                 inner_marker_path=inner_marker_path)
         script = f"""
 $env:TMP = {_ps_literal(self.temp_with_spaces)}
@@ -1263,7 +1297,7 @@ $env:TEMP = $env:TMP
 {self._load_functions_prelude()}
 $global:Markers = [System.Collections.ArrayList]::new()
 function Get-BotUserIdForName {{ param($Name) return $null }}
-function Get-Random {{ param($Min, $Max, $Minimum, $Maximum) return 1 }}
+function Get-Random {{ param($Min, $Max, $Minimum, $Maximum) return {random_result} }}
 function Start-Sleep {{ param($Seconds) [void]$global:Markers.Add("SLEEP|$Seconds") }}
 $global:CaptureStdoutMode = {_ps_literal(stdout_mode)}
 $global:CaptureStdoutSource = {self._ps_nullable_literal(stdout_source)}
@@ -1493,6 +1527,59 @@ Write-Output "SCRIPT_OUT_TOTAL_MS|$($scriptOutput.Contains('LOGCLEANUP_TOTAL_MS=
             f'historical run must not create a grouped folder: {self._grouped_dir_entries()}')
         self.assertFalse(
             any(name.endswith('.stdout') or name.endswith('.stderr') for name in self._log_dir_entries()))
+
+    def test_run_botonce_purge_uses_independent_grouped_log_retention(self) -> None:
+        """A forced purge must keep grouped logs younger than 48h while raw logs use the short retention."""
+        self.grouped_dir = os.path.join(self.log_dir, 'GroupedLogs')
+        non_group_old_dir = os.path.join(self.log_dir, 'raw-log-dir-old')
+        non_group_recent_dir = os.path.join(self.log_dir, 'raw-log-dir-recent')
+        grouped_old_dir = os.path.join(self.grouped_dir, 'LauncherTestBot-ffa-old---groupedOld')
+        grouped_recent_dir = os.path.join(self.grouped_dir, 'LauncherTestBot-ffa-recent---groupedRecent')
+        now = time.time()
+        self._write_purge_fixture(non_group_old_dir, 5, now)
+        self._write_purge_fixture(non_group_recent_dir, 2, now)
+        self._write_purge_fixture(grouped_old_dir, 49, now)
+        grouped_recent_payload = self._write_purge_fixture(grouped_recent_dir, 47, now)
+
+        stdout_fixture = self._write_capture_fixture('purge-stdout.txt', ['ordinary stdout line'])
+        markers, script_output = self._run_cleanup_launch(
+            stdout_source=stdout_fixture,
+            stderr_mode='absent',
+            random_result=0,
+            use_windows_powershell=True,
+        )
+        self._assert_cleanup_launch_succeeded(markers)
+        self.assertIn('LOGCLEANUP_PURGE_MS=', script_output, 'forced retention purge did not run')
+
+        self.assertFalse(os.path.exists(non_group_old_dir), 'raw log folder older than 4h survived the purge')
+        self.assertTrue(os.path.exists(non_group_recent_dir), 'raw log folder younger than 4h was purged')
+        self.assertFalse(os.path.exists(grouped_old_dir), 'grouped log folder older than 48h survived the purge')
+        self.assertTrue(
+            os.path.exists(grouped_recent_payload),
+            'grouped log content younger than 48h was purged under the raw-log retention window')
+
+    def test_run_botonce_parent_purge_never_reaches_nested_grouped_logs(self) -> None:
+        """The raw-log sweep must never recursively delete an ancestor of the grouped folder."""
+        self.grouped_dir = os.path.join(self.log_dir, 'archive', 'GroupedLogs')
+        archive_dir = os.path.dirname(self.grouped_dir)
+        grouped_recent_dir = os.path.join(self.grouped_dir, 'LauncherTestBot-ffa-recent---nestedGroupedRecent')
+        now = time.time()
+        grouped_recent_payload = self._write_purge_fixture(grouped_recent_dir, 1, now)
+        archive_timestamp = now - 5 * 3600
+        os.utime(archive_dir, (archive_timestamp, archive_timestamp))
+
+        stdout_fixture = self._write_capture_fixture('nested-purge-stdout.txt', ['ordinary stdout line'])
+        markers, script_output = self._run_cleanup_launch(
+            stdout_source=stdout_fixture,
+            stderr_mode='absent',
+            random_result=0,
+            use_windows_powershell=True,
+        )
+        self._assert_cleanup_launch_succeeded(markers)
+        self.assertIn('LOGCLEANUP_PURGE_MS=', script_output, 'forced retention purge did not run')
+        self.assertTrue(
+            os.path.exists(grouped_recent_payload),
+            'parent raw-log purge recursed through an aged ancestor into GroupedLogs')
 
     def test_run_botonce_cleanup_empty_captures(self) -> None:
         """Zero-byte/absent captures must not create a merged log and must still clean up."""

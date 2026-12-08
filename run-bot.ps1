@@ -2,6 +2,11 @@
 
 
 $Script:RunConfig = $null
+# UnitTests/test_RunBotLauncher.py::test_run_botonce_purge_uses_independent_grouped_log_retention
+# Raw logs in the parent folder stay on the short cleanup period, while grouped
+# replay folders get their own independent 48-hour retention guarantee.
+$Script:NonGroupedLogRetentionHours = 4
+$Script:GroupedLogRetentionHours = 48
 $Script:CheapBotCpuAffinityMask = [IntPtr]0x10000
 $Script:HumanPcoreAffinityMasks = @(
     [IntPtr]0x1,
@@ -694,16 +699,30 @@ function Run-BotOnce {
     `$rand = Get-Random -Maximum 100
     if (`$rand -eq 0) {
         `$purgeStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+        `$nonGroupedLogCutoff = (Get-Date).AddHours(-$($Script:NonGroupedLogRetentionHours))
+        `$groupedLogCutoff = (Get-Date).AddHours(-$($Script:GroupedLogRetentionHours))
         `$groupedFolderFullPath = [System.IO.Path]::GetFullPath("$groupedFolder").TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar)
+        `$groupedFolderChildPathPrefix = `$groupedFolderFullPath + [System.IO.Path]::DirectorySeparatorChar
+        # UnitTests/test_RunBotLauncher.py::test_run_botonce_parent_purge_never_reaches_nested_grouped_logs
+        # The parent-folder sweep must skip the grouped root, anything already inside it,
+        # and any ancestor whose recursive deletion would reach it before the grouped retention cutoff.
         Get-ChildItem "$logFolder" |
             ? { `$_.FullName -notlike '*_chat*' } |
-            ? { [System.IO.Path]::GetFullPath(`$_.FullName).TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar) -ne `$groupedFolderFullPath } |
-            ? { `$_.LastWriteTime -lt (get-date).AddHours(-4) } |
+            ? {
+                `$itemFullPath = [System.IO.Path]::GetFullPath(`$_.FullName).TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar)
+                `$itemChildPathPrefix = `$itemFullPath + [System.IO.Path]::DirectorySeparatorChar
+                -not (
+                    `$itemFullPath -eq `$groupedFolderFullPath -or
+                    `$itemFullPath.StartsWith(`$groupedFolderChildPathPrefix, [System.StringComparison]::OrdinalIgnoreCase) -or
+                    `$groupedFolderFullPath.StartsWith(`$itemChildPathPrefix, [System.StringComparison]::OrdinalIgnoreCase)
+                )
+            } |
+            ? { `$_.LastWriteTime -lt `$nonGroupedLogCutoff } |
             Remove-Item -Force -Recurse -ErrorAction Ignore
 
         Get-ChildItem "$groupedFolder" -Directory |
             ? { `$_.FullName -notlike '*_chat*' } |
-            ? { `$_.LastWriteTime -lt (get-date).AddHours(-4) } |
+            ? { `$_.LastWriteTime -lt `$groupedLogCutoff } |
             Remove-Item -Force -Recurse -ErrorAction Ignore
         Write-Host "LOGCLEANUP_PURGE_MS=`$(`$purgeStopwatch.ElapsedMilliseconds)"
     }

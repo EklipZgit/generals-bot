@@ -2721,3 +2721,153 @@ bot_target_player=1
                 self.assertFalse(
                     move.source.x == general.x and move.source.y == general.y,
                     f't{turn}: general departed before launch window: {move}')
+
+    def test_should_not_defer_usable_launch_into_round_end(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_defer_usable_launch_into_round_end___fQ6kJJI6Q---1--75.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_defer_usable_launch_into_round_end___fQ6kJJI6Q---1--75.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 75, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=75)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 75
+        simHost.queue_player_moves_str(0, '10,7->9,7->8,7->7,7->6,7->5,7->5,8->5,9->5,10->5,11->6,11->6,12->6,13->6,14->7,14->8,14  none  12,4->13,4->14,4->14,3->14,2->14,1->13,1->12,1->11,1->10,1')  # replay moves: akiki
+        # simHost.queue_player_moves_str(general.player, '6,19->7,19  none  none  none  none  none  none  10,18->10,17->11,17->12,17->12,16->12,15->12,14->12,13->13,13->14,13->14,12->15,12->16,12->17,12->18,12->18,11->18,10->17,10->17,9')  # replay line for Human.exe
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=5)
+        self.assertNoFriendliesKilled(map, general)
+
+        # move_history is keyed by the submitting turn and is the reliable record of
+        # what the bot actually decided (sim.moves is consumed before between-turn hooks).
+        # Each turn's list can hold the init no-move pass entry plus the real pass entry;
+        # the decision of the turn is the non-None one.
+        rawHistory = bot.history.move_history
+        submittedMoves: dict[int, Move | None] = {}
+        for turn, turnMoves in rawHistory.items():
+            submittedMoves[turn] = next((mv for mv in turnMoves if mv is not None), None)
+
+        # t76 is the exact turn the live game began its 6-turn death stall: the launch
+        # must fire immediately once nothing else is worth playing.
+        t76Move = submittedMoves.get(76)
+        self.assertIsNotNone(t76Move, 't76 was a dead turn - deferred launch did not trigger')
+        self.assertEqual((10, 18), (t76Move.source.x, t76Move.source.y))
+        self.assertEqual((10, 17), (t76Move.dest.x, t76Move.dest.y))
+        deadTurns = [t for t in range(75, 80) if submittedMoves.get(t) is None]
+        self.assertEqual([], deadTurns, 'bot no-opd turns waiting on a deferred launch that was its only productive move')
+
+        # After the launch commits its army, the general only regens 1/turn - any send
+        # out of it in the next 2 turns is a useless 2-army trickle bleeding into the
+        # launch corridor instead of letting the launch chain walk with what it has.
+        for t in (77, 78):
+            followup = submittedMoves.get(t)
+            if followup is not None:
+                self.assertFalse(
+                    followup.source.x == general.x and followup.source.y == general.y,
+                    f't{t}: general trickle-fed the launch path after launching ({followup.source}->{followup.dest}) - '
+                    'post-launch general army must not flow down the launch corridor')
+
+    def test_should_not_waste_expansion_move_into_enemy_imminent_capture(self):
+        """Branching-response variants for the t73 12,10 enemy army expansion choice."""
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_waste_expansion_move_into_enemy_imminent_capture___MOC7HLf5s---1--73.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_waste_expansion_move_into_enemy_imminent_capture___MOC7HLf5s---1--73.truemap.txtmap'
+        self.enable_search_time_limits_and_disable_debug_asserts()
+
+        for enPathName, enPath, frProof in [
+            ('enemy_forward_through_12_11', '12,10->12,11->14,11->14,10->15,10', ''),
+            ('enemy_backtracks_into_lower_lane', '12,10->12,9->13,9->13,8->17,8', ''),
+        ]:
+            with self.subTest(enPath=enPathName):
+                map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 73, fill_out_tiles=True)
+                rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=73)
+
+                simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+                simHost.queue_player_moves_str(enemyGeneral.player, enPath)
+                # Actual replay lines, kept for reference only; the enPath variants above branch deliberately.
+                # simHost.queue_player_moves_str(enemyGeneral.player, '12,10->12,11->13,11->14,11->15,11  9,10->10,10->10,9  8,10->7,10  8,8->9,8  8,9->9,9  7,8->7,9  8,2->9,2->10,2->11,2->12,2->12,3->12,4->12,5->12,6->12,7->12,8->13,8  5,2->4,2  7,1->7,0  8,2->9,2->9,3')  # replay moves: zzd_bot release
+                # simHost.queue_player_moves_str(general.player, 'none  14,12->14,11  19,13->20,13  17,12->18,12->19,12->19,11  14,13->14,12->14,11->13,11->12,11->12,10  14,14->14,13->14,12->14,11->13,11->12,11->12,10->12,9->12,8  none  14,14->14,15->13,15->12,15->11,15->11,16')  # replay line for Human.exe
+
+                # proof, but these are the moves we should be asserting get played roughly.
+                # TODO: fill frProof for each enPath variant.
+                # simHost.queue_player_moves_str(general.player, frProof)
+                bot = self.get_debug_render_bot(simHost, general.player)
+                playerMap = simHost.get_player_map(general.player)
+
+                enemyLastMove = bot._map.players[enemyGeneral.player].last_move
+                self.assertIsNotNone(enemyLastMove)
+                enemyLastSource, enemyLastDest, enemyLastMoveHalf = enemyLastMove
+                self.assertEqual((12, 9), (enemyLastSource.x, enemyLastSource.y))
+                self.assertEqual((12, 10), (enemyLastDest.x, enemyLastDest.y))
+                self.assertFalse(enemyLastMoveHalf)
+                enemyArmy = bot.armyTracker.armies.get(bot._map.GetTile(12, 10))
+                self.assertIsNotNone(enemyArmy)
+                self.assertEqual(72, enemyArmy.last_moved_turn)
+                self.assertEqual(73, enemyArmy.last_seen_turn)
+
+                self.begin_capturing_logging()
+                winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=8)
+                self.stop_capturing_logging()
+                self.assertNoFriendliesKilled(map, general)
+
+
+    def test_should_continue_flow_expansion_plan_after_first_move(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_continue_flow_expansion_plan_after_first_move___HmZ2Z-2sx---0--541.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_continue_flow_expansion_plan_after_first_move___HmZ2Z-2sx---0--541.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 541, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=541)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 10 turns after turn 541
+        # simHost.queue_player_moves_str(general.player, '8,15->9,15  none  9,15->9,16  16,10->16,11->15,11  none  none  8,10->8,11->7,11->7,12')  # replay line for Human.exe
+        simHost.queue_player_moves_str(1, '5,16->6,16->7,16->8,16->9,16->9,15->8,15->7,15->7,14->7,13->6,13')  # replay moves: Chris.P.Bacon
+        # proof: t541 starts the flow capture chain and t542 must advance that same
+        # chain into the city instead of restarting the first move from the drained 1.
+        # simHost.queue_player_moves_str(general.player, '8,15->9,15  9,15->9,16')  # proof
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+        simHost.set_move_assertions([
+            (map.At(8, 15), map.At(9, 15)),
+            (map.At(9, 15), map.At(9, 16)),
+        ])
+        seenLegalityTurns = set()
+        cacheAfter542 = []
+
+        def assert_submitted_move_is_executable():
+            turn = simHost.sim.turn
+            if turn in seenLegalityTurns or turn > 543:
+                return
+            seenLegalityTurns.add(turn)
+            decidedMoves = bot.history.move_history.get(turn, [])
+            submitted = decidedMoves[-1] if len(decidedMoves) > 0 else None
+            self.assertIsNotNone(submitted, f't{turn}: the continued city attack leaves useful followup work; passing is not correct here')
+            self.assertEqual(general.player, submitted.source.player, f't{turn}: cannot move from enemy tile {submitted}')
+            self.assertGreater(submitted.source.army, 1, f't{turn}: cannot move zero army out of drained tile in {submitted}')
+            if turn == 542 and bot.last_flow_opt_collection is not None:
+                cacheAfter542.append(bot.last_flow_opt_collection)
+            if turn == 543 and len(cacheAfter542) > 0:
+                repeatedFirstMoves = []
+                for option in cacheAfter542[0].expansion_options:
+                    firstMove = option.get_first_move()
+                    if (firstMove is not None
+                            and firstMove.source.x == 9 and firstMove.source.y == 15
+                            and firstMove.dest.x == 9 and firstMove.dest.y == 16):
+                        repeatedFirstMoves.append(str(option))
+                self.assertEqual(
+                    [], repeatedFirstMoves,
+                    'once 9,15->9,16 executes, the cached expansion option must pop that first move instead of offering it again')
+
+        simHost.run_between_turns(assert_submitted_move_is_executable)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=3)
+        self.assertIsNone(winner)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertOwned(general.player, playerMap.GetTile(9, 16), 'the continued flow plan must capture the enemy city immediately')

@@ -1027,9 +1027,12 @@ class ArmyInterceptorV2:
                 else:
                     friendly_step_delta[tile_index] = -tile.army - 1
                 friendly_delta_computed[tile_index] = 1
+            # Tests/test_Defense.py::DefenseTests.test_should_not_move_general_toward_incoming_eight:
+            # Exclude reserved sources before the wave can rank them over legal ones.
             if (
                 max_limit - dist >= 0
                 and friendly_tile_mask[tile_index]
+                and tile not in interception.excluded_source_tiles
                 and tile.army >= 2
             ):
                 is_source = True
@@ -2178,8 +2181,11 @@ class ArmyInterceptorV2:
                      cap_points, neg_army))
             # valueFunc(current, prioVals): only the searching player's own
             # tiles with army > 1 and a non-positive army walk can record.
+            # Tests/test_Defense.py::DefenseTests.test_should_not_move_general_toward_incoming_eight:
+            # Match V1's source exclusions before recording the best endpoint.
             if (
                 current_tile.player == player_index
+                and current_tile not in interception.excluded_source_tiles
                 and current_tile.army > 1
                 and neg_army <= 0
             ):

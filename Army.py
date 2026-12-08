@@ -21,6 +21,19 @@ class FogTileRevert:
     # None = recorded before post-claim tracking (serialized/resumed state) or
     # never stamped; restores of those must never inflate a tile.
     postArmy: int | None = None
+    # Tests/test_ArmyTracker.py::ArmyTrackerTests.test_should_not_compound_shared_revert_entries_in_emergence_scraps
+    # - clone() shallow-copies fogTileReverts, so one entry object lives in every
+    # split sibling's ledger. scrapEntangled cascades (resolve_fog_emergence
+    # eliminating the wrong hypotheses) restore EVERY sibling's ledger in turn,
+    # and the additive formula re-applied the shared undo once per sibling:
+    # tile 17,7 compounded 1 -> 160 -> 319 -> 478 -> 637 in 6BogjdW-7 t1133 off a
+    # single real +269 emergence, minting phantom s v636 that snowballed to
+    # v3816 x2 entangled copies by t1143. A write-undo is only valid once per
+    # entry object no matter how many siblings inherited it; restored marks the
+    # object consumed when its restore actually applies. Guards that skip the
+    # restore (visible tile, live resident, live-sibling sharing) deliberately
+    # do NOT consume: the undo stays available for a later legitimate death.
+    restored: bool = False
 
 
 class Army(object):
@@ -55,6 +68,9 @@ class Army(object):
 
         self.entangledValue = None
         self.scrapped = False
+        # Mutually exclusive entangled alternatives are tracked internally, but only the
+        # canonical branch may write its location into the playerMap as enemy land.
+        self.claimsFogTile: bool = True
         self.last_moved_turn: int = 0
         self.last_seen_turn: int = 0
         self.fogTileReverts: typing.Dict[Tile, FogTileRevert] = {}
@@ -100,6 +116,18 @@ class Army(object):
             splitBoi.entangledArmies.extend(SearchUtils.where(split, lambda army: army != splitBoi))
         logbook.info(f"for army {str(self)} set self as scrapped because splitting for fog")
         self.scrapped = True
+        # Tests/test_ArmyTracker.py::ArmyTrackerTests::test_should_not_compound_shared_revert_entries_in_emergence_scraps
+        # - the split kills this parent, but nothing used to remove it from the
+        # surviving siblings entanglement lists. Dead references accumulated in
+        # every generation of clones, got serialized into the entangled tile
+        # pipes, and the txtmap loader resurrected them as value-0 hollow armies
+        # keyed into the tracker - resumption state diverged from live play
+        # immediately. A dead army must not remain referenced by unscrapped
+        # family members; scrub all occurrences (lists can carry duplicates
+        # from repeated merges).
+        for existingEntangled in self.entangledArmies:
+            while self in existingEntangled.entangledArmies:
+                existingEntangled.entangledArmies.remove(self)
         return split
 
     def clone(self):
@@ -119,6 +147,7 @@ class Army(object):
             newDude.expectedPaths.append(clone)
         newDude.entangledArmies = list(self.entangledArmies)
         newDude.scrapped = self.scrapped
+        newDude.claimsFogTile = self.claimsFogTile
         return newDude
 
     def record_fog_tile_revert(self, tile: Tile):

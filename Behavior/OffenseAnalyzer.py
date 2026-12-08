@@ -62,6 +62,7 @@ class OffensiveThreatOptionInfo(TilePlanInterface):
         'requiredDelay',
         'scout_reveals',
         'analysis_overlay',
+        'forcing_intercept_paths',
     )
 
     def __init__(
@@ -80,6 +81,7 @@ class OffensiveThreatOptionInfo(TilePlanInterface):
             requiredDelay: int = 0,
             scout_reveals: frozenset[Tile] = frozenset(),
             analysis_overlay: OffenseAnalysisOverlay | None = None,
+            forcing_intercept_paths: tuple[tuple[Army, Path], ...] = (),
     ):
         self.path: Path = path
         if path is None or path.start is None:
@@ -180,6 +182,13 @@ class OffensiveThreatOptionInfo(TilePlanInterface):
         a reveal can disprove a possible spawn or locate the general.
         """
         self.analysis_overlay: OffenseAnalysisOverlay | None = analysis_overlay
+        self.forcing_intercept_paths: tuple[tuple[Army, Path], ...] = forcing_intercept_paths
+        """
+        Per-blocker forecast walks onto the live attack corridor, populated only on
+        evasion options generated for a certified kill threat. The Paths are shared
+        with the option's clones and treated as immutable; consumers clone before
+        applying them to tracker state.
+        """
         self._tileSet: set[Tile] | None = None
         self._tileList: list[Tile] | None = None
 
@@ -275,6 +284,7 @@ class OffensiveThreatOptionInfo(TilePlanInterface):
             self.requiredDelay,
             self.scout_reveals,
             self.analysis_overlay,
+            self.forcing_intercept_paths,
         )
         clone.econValue = self.econValue
         clone.turns = self.turns
@@ -499,6 +509,91 @@ class OffenseAnalyzer(object):
         blockers.sort(key=lambda army: army.tile.tile_index)
         return tuple(blockers)
 
+    # Tests/test_OffenseAnalyzer.py::test_should_keep_forcing_after_enemy_blocker_enters_fog
+    def get_forced_fog_intercept_paths(self, blockers: tuple[Army, ...], attack: Path) -> tuple[tuple[Army, Path], ...]:
+        """Forecast each hidden blocker's shortest affordable preemption walk onto the attack corridor.
+
+        For every nonvisible blocker concretely seen within the last 5 turns, a BFS
+        over legal moves (tile.movable, excluding obstacles, unpathable tiles, and
+        neutral cities) finds the corridor tile it could reach no later than our
+        attack arrives there (ETA normalized by attack.requiredDelay). Candidates
+        are ordered by (enemy ETA, continuation of the blocker's last observed
+        heading, friendly arrival, tile index), capped at
+        min(6, attack.length) steps, and priced hop-by-hop from the blocker's own
+        army.value - a single hypothesis cannot spend more than it currently holds.
+        The fog board is never mutated; the forecast is returned for the caller to
+        publish as an expectedPath.
+        """
+        attack_tiles = attack.tileList
+        if not attack_tiles:
+            return ()
+        arrival_by_tile = {tile: i + attack.requiredDelay for i, tile in enumerate(attack_tiles)}
+        max_walk = min(6, attack.length)
+        forcing_paths: list[tuple[Army, Path]] = []
+        for army in blockers:
+            if army.tile.visible or army.scrapped:
+                continue
+            if army.last_seen_turn <= 0 or not 0 < self.map.turn - army.last_seen_turn <= 5:
+                continue
+            if (army.entangledValue if army.entangledValue is not None else army.value) <= 0:
+                continue
+
+            start = army.tile
+            previous = army.path.tail.prev if army.path is not None and army.path.tail is not None else None
+            dx = 0 if previous is None else start.x - previous.tile.x
+            dy = 0 if previous is None else start.y - previous.tile.y
+            if abs(dx) + abs(dy) != 1:
+                dx = dy = 0
+            dist: dict[Tile, int] = {start: 0}
+            parent: dict[Tile, Tile] = {}
+            queue: deque[Tile] = deque([start])
+            contacts: list[tuple[int, int, int, int, Tile]] = []
+            while queue:
+                current = queue.popleft()
+                current_dist = dist[current]
+                arrival = arrival_by_tile.get(current)
+                if current is not start and arrival is not None and current_dist <= arrival:
+                    # Equally fast interceptions favor continuing the chase's last heading over turning.
+                    forward = (current.x - start.x) * dx + (current.y - start.y) * dy
+                    contacts.append((current_dist, -forward, arrival, current.tile_index, current))
+                if current_dist >= max_walk:
+                    continue
+                neighbors = sorted(
+                    (t for t in current.movable
+                     if not t.isObstacle and not t.isNotPathable and not (t.isCity and t.player < 0)),
+                    key=lambda t: t.tile_index)
+                for nxt in neighbors:
+                    if nxt in dist:
+                        continue
+                    dist[nxt] = current_dist + 1
+                    parent[nxt] = current
+                    queue.append(nxt)
+
+            for _eta, _heading, _arrival, _index, intercept_tile in sorted(contacts, key=lambda entry: entry[:4]):
+                walk = [intercept_tile]
+                while walk[-1] is not start:
+                    walk.append(parent[walk[-1]])
+                walk.reverse()
+                movable = float(army.value)
+                affordable = True
+                for tile in walk[1:]:
+                    if tile.player >= 0 and self.map.is_player_on_team_with(army.player, tile.player):
+                        movable += tile.army - 1
+                    else:
+                        movable -= tile.army + 1
+                    if movable <= 0:
+                        affordable = False
+                        break
+                if not affordable:
+                    continue
+                forecast = Path()
+                for tile in walk:
+                    forecast.add_next(tile)
+                forecast.value = movable
+                forcing_paths.append((army, forecast))
+                break
+        return tuple(forcing_paths)
+
     def analyze_evasion(
             self,
             friendly_sources: tuple[Tile, ...],
@@ -544,7 +639,7 @@ class OffenseAnalyzer(object):
             and tile not in skip_tiles
         ))
         options: list[OffensiveThreatOptionInfo] = []
-        if not friendly_sources or not targets or turns_left <= 0:
+        if not friendly_sources or turns_left <= 0 or (not targets and (has_kill_threat or scout_general_positions)):
             return OffenseEvasionResult(safe, enemy_contact_turns, options, overlay)
 
         reveal_masks: dict[Tile, int] = {}
@@ -625,7 +720,7 @@ class OffenseAnalyzer(object):
                     else 1 for tile in path.tileList[1:]
                 ))
                 assert path.tail is not None
-                pivot = min(targets, key=lambda tile: (self.map.get_distance_between(path.tail.tile, tile), tile.tile_index))
+                pivot = min(targets, key=lambda tile: (self.map.get_distance_between(path.tail.tile, tile), tile.tile_index), default=path.tail.tile)
                 scout_reveals = frozenset()
                 if scout_general_positions:
                     # Source adjacency is never awarded: only tiles the stack actually

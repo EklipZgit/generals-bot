@@ -1,3 +1,5 @@
+import random
+
 import logbook
 
 import DebugHelper
@@ -12,6 +14,7 @@ from Path import Path
 from Sim.GameSimulator import GameSimulatorHost
 from Sim.TextMapLoader import TextMapLoader
 from TestBase import TestBase
+from base.client.map import MapBase
 from base.client.tile import TILE_MOUNTAIN, TILE_EMPTY
 from bot_ek0x45 import EklipZBot
 from BotModules.BotDefense import BotDefense
@@ -4040,3 +4043,71 @@ class DefenseTests(TestBase):
         self.assertNoFriendliesKilled(map, general)
 
         self.assertTileDifferentialGreaterThan(2)
+
+    def test_should_not_scrounge_horrible_block_split_move(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_scrounge_horrible_block_split_move___HmZ2Z-2sx---0--573.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_scrounge_horrible_block_split_move___HmZ2Z-2sx---0--573.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 573, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=573)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 10 turns after turn 573
+        # simHost.queue_player_moves_str(general.player, '9,2->10,2  11,7->12,7  14,0->13,0  none  none  9,7->10,7  11,11->11,10  8,4->8,5')  # replay line for Human.exe
+        simHost.queue_player_moves_str(1, '16,18->15,18->14,18->14,17->13,17  none  none  13,17->12,17->12,16->11,16->10,16')  # replay moves: Chris.P.Bacon
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=5)
+        self.assertIsNone(winner)
+        self.assertNoFriendliesKilled(map, general)
+
+        horribleScrounges = []
+        for appliedMove in simHost.sim.players[general.player].move_history:
+            if (appliedMove is not None
+                    and appliedMove.source.x == 9 and appliedMove.source.y == 2
+                    and appliedMove.dest.x == 10 and appliedMove.dest.y == 2):
+                horribleScrounges.append(str(appliedMove))
+        self.assertEqual([], horribleScrounges, 'moving the 15a frontier tile sideways into a 1 is move-negative filler, not a valid scrounge')
+
+    def test_should_not_move_general_toward_incoming_eight(self) -> None:
+        """Leave the general in place against the turn-148 flank stack."""
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        # Reproduce the live misplay with a fixed shuffled map order, without leaking it to other tests.
+        self.addCleanup(random.setstate, random.getstate())
+        self.addCleanup(setattr, MapBase, 'DO_NOT_RANDOMIZE', MapBase.DO_NOT_RANDOMIZE)
+        random.seed(0)
+        MapBase.DO_NOT_RANDOMIZE = False
+        mapFile = 'GameContinuationEntries/should_not_move_general_toward_incoming_eight___zjFpixdyu---0--148.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_move_general_toward_incoming_eight___zjFpixdyu---0--148.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 148, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=148)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for turn 148
+        # simHost.queue_player_moves_str(general.player, '3,17->3,16')  # replay line for Human.exe
+        simHost.queue_player_moves_str(1, '3,15->2,15')  # replay moves: B1R2
+        # proof: either move uses a different army and leaves the general in place.
+        # simHost.queue_player_moves_str(general.player, '4,16->3,16')
+        # simHost.queue_player_moves_str(general.player, '7,6->7,5')
+        bot = self.get_debug_render_bot(simHost, general.player)
+        # The crossed source/destination pairs are nonadjacent, so only these two legal moves match.
+        simHost.set_move_assertions([
+            ([map.At(4, 16), map.At(7, 6)], [map.At(3, 16), map.At(7, 5)]),
+        ], player=general.player)
+
+        def assert_no_danger_path() -> None:
+            """Check turn 148, not the simulator's final state refresh."""
+            if simHost.sim.turn == 148:
+                dangerPaths = [line for line in bot.viewInfo.infoLines if line.startswith('DBG: DangerPath ')]
+                self.assertEqual([], dangerPaths, 'turn 148 should not flag a DangerPath from the incoming 8')
+
+        simHost.run_between_turns(assert_no_danger_path)
+        self.begin_capturing_logging()
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=1)
+        self.assertNoFriendliesKilled(map, general)

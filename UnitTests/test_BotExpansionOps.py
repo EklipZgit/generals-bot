@@ -1,13 +1,21 @@
+import typing
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from Algorithms import TileIslandBuilder
+from Army import Army
+from ArmyTracker import ArmyTracker
 from BoardAnalyzer import BoardAnalyzer
+from Behavior.ArmyInterceptionModels import MIN_BLOCK_RESERVE_ARMY, ThreatBlockInfo
+from Behavior.OffenseAnalyzer import OffensiveThreatOptionInfo
 from BehaviorAlgorithms.FlowExpansion import ArmyFlowExpanderV2
+from BehaviorAlgorithms.ExpansionPlanPersistence import advance_and_prune_cached_flow_options
+from Models import Move
 from Path import Path
+from PerformanceTimer import PerformanceTimer
 from Tests.TestBase import TestBase
-from base.client.map import MapBase
+from base.client.map import MapBase, Tile
 
 import BotModules.BotExpansionOps as BotExpansionOpsModule
 
@@ -118,18 +126,57 @@ class _InterceptPlan(_PlanOption):
     pass
 
 
+class _CachedMovePlan:
+    """Minimal mutable TilePlanInterface test double for cache advancement tests."""
+    __slots__ = ('moves', '_length', '_econ_value')
+
+    def __init__(self, moves: list[Move], econ_value: float = 4.0):
+        self.moves: list[Move] = list(moves)
+        self._length: int = len(self.moves)
+        self._econ_value: float = econ_value
+
+    @property
+    def length(self) -> int:
+        return self._length
+
+    @property
+    def econValue(self) -> float:
+        return self._econ_value
+
+    @property
+    def tileSet(self) -> set[Tile]:
+        tiles: set[Tile] = set()
+        for move in self.moves:
+            tiles.add(move.source)
+            tiles.add(move.dest)
+        return tiles
+
+    def get_first_move(self) -> Move | None:
+        return self.moves[0] if len(self.moves) > 0 else None
+
+    def pop_first_move(self) -> Move | None:
+        if len(self.moves) == 0:
+            return None
+        self._length -= 1
+        return self.moves.pop(0)
+
+
 class _FakeFlowExpander:
     instances = []
 
     def __init__(self, map, perf_timer):
         self.received_additional_options = None
         self.received_constrained_flow_paths = None
+        self.received_negative_tiles = None
+        self.received_offensive_micro_sources = None
         self.log_debug = False
         _FakeFlowExpander.instances.append(self)
 
     def get_expansion_options(self, **kwargs):
         self.received_additional_options = kwargs["additional_options"]
         self.received_constrained_flow_paths = kwargs["constrainedFlowPaths"]
+        self.received_negative_tiles = kwargs["negativeTiles"]
+        self.received_offensive_micro_sources = kwargs.get("offensive_micro_sources")
         return SimpleNamespace(
             flow_plans=[BotExpansionOpsUnitTests.flow_plan],
             expansion_options=[BotExpansionOpsUnitTests.flow_plan])
@@ -212,6 +259,7 @@ class BotExpansionOpsUnitTests(unittest.TestCase):
             teammate_general=None,
             intercept_plans={object(): SimpleNamespace(intercept_options={4: raw_intercept})},
             offense_evasion_options=[],
+            offense_micro_results={},
             largePlayerTiles=[],
             enemy_attack_path=None,
             enemy_expansion_plan=None,
@@ -338,6 +386,7 @@ class BotExpansionOpsUnitTests(unittest.TestCase):
             teammate_general=None,
             intercept_plans={},
             offense_evasion_options=[],
+            offense_micro_results={},
             largePlayerTiles=[],
             cityAnalyzer=SimpleNamespace(owned_contested_cities=set()),
             city_capture_plan_option=None,
@@ -481,6 +530,7 @@ class BotExpansionOpsUnitTests(unittest.TestCase):
             teammate_general=None,
             intercept_plans={},
             offense_evasion_options=[],
+            offense_micro_results={},
             largePlayerTiles=[],
             cityAnalyzer=SimpleNamespace(owned_contested_cities=set()),
             city_capture_plan_option=None,
@@ -627,6 +677,272 @@ class BotExpansionOpsUnitTests(unittest.TestCase):
         self.assertIsNone(plan.selected_option)
         self.assertFalse(plan.includes_intercept)
         self.assertEqual([delayed_intercept], plan.intercept_waiting)
+
+
+class OffensiveMicroDiscoveryTests(TestBase):
+    """Real-board smoke for BotExpansionOps._discover_offensive_micro.
+
+    A large friendly stack in enemy territory next to a recently-seen enemy stack
+    that could contest it produces cached OffenseEvasionResult entries even without
+    a quick-kill race; build_expansion_plan then offers the non-kill options to the
+    solver while reserving the source tiles from ordinary flow expansion.
+    """
+
+    # 9x5 board (5-char cells): our general (0,0), enemy general (8,0), a35 OM
+    # source (5,2), enemy stacks at (6,3) near / (5,3) adjacent / (8,4) unused,
+    # and a20 at (0,4) which is below BotProbeHunt.PROBE_MIN_ARMY.
+    _OM_CELLS = {
+        (0, 0): 'aG1', (8, 0): 'bG1',
+        (5, 2): 'a35',
+        (6, 3): 'b12', (5, 3): 'b12',
+        (0, 4): 'a20', (8, 4): 'b20',
+    }
+
+    def _load_om_map(self, turn: int = 10) -> typing.Tuple[MapBase, Tile, Tile]:
+        rows = [
+            ''.join(self._OM_CELLS.get((x, y), '').ljust(5) for x in range(9))
+            for y in range(5)
+        ]
+        raw = (
+            '|' + '    |' * 8 + '\n'
+            + '\n'.join(rows) + '\n'
+            + '|' + '    |' * 8 + '\n'
+            + f'turn={turn}\nplayer_index=0\nbot_target_player=1\n'
+        )
+        return self.load_map_and_generals_from_string(raw, turn=turn, player_index=0, fill_out_tiles=False)
+
+    def _om_bot(
+            self,
+            map: MapBase,
+            blocker_values: dict[Tile, int],
+            large_tiles: list[Tile],
+            last_seen_turn: int = 0,
+    ) -> tuple[SimpleNamespace, list[str]]:
+        general = map.generals[map.player_index]
+        board = BoardAnalyzer(map, general, None)
+        timer = PerformanceTimer()
+        timer.begin_move(map.turn)
+        tracker = ArmyTracker(map, timer, None)
+        for tile, value in blocker_values.items():
+            army = Army(tile)
+            army.value = value
+            army.last_seen_turn = last_seen_turn
+            tracker.armies[tile] = army
+        info_lines: list[str] = []
+        bot = SimpleNamespace(
+            _map=map,
+            armyTracker=tracker,
+            board_analysis=board,
+            opponent_tracker=SimpleNamespace(),
+            perf_timer=timer,
+            territories=SimpleNamespace(get_tile_territory=lambda tile: 1, territoryMap=None),
+            largePlayerTiles=large_tiles,
+            offense_micro_results={},
+            player=SimpleNamespace(index=map.player_index),
+            viewInfo=SimpleNamespace(
+                offense_analysis=None,
+                add_info_line=info_lines.append,
+                add_stats_line=lambda value: None))
+        return bot, info_lines
+
+    def test_discover_offensive_micro_generates_and_reuses_cached_result(self) -> None:
+        map, _, _ = self._load_om_map()
+        src = map.At(5, 2)
+        too_small = map.At(0, 4)
+        bot, _ = self._om_bot(map, {map.At(6, 3): 11}, [src, too_small])
+
+        with patch.object(BotExpansionOpsModule.BotStateQueries, 'get_ffa_unattackable_players', return_value=None):
+            BotExpansionOpsModule.BotExpansionOps._discover_offensive_micro(bot, set())
+            result = bot.offense_micro_results.get(src)
+            self.assertIsNotNone(result)
+            self.assertGreater(len(result.options), 0)
+            self.assertTrue(all(not option.is_kill_threat for option in result.options))
+            # a20 is below PROBE_MIN_ARMY and must never be analyzed.
+            self.assertNotIn(too_small, bot.offense_micro_results)
+
+            # Same-turn rebuild reuses the cached result object.
+            BotExpansionOpsModule.BotExpansionOps._discover_offensive_micro(bot, set())
+            self.assertIs(result, bot.offense_micro_results[src])
+
+    def test_discover_offensive_micro_caches_zero_option_result(self) -> None:
+        map, _, _ = self._load_om_map()
+        src = map.At(5, 2)
+        # An adjacent super-stack contests every tile the source could reach: the
+        # analysis still runs and caches, just with zero published options.
+        bot, _ = self._om_bot(map, {map.At(5, 3): 60}, [src])
+
+        with patch.object(BotExpansionOpsModule.BotStateQueries, 'get_ffa_unattackable_players', return_value=None):
+            BotExpansionOpsModule.BotExpansionOps._discover_offensive_micro(bot, set())
+            result = bot.offense_micro_results.get(src)
+            self.assertIsNotNone(result)
+            self.assertEqual(0, len(result.options))
+
+            BotExpansionOpsModule.BotExpansionOps._discover_offensive_micro(bot, set())
+            self.assertIs(result, bot.offense_micro_results[src])
+
+    def test_discover_offensive_micro_rejects_weak_and_stale_blockers(self) -> None:
+        # Weak: blocker value below the one-third / minimum-8 eligibility floor.
+        map, _, _ = self._load_om_map()
+        bot, _ = self._om_bot(map, {map.At(6, 3): 5}, [map.At(5, 2)])
+        with patch.object(BotExpansionOpsModule.BotStateQueries, 'get_ffa_unattackable_players', return_value=None):
+            BotExpansionOpsModule.BotExpansionOps._discover_offensive_micro(bot, set())
+        self.assertNotIn(map.At(5, 2), bot.offense_micro_results)
+
+        # Stale: invisible blocker last seen 6 turns ago (> OFFENSIVE_MICRO_FOG_AGE).
+        map, _, _ = self._load_om_map()
+        stale_tile = map.At(6, 3)
+        stale_tile.visible = False
+        bot, _ = self._om_bot(map, {stale_tile: 11}, [map.At(5, 2)], last_seen_turn=4)
+        with patch.object(BotExpansionOpsModule.BotStateQueries, 'get_ffa_unattackable_players', return_value=None):
+            BotExpansionOpsModule.BotExpansionOps._discover_offensive_micro(bot, set())
+        self.assertNotIn(map.At(5, 2), bot.offense_micro_results)
+
+        # Fresh fog: same invisibility but seen 5 turns ago still counts.
+        map, _, _ = self._load_om_map()
+        fresh_tile = map.At(6, 3)
+        fresh_tile.visible = False
+        bot, _ = self._om_bot(map, {fresh_tile: 11}, [map.At(5, 2)], last_seen_turn=5)
+        with patch.object(BotExpansionOpsModule.BotStateQueries, 'get_ffa_unattackable_players', return_value=None):
+            BotExpansionOpsModule.BotExpansionOps._discover_offensive_micro(bot, set())
+        result = bot.offense_micro_results.get(map.At(5, 2))
+        self.assertIsNotNone(result)
+        self.assertGreater(len(result.options), 0)
+
+    def test_build_expansion_plan_reserves_om_source_and_offers_options(self) -> None:
+        _FakeFlowExpander.instances.clear()
+        map, _, _ = self._load_om_map()
+        src = map.At(5, 2)
+        general = map.generals[map.player_index]
+        board = BoardAnalyzer(map, general, None)
+        timer = PerformanceTimer()
+        timer.begin_move(map.turn)
+        tracker = ArmyTracker(map, timer, None)
+        blocker = Army(map.At(6, 3))
+        blocker.value = 11
+        tracker.armies[map.At(6, 3)] = blocker
+        info_lines: list[str] = []
+        flow_plan = _PlanOption('om_flow', 8.8)
+        captured_negative_tiles: list[set] = []
+
+        def get_round_plan_with_expansion(mapArg: MapBase, **kwargs) -> BotExpansionOpsModule.ExpandUtils.RoundPlan:
+            captured_negative_tiles.append(kwargs['negativeTiles'])
+            return BotExpansionOpsModule.ExpandUtils.RoundPlan(
+                0, 0, flow_plan, [flow_plan], mapArg.turn)
+
+        bot = SimpleNamespace(
+            territories=SimpleNamespace(territoryMap=None, get_tile_territory=lambda tile: 1),
+            general=SimpleNamespace(movable=[], army=1, lastMovedTurn=0, delta=SimpleNamespace(toTile=None)),
+            _map=map,
+            armyTracker=tracker,
+            board_analysis=board,
+            opponent_tracker=SimpleNamespace(did_player_already_attack_this_round=lambda player: False),
+            timings=SimpleNamespace(cycleTurns=50, launchTiming=30, get_turn_in_cycle=lambda turn: turn % 50),
+            city_expand_plan=None,
+            perf_timer=timer,
+            teammate_general=None,
+            intercept_plans={},
+            offense_evasion_options=[],
+            offense_micro_results={},
+            largePlayerTiles=[src],
+            enemy_attack_path=None,
+            likely_kill_push=False,
+            is_all_in_losing=False,
+            is_all_in_army_advantage=False,
+            all_in_city_behind=False,
+            _is_ffa_situation=False,
+            cityAnalyzer=SimpleNamespace(owned_contested_cities=set()),
+            city_capture_plan_option=None,
+            contest_city_plan_option=None,
+            quick_kill_city_plan_option=None,
+            blocking_tile_info={},
+            expansion_use_iterative_flow=True,
+            curPath=None,
+            lastTargetAttackTurn=0,
+            flow_expander=None,
+            expansion_use_legacy=False,
+            targetPlayerExpectedGeneralLocation=None,
+            expansion_allow_leaf_moves=False,
+            captureLeafMoves=[],
+            leafMoves=[],
+            tileIslandBuilder=SimpleNamespace(all_tile_islands=[], tile_islands_by_player={0: []}, tile_islands_by_team_id={1: []}),
+            player=SimpleNamespace(index=0),
+            targetPlayer=1,
+            target_player_gather_path=None,
+            shortest_path_to_target_player=None,
+            enemy_expansion_plan=None,
+            expansion_use_leaf_moves_first=False,
+            viewInfo=SimpleNamespace(
+                add_stats_line=lambda value: None,
+                add_info_line=info_lines.append,
+                add_targeted_tile=lambda *args, **kwargs: None,
+                add_targeted_tiles_with_legend=lambda *args, **kwargs: None),
+            expansion_single_iteration_time_cap=0.03,
+            expansion_force_no_global_visited=True,
+            expansion_force_global_visited_stage_1=False,
+            expansion_allow_gather_plan_extension=False,
+            expansion_always_include_non_terminating_leafmoves_in_iteration=False,
+            expansion_length_weight_offset=-0.3,
+            expansion_use_cutoff=True,
+            expansion_small_tile_time_ratio=1.0,
+            last_flow_expander=None,
+            last_flow_opt_collection=None,
+            contested_city_recapture_plan_options=[],
+            persisted_expansion_options=[],
+            win_condition_analyzer=SimpleNamespace(recapture_lines=[]),
+            info=lambda value: None)
+
+        with patch.object(BotExpansionOpsModule.BotStateQueries, 'get_ffa_unattackable_players', return_value=None), \
+                patch.object(BotExpansionOpsModule, 'ArmyFlowExpanderV2', _FakeFlowExpander), \
+                patch.object(BotExpansionOpsModule.BotExpansionOps, 'get_expansion_weight_matrix', return_value=SimpleNamespace(raw=[0.0] * 64)), \
+                patch.object(BotExpansionOpsModule, 'get_tile_army_mapmatrix', return_value=SimpleNamespace(raw=[0] * 64)), \
+                patch.object(BotExpansionOpsModule.BotTimings, 'get_remaining_move_time', return_value=1.0), \
+                patch.object(BotExpansionOpsModule.ExpandUtils, 'get_round_plan_with_expansion', side_effect=get_round_plan_with_expansion), \
+                patch.object(BotExpansionOpsModule.BotExpansionOps, '_should_use_iterative_negative_expand', return_value=False):
+            plan = BotExpansionOpsModule.BotExpansionOps.build_expansion_plan(
+                bot,
+                timeLimit=0.1,
+                expansionNegatives=set(),
+                pathColor=(50, 30, 255))
+
+        # Discovery cached the source with live non-kill options.
+        result = bot.offense_micro_results.get(src)
+        self.assertIsNotNone(result)
+        self.assertGreater(len(result.options), 0)
+        # The densest variant per source emits the opt OM viewer line.
+        self.assertTrue(any(line.startswith('opt OM ') for line in info_lines), info_lines)
+        # Flow expansion received the source as a dedicated hard reservation,
+        # separate from the caller-owned negative set.
+        expander = _FakeFlowExpander.instances[0]
+        self.assertEqual(frozenset({src}), expander.received_offensive_micro_sources)
+        self.assertNotIn(src, expander.received_negative_tiles)
+        # The legacy round-plan negatives carry the OM source too.
+        self.assertEqual(1, len(captured_negative_tiles))
+        self.assertIn(src, captured_negative_tiles[0])
+        # OM options reached the solver pool as non-kill externals.
+        om_in_pool = [
+            option for option in expander.received_additional_options
+            if isinstance(option, OffensiveThreatOptionInfo) and not option.is_kill_threat]
+        self.assertTrue(om_in_pool)
+        self.assertTrue(all(src in option.tileSet for option in om_in_pool))
+        # Generic OM options never trigger the packed-evasion promotion.
+        self.assertIs(flow_plan, plan.selected_option)
+
+    def test_flow_expander_treats_om_source_as_hard_negative(self) -> None:
+        map, _, _ = self._load_om_map()
+        src = map.At(5, 2)
+        expander = ArmyFlowExpanderV2(map, PerformanceTimer())
+        expander.negative_tiles = {src}
+        expander.offensive_micro_sources = frozenset({src})
+        # A sub-threshold ThreatBlockInfo would normally free the tile for FE;
+        # the OM reservation must override it.
+        expander.threat_blocking_tiles = {
+            src: ThreatBlockInfo(src, amount_needed_to_block=MIN_BLOCK_RESERVE_ARMY - 1)}
+        self.assertTrue(expander._is_hard_negative_tile(src))
+        expander.offensive_micro_sources = frozenset()
+        self.assertFalse(expander._is_hard_negative_tile(src))
+        expander.reset_for_turn(map, PerformanceTimer())
+        self.assertEqual(frozenset(), expander.offensive_micro_sources)
+        self.assertIsNone(expander.negative_tiles)
 
 
 class BotExpansionOpsDefensiveFlowPathTests(TestBase):
@@ -900,6 +1216,75 @@ player_index=1
         # unrelated islands are unconstrained in both directions
         self.assertIn((-off_corridor_friendly_island, enemy_near_island), arcs)
         self.assertIn((-enemy_near_island, off_corridor_friendly_island), arcs)
+
+
+class ExpansionPlanPersistenceUnitTests(unittest.TestCase):
+    def test_cached_flow_options_pop_matching_first_move_and_prune_updated_overlaps(self):
+        """The executed option advances one hop; other options touching those updated tiles die."""
+        source = Tile(0, 0, tileIndex=0)
+        middle = Tile(1, 0, tileIndex=1)
+        end = Tile(2, 0, tileIndex=2)
+        otherSource = Tile(3, 0, tileIndex=3)
+        otherDest = Tile(4, 0, tileIndex=4)
+        unrelatedSource = Tile(5, 0, tileIndex=5)
+        unrelatedDest = Tile(6, 0, tileIndex=6)
+
+        executedMove = Move(source, middle)
+        continuing = _CachedMovePlan([executedMove, Move(middle, end)])
+        overlapping = _CachedMovePlan([Move(otherSource, middle), Move(middle, otherDest)])
+        unrelated = _CachedMovePlan([Move(unrelatedSource, unrelatedDest)])
+        options = [continuing, overlapping, unrelated]
+
+        advance_and_prune_cached_flow_options(options, {source, middle}, executedMove)
+
+        self.assertEqual([continuing, unrelated], options)
+        self.assertEqual(1, continuing.length)
+        nextMove = continuing.get_first_move()
+        self.assertIsNotNone(nextMove)
+        self.assertEqual((middle, end), (nextMove.source, nextMove.dest))
+
+    def test_cached_flow_options_prune_updated_tile_when_first_move_was_not_executed(self):
+        """A tile update invalidates a non-executed option even when another plan caused the update."""
+        source = Tile(0, 1, tileIndex=10)
+        middle = Tile(1, 1, tileIndex=11)
+        otherSource = Tile(2, 1, tileIndex=12)
+        otherDest = Tile(3, 1, tileIndex=13)
+
+        staleMove = Move(source, middle)
+        stale = _CachedMovePlan([staleMove, Move(middle, otherDest)])
+        executedElsewhere = Move(Tile(4, 1, tileIndex=14), Tile(5, 1, tileIndex=15))
+        options = [stale]
+
+        advance_and_prune_cached_flow_options(options, {middle}, executedElsewhere)
+
+        self.assertEqual([], options)
+
+    def test_cached_flow_options_do_not_advance_on_same_coords_with_wrong_half_flag(self):
+        """A same-coordinate move with opposite half-ness is a different move and cannot consume the plan hop."""
+        source = Tile(0, 2, tileIndex=20)
+        dest = Tile(1, 2, tileIndex=21)
+        planned = _CachedMovePlan([Move(source, dest, move_half=True), Move(dest, Tile(2, 2, tileIndex=22))])
+        wrongExecution = Move(source, dest, move_half=False)
+        options = [planned]
+
+        advance_and_prune_cached_flow_options(options, {source, dest}, wrongExecution)
+
+        self.assertEqual([], options)
+
+    def test_cached_flow_options_do_not_pop_when_submitted_move_was_dropped(self):
+        """A dropped move leaves no board delta; the plan must survive unpopped rather than skip its first hop."""
+        source = Tile(0, 3, tileIndex=30)
+        middle = Tile(1, 3, tileIndex=31)
+        end = Tile(2, 3, tileIndex=32)
+        firstMove = Move(source, middle)
+        planned = _CachedMovePlan([firstMove, Move(middle, end)])
+        options = [planned]
+
+        advance_and_prune_cached_flow_options(options, set(), firstMove)
+
+        self.assertEqual([planned], options)
+        self.assertEqual(2, planned.length)
+        self.assertIs(firstMove, planned.get_first_move())
 
 
 if __name__ == '__main__':

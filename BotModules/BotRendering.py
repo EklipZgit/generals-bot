@@ -1,5 +1,5 @@
 from __future__ import annotations
-from BehaviorAlgorithms.ExpansionPlanPersistence import serialize_persisted_options
+from BehaviorAlgorithms.ExpansionPlanPersistence import extract_persisted_option, serialize_persisted_options
 
 import typing
 
@@ -813,13 +813,38 @@ class BotRendering:
         data.append(f'bot_finishing_exploration={bot.finishing_exploration}')
         if bot.targetingArmy:
             data.append(f'bot_targeting_army={bot.targetingArmy.tile.x},{bot.targetingArmy.tile.y}')
-        data.append(f'bot_cur_path={str(bot.curPath)}')
+        # A segmented flow plan committed to curPath cannot be represented by the
+        # legacy Path string (which loses independent segment heads and half flags),
+        # so it round-trips as a persisted-option record plus priority/delay/turn
+        # metadata that BotSerialization restores via restore_segmented_option.
+        # Unsegmented paths keep the legacy bot_cur_path serialization unchanged.
+        if bot.curPath is not None and bot.curPath.flow_paths:
+            _cur_flow_rec = extract_persisted_option(bot.curPath, bot._map.turn)
+            if _cur_flow_rec is not None:
+                data.append(f'bot_cur_flow_path={serialize_persisted_options([_cur_flow_rec])}')
+                data.append(f'bot_cur_flow_path_prio={bot.curPathPrio}')
+                data.append(f'bot_cur_flow_path_delay={bot.curPath.requiredDelay}')
+                data.append(f'bot_cur_flow_path_turn={bot._map.turn}')
+        else:
+            data.append(f'bot_cur_path={str(bot.curPath)}')
+        # Tests/test_AllIn.py::AllInTests.test_should_continue_committed_kill_attack_instead_of_slow_gather
+        # Resume an accepted QK under its original defense budget, not as a fresh attack.
+        if bot.committed_quick_kill is not None:
+            data.append(f'bot_committed_quick_kill={bot.committed_quick_kill}')
+            data.append(f'bot_committed_quick_kill_cutoff={bot.committed_quick_kill_cutoff}')
         if bot.last_move is not None:
             data.append(f'bot_last_move={BotSerialization.convert_move_to_string(bot.last_move)}')
         # UnitTests/test_GatherLeafMoveTracking.py::test_last_leaf_gather_move_survives_txtmap_round_trip:
         # branch continuation is behavior-affecting cross-turn state, so it must round-trip through txtmap.
         if bot.last_leaf_gather_move is not None:
             data.append(f'bot_last_leaf_gather_move={BotSerialization.convert_move_to_string(bot.last_leaf_gather_move)}')
+        # Tests/test_Gather.py::GatherTests.test_should_not_late_gather_through_drained_1s:
+        # the round-frozen leaf snapshot is decision-relevant cross-turn state (it drives
+        # gather penalties), so it must round-trip through txtmap like every other input.
+        if bot.round_capture_leaf_moves is not None:
+            data.append('bot_round_capture_leaf_moves='
+                        + ';'.join(BotSerialization.convert_move_to_string(mv) for mv in bot.round_capture_leaf_moves))
+            data.append(f'bot_round_capture_leaf_moves_round={bot.round_capture_leaf_moves_round}')
         # Tests/test_AllIn.py resume support: persist the committed stealth/WRP route so a txtmap
         # dumped mid-all-in reloads into the same committed state (restored by
         # BotStealthAllIn.load_committed_route_from_resume_data). str(Path) only contains the
@@ -899,6 +924,11 @@ class BotRendering:
             data.append(f'{char}CityGainedTurn={player.cityGainedTurn}')
             data.append(f'{char}CityLostTurn={player.cityLostTurn}')
             data.append(f'{char}LastSeenMoveTurn={player.last_seen_move_turn}')
+            # Tests/test_Expansion.py::ExpansionTests.test_should_not_waste_expansion_move_into_enemy_imminent_capture:
+            # enemy movement direction on the resume turn is required to distinguish a nonsense reversal
+            # from the enemy's forward expansion after a txtmap continuation.
+            if player.last_move is not None:
+                data.append(f'{char}LastMove={TextMapLoader.dump_player_last_move(player.last_move)}')
             data.append(f'{char}Emergences={BotSerialization.convert_float_map_matrix_to_string(bot, bot.armyTracker.emergenceLocationMap[player.index])}')
             # UnitTests/test_SpawnFairness.py::SpawnFairnessTests.test_serialization_round_trip_and_missing_matrix_rebuild - persist negative weights so resumed games retain hard eliminations.
             data.append(f'{char}SpawnFairness={BotSerialization.convert_float_map_matrix_to_string(bot, bot.armyTracker.spawn_fairness_weights_by_player[player.index])}')
@@ -960,6 +990,22 @@ class BotRendering:
         data.append(f'DefensiveSpanningTree={BotSerialization.convert_tile_set_to_string(bot, bot.defensive_spanning_tree)}')
         data.append(f'FriendlyCitySpanningTree={BotSerialization.convert_tile_set_to_string(bot, bot.friendly_city_spanning_tree)}')
         data.append(f'PersistedExpOpts={serialize_persisted_options(bot.persisted_expansion_options)}')
+        # Scoped prior-move metadata for segmented persisted flow options.  A fresh
+        # History on resume is empty, but next turn's reinjection
+        # (advance_and_revalue_options) and the init_turn runtime-cache advance both
+        # classify the actually-submitted move via history.move_history[turn-1].  Carry
+        # just that one prior board turn's submitted move(s), keyed by turn, and only
+        # when a segmented option exists to consume it - the global history is never
+        # dumped.  BotSerialization.load_resume_data rehydrates the entry only when its
+        # turn equals the loaded board's turn-1, so a mismatched/absent key is ignored.
+        prior_turn = bot._map.turn - 1
+        if (any(opt.segment_starts for opt in bot.persisted_expansion_options)
+                and prior_turn in bot.history.move_history
+                and len(bot.history.move_history[prior_turn]) > 0):
+            data.append(
+                f'bot_flow_prior_move={prior_turn}:'
+                + ';'.join(BotSerialization.convert_move_to_string(mv)
+                           for mv in bot.history.move_history[prior_turn]))
         data.extend(bot.win_condition_analyzer.dump_city_contestation_history())
         data.extend(bot.win_condition_analyzer.dump_recapture_lines())
         # Serialize lastMovedTurn as tile_index:turn pairs

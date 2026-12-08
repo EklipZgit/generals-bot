@@ -1559,6 +1559,11 @@ class BotDefense:
         reservedTiles.update(bot.block_split_outbound_tiles)
         reservedTiles.update(bot.block_split_outbound_trail)
         reservedTiles.update(bot.blocking_tile_info.keys())
+        enemyTarget = bot.targetPlayerExpectedGeneralLocation
+        enemyDistMatrix = None
+        if enemyTarget is not None:
+            enemyDistMatrix = bot._map.distance_mapper.get_tile_dist_matrix(enemyTarget)
+        rejectedBackwardScrounges: typing.List[str] = []
         for tile in sorted(bot.player.tiles, key=lambda t: -t.army):
             # city/general garrisons are strategic anchors, not turn-filler - the
             # city-safety machinery owns hold/evacuate decisions (it was mid-evaluation
@@ -1567,13 +1572,32 @@ class BotDefense:
             # silently overrules that judgment.
             if tile.army <= 1 or tile in reservedTiles or tile.isCity or tile.isGeneral:
                 continue
+            # Tests/test_Defense.py::DefenseTests.test_should_not_scrounge_horrible_block_split_move
+            # Friendly-to-friendly filler is not inherently useful. HmZ2Z-2sx t573 moved the
+            # 15-army frontier tile 9,2 sideways/back into the 1 at 10,2 purely because it was
+            # the first friendly movable tile, abandoning three neutral capture outlets and
+            # stripping the attack corridor. A scrounge may consolidate only when that friendly
+            # destination is geometric forward progress toward the target enemy; otherwise the
+            # reservation-release fallback is less harmful than manufacturing move-negative work.
+            sourceEnemyDist = 1000000
+            if enemyDistMatrix is not None:
+                sourceEnemyDist = enemyDistMatrix.raw[tile.tile_index]
             friendlyDest: Tile | None = None
+            friendlyDestDist = 1000000
+            rejectedFriendlyDest: Tile | None = None
             for dest in tile.movable:
                 if dest.isObstacle or dest.isMountain or dest in reservedTiles:
                     continue
                 if dest.player == bot.general.player:
-                    if friendlyDest is None:
-                        friendlyDest = dest
+                    if enemyDistMatrix is not None:
+                        destEnemyDist = enemyDistMatrix.raw[dest.tile_index]
+                        if destEnemyDist < sourceEnemyDist and destEnemyDist < friendlyDestDist:
+                            friendlyDest = dest
+                            friendlyDestDist = destEnemyDist
+                        elif rejectedFriendlyDest is None:
+                            rejectedFriendlyDest = dest
+                    elif rejectedFriendlyDest is None:
+                        rejectedFriendlyDest = dest
                     continue
                 if dest.army < tile.army - 1:
                     scroungeMove = Move(tile, dest)
@@ -1595,6 +1619,13 @@ class BotDefense:
                         f'BLOCK-SPLIT suppressed {str(move)} ({reason}) -> scrounging {str(scroungeMove)} '
                         f'so the turn is not wasted holding the reservation')
                     return scroungeMove
+            elif rejectedFriendlyDest is not None:
+                rejectedBackwardScrounges.append(str(Move(tile, rejectedFriendlyDest)))
+        if len(rejectedBackwardScrounges) > 0:
+            examples = ', '.join(rejectedBackwardScrounges[:3])
+            bot.viewInfo.add_info_line(
+                f'BLOCK-SPLIT scrounge rejected {len(rejectedBackwardScrounges)} backward friendly filler hop(s) '
+                f'({examples}) - no forward progress toward enemy target')
         bot.block_split_garrison_sources.discard(move.source)
         bot.block_split_garrison_last_turn.pop(move.source, None)
         bot.block_split_outbound_tiles.discard(move.source)

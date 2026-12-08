@@ -347,6 +347,10 @@ pays nothing.
   when visible to the enemy - or even when merely out of position relative to
   the flank threat. Visibility plus positional irrelevance is the liability,
   not the territory.
+- **One tracked stack cannot race and defend at the same time.** When pricing
+  a quick-kill race, subtract recently tracked fog stacks from the unlocated
+  home-defense budget and test their concrete interception reach separately.
+  Moving out of sight does not create an extra army guarding the general.
 
 ## Flow analysis model (FlowAnalyzer)
 

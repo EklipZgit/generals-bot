@@ -167,6 +167,15 @@ class GamePlayer(object):
             if rawPlayer.last_seen_move_turn > 0:
                 player.last_seen_move_turn = rawPlayer.last_seen_move_turn
 
+            # Tests/test_Expansion.py::ExpansionTests.test_should_not_waste_expansion_move_into_enemy_imminent_capture:
+            # playerMapVision is copied tile-by-tile into the bot map; rebind the exact inferred move
+            # to the vision map's tiles or continuation tests lose the enemy movement direction.
+            if rawPlayer.last_move is not None:
+                rawSource, rawDest, rawMoveHalf = rawPlayer.last_move
+                source = self.map.GetTile(rawSource.x, rawSource.y) if rawSource is not None else None
+                dest = self.map.GetTile(rawDest.x, rawDest.y) if rawDest is not None else None
+                player.last_move = (source, dest, rawMoveHalf)
+
             # BotGeneralSafety: propagate the fresh-reveal timestamp alongside
             # knowsKingLocation so resumed fogged maps keep episode triggers.
             if rawPlayer.king_location_revealed_turn >= 0:

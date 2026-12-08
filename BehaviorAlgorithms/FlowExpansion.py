@@ -3,7 +3,7 @@ from __future__ import annotations
 import typing
 import heapq
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as _dc_replace
 
 import logbook
 
@@ -29,6 +29,28 @@ from BehaviorAlgorithms.Flow.FlowGraphModels import FlowGraphMethod, IslandFlowN
 from BehaviorAlgorithms.Flow.NetworkXFlowDirectionFinder import NetworkXFlowDirectionFinder
 from BehaviorAlgorithms.Flow.PyMaxFlowDirectionFinder import PyMaxFlowDirectionFinder
 from BehaviorAlgorithms.Flow.OrToolsFlowDirectionFinder import OrToolsFlowDirectionFinder
+from BehaviorAlgorithms.FlowExpansionGatherCapturePlanConverter import (
+    FlowExpansionBorderSplit,
+    _orphan_baseline,
+    _orphan_cost,
+    _window_island_ids,
+    flow_expansion_fog_allowance,
+    find_flow_expansion_border_splits,
+    find_flow_expansion_spines,
+)
+from BehaviorAlgorithms.FlowExpansionCaptureOptimizer import (
+    FlowExpansionCapturePlan,
+    FlowExpansionCaptureRoute,
+    optimize_flow_expansion_capture,
+    project_flow_expansion_moves_strict,
+)
+from BehaviorAlgorithms.FlowExpansionGatherOptimizer import (
+    FlowExpansionGatherSchedule,
+    order_flow_expansion_gathers,
+    prune_flow_expansion_gathers,
+)
+from Models.GatherTreeNode import GatherTreeNode
+from Models import Move
 from BehaviorAlgorithms.IterativeExpansion import ArmyFlowExpanderLastRun, FlowExpansionPlanOptionCollection, ITERATIVE_EXPANSION_EN_CAP_VAL
 from BehaviorAlgorithms.LaunchPlanOption import LaunchPlanOption
 from Interfaces import MapMatrixInterface, TilePlanInterface
@@ -307,6 +329,25 @@ def get_tile_army_mapmatrix(map: MapBase) -> MapMatrix:
     return matrix
 
 
+def _contiguous_move_runs(moves: typing.Iterable[Move]) -> tuple[tuple[Move, ...], ...]:
+    """Split a flat move list into actual contiguous runs.
+
+    A run continues only while each move's source is the previous move's dest
+    tile; any jump to a non-consecutive tile starts a new run, so genuinely
+    disjoint gather/capture threads are never falsely joined into one segment.
+    """
+    runs: list[list[Move]] = []
+    cur: list[Move] = []
+    for m in moves:
+        if cur and m.source.tile_index != cur[-1].dest.tile_index:
+            runs.append(cur)
+            cur = []
+        cur.append(m)
+    if cur:
+        runs.append(cur)
+    return tuple(tuple(r) for r in runs)
+
+
 class ArmyFlowExpanderV2:
     """
     V2 flow expansion implementation that eventually replaces ArmyFlowExpander.
@@ -361,6 +402,8 @@ class ArmyFlowExpanderV2:
         self.army_override_matrix: MapMatrixInterface[int] | None = None
         """If set, per-tile army amounts read from this matrix instead of tile.army during lookup table generation."""
         self.negative_tiles: TileSet | None = None
+        self.offensive_micro_sources: frozenset[Tile] = frozenset()
+        """Large friendly stacks reserved for same-turn offensive-micro options; always hard negatives."""
         self.threat_blocking_tiles: typing.Dict[Tile, ThreatBlockInfo] | None = None
         self.constrained_flow_paths: list[Path] | None = None
         self.enemy_attack_path_tiles: set[Tile] | None = None
@@ -401,6 +444,7 @@ class ArmyFlowExpanderV2:
         self.bonus_capture_point_matrix = None
         self.army_override_matrix = None
         self.negative_tiles = None
+        self.offensive_micro_sources = frozenset()
         self.threat_blocking_tiles = None
         self.constrained_flow_paths = None
         self.enemy_attack_path_tiles = None
@@ -470,6 +514,7 @@ class ArmyFlowExpanderV2:
             threatBlockingTiles: typing.Dict[Tile, ThreatBlockInfo] | None = None,
             constrainedFlowPaths: list[Path] | None = None,
             enemyAttackPathTiles: set[Tile] | None = None,
+            offensive_micro_sources: frozenset[Tile] = frozenset(),
     ) -> FlowExpansionPlanOptionCollection:
         """
         Main entry point - returns expansion options compatible with existing interface.
@@ -514,6 +559,9 @@ class ArmyFlowExpanderV2:
                 self._ortools_finder._nx_finder.use_backpressure_from_enemy_general = self.use_backpressure_from_enemy_general
                 self._ortools_finder._nx_finder.intergeneral_analysis = islands.intergeneral_analysis
         self.bonus_capture_point_matrix = bonusCapturePointMatrix
+        self.offensive_micro_sources = offensive_micro_sources
+        if offensive_micro_sources:
+            negativeTiles = set(negativeTiles or ()) | offensive_micro_sources
         self.negative_tiles = negativeTiles
         self.threat_blocking_tiles = threatBlockingTiles
         self.constrained_flow_paths = constrainedFlowPaths
@@ -558,6 +606,7 @@ class ArmyFlowExpanderV2:
                     targetTeam=self.target_team,
                     bonusMatrix=bonusCapturePointMatrix,
                     armyOverrideMatrix=self.army_override_matrix,
+                    direct_capture_turns=turns if 2 <= turns <= 4 else 0,
                 )
                 additional_options.extend(addlPaths)
 
@@ -1830,6 +1879,10 @@ class ArmyFlowExpanderV2:
         return self._is_blocking_tile_reserved_from_expansion(tile)
 
     def _is_blocking_tile_reserved_from_expansion(self, tile: Tile) -> bool:
+        # Offensive-micro sources are hard reservations: a soft ThreatBlockInfo
+        # below MIN_BLOCK_RESERVE_ARMY must not free the stack for ordinary FE.
+        if tile in self.offensive_micro_sources:
+            return True
         # Tests/test_ArmyInterception.py::test_should_delay_a_move_to_guarantee_intercept
         # (live 1DYwJ6vgp t337): a tile pinned by blocking_tile_info with a real
         # reserve cannot be an expansion source - a blocking tile moved whole off
@@ -3770,6 +3823,618 @@ class ArmyFlowExpanderV2:
         # TODO: Implement local post-optimization
         return baseline_solution
 
+    # Tests/test_FlowExpansion.py::FlowExpansionTests.test_should_gather_into_choke_without_friendly_detour
+    # + Tests/test_FlowExpansionGatherCapturePlanConverter.py:
+    # sanity-check that a materialized routed plan can pay every known capture
+    # along its move list. Owned-city defenders are projected to grow by one
+    # every two elapsed turns and undiscovered predicted cities keep their
+    # contest reserve as a buffer; only captures inside the terminal all-fog
+    # suffix (matching the converter fog allowance tiers) may stay speculative.
+    def _routed_plan_is_affordable(self, plan: TilePlanInterface, asPlayer: int,
+                                   target_path: tuple[Tile, ...]) -> bool:
+        """Return False when the plan's own move order cannot fund a known capture.
+
+        Fog tolerance comes only from flow_expansion_fog_allowance(target_path):
+        an ordinary invisible capture inside that approved suffix may borrow a
+        bounded cumulative deficit (post-capture army modeled as exactly 1),
+        while visible tiles, intermediate fog captures, predicted cities, and
+        zero-army owned moves are never tolerated.
+        """
+        moves = plan.get_move_list()
+
+        def is_friendly_tile(t: Tile) -> bool:
+            return t.player == asPlayer or (t.player >= 0 and self.map.team_ids_by_player_index[t.player] == self.team)
+
+        allowance = flow_expansion_fog_allowance(target_path)
+        fog_tiles = set(target_path[-(2 if allowance == 1 else 5):]) if allowance else set()
+        remaining_allowance = allowance
+
+        sim_army: dict[int, int] = {t.tile_index: self._get_tile_army(t) for t in plan.tileList}
+        for idx, move in enumerate(moves):
+            src = move.source
+            dst = move.dest
+            avail = sim_army.get(src.tile_index, 0)
+            sent = max(0, (avail - 1) // 2 if move.move_half else avail - 1)
+            if is_friendly_tile(dst):
+                # A 1-army conduit leaf legitimately sends 0; it contributes
+                # nothing but must not fail the plan — only captures are
+                # affordability-gated.
+                if sent > 0:
+                    sim_army[dst.tile_index] = sent + sim_army.get(dst.tile_index, 0)
+            else:
+                defender = sim_army.get(dst.tile_index, self._get_tile_army(dst))
+                if dst.isCity and dst.player >= 0:
+                    defender += (idx + 1) // 2
+                    if is_undiscovered_predicted_city(dst):
+                        defender += get_predicted_city_army_reserve(dst)
+                if sent <= defender:
+                    # Only an ordinary invisible capture inside the approved
+                    # terminal fog suffix may borrow bounded allowance; visible
+                    # tiles, predicted cities, and anything else are rejected.
+                    if (dst in fog_tiles and not dst.visible
+                            and not is_undiscovered_predicted_city(dst)
+                            and remaining_allowance > 0):
+                        deficit = defender + 1 - sent
+                        if deficit <= remaining_allowance:
+                            remaining_allowance -= deficit
+                            sim_army[dst.tile_index] = 1
+                            sim_army[src.tile_index] = avail - sent
+                            continue
+                    return False
+                sim_army[dst.tile_index] = sent - defender
+            sim_army[src.tile_index] = avail - sent
+        return True
+
+    def _prune_routed_gather_schedule(
+            self,
+            plan: FlowExpansionCapturePlan,
+            route: FlowExpansionCaptureRoute,
+            asPlayer: int,
+            base_plan: Gather.GatherCapturePlan,
+            splits: list[FlowExpansionBorderSplit],
+            main_budget: int,
+            capture_tiles: set,
+            expected_overkill: int,
+            disjoint_targets: set,
+    ) -> FlowExpansionCapturePlan:
+        """Drop gather segments that only fed unreachable planned targets.
+
+        Rebuilds the routed schedule (carrying the gather-path marking so only
+        real donor chains are eligible), runs the bottom-up prune, then
+        rebuilds the route keeping only retained-move signatures in
+        capture_paths and re-stamps projected send sizes through the strict
+        projection.  Any strict-projection failure keeps the unpruned legal
+        plan rather than emitting an unfunded schedule; fog is never speculated
+        into the prune budget.
+        """
+        army_at = self._get_tile_army
+        gather_sched = FlowExpansionGatherSchedule(
+            route.paths, route.ordered_moves, route.gather_indices)
+        covered = {m.dest for m in route.ordered_moves} | set(disjoint_targets)
+        missing_army = sum(army_at(t) + 1 for t in capture_tiles - covered)
+        splits_overkill = sum(s.overkill for s in splits)
+        allowance = max(0, expected_overkill + missing_army
+                        - splits_overkill - route.overkill)
+
+        # Strict projection with no branch-endpoint relaxation: legality is
+        # the only gate a prune must satisfy, so side_ends stays empty.
+        side_ends: set[Tile] = set()
+
+        def is_affordable(candidate_moves: tuple) -> bool:
+            return project_flow_expansion_moves_strict(
+                list(candidate_moves), asPlayer, self.map, army_at,
+                main_budget, side_ends) is not None
+
+        pruned = prune_flow_expansion_gathers(
+            gather_sched, asPlayer, missing_army, allowance, army_at,
+            is_affordable)
+        if len(pruned.moves) == len(gather_sched.moves):
+            return plan
+
+        retained = {(m.source.tile_index, m.dest.tile_index, m.move_half)
+                    for m in pruned.moves}
+        new_capture_paths = tuple(
+            seg for seg in (
+                tuple(m for m in path
+                      if (m.source.tile_index, m.dest.tile_index,
+                          m.move_half) in retained)
+                for path in route.capture_paths)
+            if seg)
+        new_route = _dc_replace(
+            route, capture_paths=new_capture_paths,
+            ordered_moves=pruned.moves, paths=pruned.paths,
+            gather_indices=None)
+        # Stamp projected send sizes on the retained moves; if the strict
+        # route cannot model the reduced (possibly fog-affected) schedule,
+        # preserve the legal unpruned fallback instead of pruning.
+        if project_flow_expansion_moves_strict(
+                list(pruned.moves), asPlayer, self.map, army_at,
+                main_budget, side_ends) is None:
+            return plan
+        return FlowExpansionCapturePlan(base_plan, new_route)
+
+    def _explicit_disjoint_split_plan(
+            self,
+            split: FlowExpansionBorderSplit,
+            base_plan: Gather.GatherCapturePlan,
+            asPlayer: int,
+            can_enter: typing.Callable[[Tile, Tile], bool],
+            budget: int,
+    ) -> FlowExpansionCapturePlan | None:
+        """Wrap a disjoint split plan in an explicit segmented schedule.
+
+        Routes the split's chain geometry through the gather scheduler and
+        adopts it only when it reproduces the exact tile footprint within the
+        split's own move count and passes strict projection; otherwise the
+        already-exact compiled moves are wrapped into contiguous runs so the
+        plan still reports truthful flow_paths without selecting new sends.
+        """
+        army_at = self._get_tile_army
+        split_moves = base_plan.get_move_list()
+        if not split_moves:
+            return None
+        chain = [split.root] + list(split.target)
+        chain_geom = tuple(Move(a, b) for a, b in zip(chain, chain[1:]))
+        donors = set(split.friendly_tiles) - {split.root}
+        sched = order_flow_expansion_gathers(
+            asPlayer, (chain_geom,), donors, set(), army_at, can_enter)
+        base_tiles = {t for m in split_moves for t in (m.source, m.dest)}
+        sched_tiles = {t for m in sched.moves for t in (m.source, m.dest)}
+        adopted = None
+        if (sched.moves and sched_tiles == base_tiles
+                and len(sched.moves) <= len(split_moves)):
+            if project_flow_expansion_moves_strict(
+                    list(sched.moves), asPlayer, self.map, army_at,
+                    max(len(sched.moves), len(split_moves)),
+                    set()) is not None:
+                adopted = sched
+        if adopted is not None:
+            ordered = tuple(adopted.moves)
+            paths = adopted.paths
+        else:
+            ordered = tuple(split_moves)
+            paths = _contiguous_move_runs(split_moves)
+        route = FlowExpansionCaptureRoute(
+            capture_paths=paths, ordered_moves=ordered,
+            overkill=split.overkill, paths=paths)
+        return FlowExpansionCapturePlan(base_plan, route)
+
+    # Tests/test_FlowExpansion.py::FlowExpansionTests.test_should_gather_into_choke_without_friendly_detour
+    # + Tests/test_FlowExpansionGatherCapturePlanConverter.py:
+    # ordinary solo plans with a real capture and a physical island crossover
+    # route through explicit choke-outward spines plus disjoint border splits so
+    # the gather trunk feeds the choke before launching, instead of the
+    # value-ordered capture MST which can take a friendly detour around it.
+    # Returns None for shapes the converter does not own (pure staging, allied
+    # transfer, or no physical crossover inside the selected sets) so the legacy
+    # convert_contiguous path still handles them; converter bugs raise.
+    def _try_materialize_routed_border_plans(
+            self,
+            border_pair: FlowBorderPairKey,
+            gather_entry: FlowTurnsEntry,
+            capture_entry: FlowTurnsEntry,
+            enriched: EnrichedFlowTurnsEntry,
+            gather_side_tiles: set,
+            gathing: set,
+            capping: set,
+            target_side_pass_through: set,
+            asPlayer: int,
+    ) -> list[Gather.GatherCapturePlan] | None:
+        """Build spine+split GatherCapturePlans for one border pair, or None."""
+        # Tiles selected on both sides stay friendly (gather-side precedence),
+        # so a crossable island tile that was already gathered is not remapped
+        # into the target side.
+        friendly_tiles = set(gather_side_tiles) | (set(gathing) - target_side_pass_through)
+        # Allied hand-off shapes (any non-self tile on either side) keep the
+        # legacy materialization path.
+        if any(t.player != asPlayer for t in friendly_tiles | target_side_pass_through):
+            return None
+        if not gathing or not capping:
+            return None
+        target_side_tiles = (capping | target_side_pass_through) - friendly_tiles
+        capture_tiles = set(capping)
+
+        hard_negatives = self._get_hard_negative_tiles()
+        if hard_negatives:
+            excluded = set(hard_negatives)
+            friendly_tiles -= excluded
+            target_side_tiles -= excluded
+            capture_tiles -= excluded
+        if not friendly_tiles or not target_side_tiles or not capture_tiles:
+            return None
+
+        selected = friendly_tiles | target_side_tiles
+        island_by_tile: dict[Tile, int] = {}
+        for node in gather_entry.included_friendly_flow_nodes + capture_entry.included_target_flow_nodes:
+            for tile in node.island.tile_set:
+                if tile in selected:
+                    island_by_tile[tile] = node.island.unique_id
+        if self.island_builder is not None:
+            # gather turns=0 seeds the friendly island from the island builder
+            # rather than the flow nodes; register both border islands the same
+            # way so membership-derived borders still resolve.
+            for island_id in (border_pair.friendly_island_id, border_pair.target_island_id):
+                island = self.island_builder.tile_islands_by_unique_id.get(island_id)
+                if island is None:
+                    continue
+                for tile in island.tile_set:
+                    if tile in selected:
+                        island_by_tile.setdefault(tile, island.unique_id)
+
+        army_at = self._get_tile_army
+        safe_approaches_cache: dict[Tile, set] = {}
+
+        def can_enter(src: Tile, dst: Tile) -> bool:
+            if hard_negatives is not None and (src in hard_negatives or dst in hard_negatives):
+                return False
+            if is_undiscovered_predicted_city(dst):
+                # Only the safe approach matters here; army may all be gathered
+                # from upstream tiles, so affordability (which does charge the
+                # reserve against accumulated army) is checked on the built plan.
+                if dst not in safe_approaches_cache:
+                    safe_approaches_cache[dst] = get_safe_predicted_city_approaches(self.map, dst)
+                return src in safe_approaches_cache[dst]
+            return True
+
+        # Border membership comes from the selected islands first; only when no
+        # allowed crossover pair results do we fall back to raw physical
+        # adjacency inside the selected tile sets.
+        friendly_border = {t for t in friendly_tiles if island_by_tile.get(t) == border_pair.friendly_island_id}
+        target_border = {t for t in target_side_tiles if island_by_tile.get(t) == border_pair.target_island_id}
+        spines = find_flow_expansion_spines(
+            friendly_tiles, target_side_tiles, friendly_border, target_border,
+            asPlayer, can_enter)
+        if spines is None:
+            friendly_border = {t for t in friendly_tiles if any(a in target_side_tiles for a in t.movable)}
+            target_border = {t for t in target_side_tiles if any(a in friendly_tiles for a in t.movable)}
+            if friendly_border and target_border:
+                spines = find_flow_expansion_spines(
+                    friendly_tiles, target_side_tiles, friendly_border, target_border,
+                    asPlayer, can_enter)
+        if spines is None:
+            return None
+
+        expected_overkill = (self._get_effective_gathered_army_for_capture_entry(capture_entry, gather_entry)
+                             - capture_entry.required_army)
+
+        # Main-trunk builder shared by split viability checks and final
+        # materialization; removing a split's donors can strand the trunk, so
+        # the split solver asks this before committing to a split set. The
+        # cache keys on consumed friendly tiles since only they change the
+        # remaining attachment pool.
+        main_plan_cache: dict[tuple[int, ...], Gather.GatherCapturePlan | None] = {}
+
+        def build_main_plan(
+                candidate_splits: list[FlowExpansionBorderSplit],
+                reserved_friendly: frozenset[Tile] = frozenset(),
+                require_affordable: bool = True,
+        ) -> Gather.GatherCapturePlan | None:
+            """Build the choke trunk plan with candidate split tiles removed.
+
+            reserved_friendly tiles (friendly X already consumed by disjoint
+            splits or the capture optimizer) are subtracted from the attach
+            pool and folded into the cache key. require_affordable=False
+            returns the rebuilt gather tree even when strict ordinary
+            affordability fails, so the capture optimizer can re-price the
+            same forest on its own projected schedule.
+            Tests/test_FlowExpansionCaptureOptimizer.py::
+            FlowExpansionCaptureOptimizerTests.test_half_split_survives_txtmap_round_trip
+            """
+            cache_key = tuple(sorted(
+                {t.tile_index for s in candidate_splits for t in s.friendly_tiles}
+                | {t.tile_index for t in reserved_friendly}))
+            plan = main_plan_cache.get(cache_key, False)
+            if plan is False:
+                split_friendly: set = set()
+                for split in candidate_splits:
+                    split_friendly.update(split.friendly_tiles)
+                remaining_friendly = (friendly_tiles - set(spines.friendly)
+                                      - split_friendly - set(reserved_friendly))
+
+                # Multi-source BFS seeded by the friendly spine choke-outwards plus
+                # any initially owned target-spine pass-throughs; equal distance
+                # prefers the choke-nearer trunk tile, then stable tile_index.
+                # Split tiles and unselected tiles are never traversed.
+                best_key: dict[Tile, tuple] = {}
+                attach_parent: dict[Tile, Tile] = {}
+                heap: list = []
+                for i, t in enumerate(spines.friendly):
+                    key = (0, i, t.tile_index)
+                    best_key[t] = key
+                    heapq.heappush(heap, (*key, t))
+                for j, t in enumerate(t for t in spines.target if t.player == asPlayer):
+                    key = (0, len(spines.friendly) + j, t.tile_index)
+                    best_key[t] = key
+                    heapq.heappush(heap, (*key, t))
+                while heap:
+                    dist, sidx, tidx, cur = heapq.heappop(heap)
+                    if (dist, sidx, tidx) != best_key.get(cur):
+                        continue
+                    for nxt in cur.movable:
+                        if nxt not in remaining_friendly or nxt in best_key:
+                            continue
+                        if not can_enter(nxt, cur):
+                            continue
+                        nkey = (dist + 1, sidx, nxt.tile_index)
+                        best_key[nxt] = nkey
+                        attach_parent[nxt] = cur
+                        heapq.heappush(heap, (*nkey, nxt))
+
+                # Main trunk: deepest friendly -> ... -> crossover -> target depth.
+                trunk_seq = list(reversed(spines.friendly)) + list(spines.target)
+                trunk_nodes: dict[Tile, GatherTreeNode] = {t: GatherTreeNode(t, None) for t in trunk_seq}
+                for child, parent in zip(trunk_seq, trunk_seq[1:]):
+                    trunk_nodes[child].toTile = parent
+                    trunk_nodes[parent].children.append(trunk_nodes[child])
+                trunk_root = trunk_nodes[trunk_seq[-1]]
+                for t in sorted(remaining_friendly, key=lambda t: t.tile_index):
+                    if t in attach_parent:
+                        trunk_nodes[t] = GatherTreeNode(t, attach_parent[t])
+                for t in sorted(remaining_friendly, key=lambda t: t.tile_index):
+                    if t in trunk_nodes:
+                        trunk_nodes[attach_parent[t]].children.append(trunk_nodes[t])
+
+                plan = Gather.GatherCapturePlan.build_from_root_nodes(
+                    self.map, [trunk_root], self._get_hard_negative_tiles(), asPlayer,
+                    onlyCalculateFriendlyArmy=True)
+                if not plan.get_move_list():
+                    plan = None
+                else:
+                    plan._turns = len(plan.get_move_list())
+                main_plan_cache[cache_key] = plan
+            if plan is None:
+                return None
+            if require_affordable and not self._routed_plan_is_affordable(
+                    plan, asPlayer, spines.target):
+                return None
+            return plan
+
+        def main_is_viable(candidate_splits: list[FlowExpansionBorderSplit]) -> bool:
+            """Split legality gate: trunk must build/afford AND stay in budget.
+
+            The combined planned length (main moves plus each split's gather +
+            capture moves) must fit the enriched turn budget before the solver
+            may commit to a split set, so a pure stitching overflow can never
+            silently drop every ordinary route after selection.
+            """
+            plan = build_main_plan(candidate_splits)
+            if plan is None:
+                return False
+            return plan.length + sum(s.moves for s in candidate_splits) <= enriched.turns
+
+        # Path search treats target-crossable friendly islands as traversable
+        # target-side tiles; the split solver only spends real captures.
+        splits = find_flow_expansion_border_splits(
+            spines, friendly_tiles, capture_tiles, island_by_tile, army_at,
+            expected_overkill, can_enter, selection_is_viable=main_is_viable)
+
+        main_plan = build_main_plan(splits)
+        if main_plan is None:
+            return None
+        plans_out: list[Gather.GatherCapturePlan] = [main_plan]
+
+        # Each accepted split becomes its own disjoint plan rooted at its
+        # declared donor; solver-guaranteed splits are never silently dropped.
+        for split in splits:
+            nodes: dict[Tile, GatherTreeNode] = {
+                t: GatherTreeNode(t, None) for t in set(split.friendly_tiles) | set(split.target)}
+            for s, p in split.gather_edges:
+                nodes[s].toTile = p
+                nodes[p].children.append(nodes[s])
+            chain = [split.root] + list(split.target)
+            for child, parent in zip(chain, chain[1:]):
+                nodes[child].toTile = parent
+                nodes[parent].children.append(nodes[child])
+            split_plan = Gather.GatherCapturePlan.build_from_root_nodes(
+                self.map, [nodes[chain[-1]]], self._get_hard_negative_tiles(), asPlayer,
+                onlyCalculateFriendlyArmy=True)
+            split_moves = split_plan.get_move_list()
+            if not split_moves:
+                raise AssertionError(
+                    f'selected border split produced no moves: '
+                    f'root=({split.root.x},{split.root.y}) '
+                    f'target={[(t.x, t.y) for t in split.target]}')
+            split_plan._turns = len(split_moves)
+            plans_out.append(split_plan)
+
+        # The viable callback already enforced this budget during selection;
+        # reaching here over budget means the invariant broke, so fail loudly
+        # rather than silently emitting an over-budget plan set.
+        if sum(plan._turns for plan in plans_out) > enriched.turns:
+            raise AssertionError(
+                f'routed border plans exceed enriched turn budget '
+                f'{enriched.turns}: '
+                f'{[(p._turns, sorted((t.x, t.y) for t in p.tileSet)) for p in plans_out]}')
+
+        # Capture-side route optimization: search the materialized trunk for
+        # validated reconnect/split restructures through unused selected
+        # tiles. Only a strictly-valid improved schedule replaces the main
+        # plan; any failure keeps the baseline untouched (including its fog
+        # allowance). No new choice path or priority is introduced - the
+        # optimized plan competes in the same knapsack slot.
+        # Tests/test_FlowExpansionCaptureOptimizer.py::
+        # FlowExpansionCaptureOptimizerTests.test_half_split_survives_txtmap_round_trip
+        trunk = tuple(reversed(spines.friendly)) + tuple(spines.target)
+        first_eligible = len(spines.friendly) - 1
+        window = _window_island_ids(spines.friendly, island_by_tile)
+        while first_eligible > 0 and island_by_tile.get(trunk[first_eligible - 1]) in window:
+            first_eligible -= 1
+        split_friendly = {t for s in splits for t in s.friendly_tiles}
+        split_targets = {t for s in splits for t in s.target}
+        friend_x = {t for t in friendly_tiles - set(trunk) - split_friendly
+                    if island_by_tile.get(t) in window}
+        target_x = target_side_tiles - set(trunk) - split_targets
+        orphan_seeds, orphan_reachable = _orphan_baseline(
+            friendly_tiles - set(trunk), set(trunk))
+        remaining_quota = (max(0, expected_overkill)
+                           + flow_expansion_fog_allowance(spines.target)
+                           - sum(s.overkill for s in splits)
+                           - _orphan_cost(friendly_tiles - set(trunk), split_friendly,
+                                          orphan_seeds, orphan_reachable, army_at))
+
+        # True main-plan budget: the enriched turn budget minus whatever the
+        # disjoint split plans already spend.
+        main_budget = enriched.turns - sum(p.length for p in plans_out[1:])
+
+        # Gather-side router: order_flow_expansion_gathers turns each tentative
+        # capture geometry into a full executable schedule - ordinary owned
+        # donors run before launch while crossing donors are inserted just
+        # before their anchor's first departure.  Donors are the friendly-side
+        # owned tiles minus disjoint-split consumers; crossing_friendly is the
+        # owned target-side crossing set whose island contributes an owned
+        # tile to this candidate's geometry.  Geometry tiles are excluded from
+        # the donor pool inside the router itself.
+        def schedule_for(
+                geom: tuple[tuple[Move, ...], ...],
+        ) -> FlowExpansionGatherSchedule:
+            geom_tiles = {t for seg in geom for m in seg
+                          for t in (m.source, m.dest)}
+            owned_geom_islands = {
+                island_by_tile[t] for t in geom_tiles
+                if t.player == asPlayer and t in island_by_tile}
+            crossing = {
+                t for t in target_side_tiles
+                if t.player == asPlayer
+                and island_by_tile.get(t) in owned_geom_islands}
+            return order_flow_expansion_gathers(
+                asPlayer, geom, friendly_tiles - split_friendly, crossing,
+                army_at, can_enter)
+
+        # Baseline eligibility: the optimizer only runs when the unused target
+        # side still holds at least one real hostile capture (neutral or
+        # non-teammate enemy; friendly pass-throughs do not qualify).
+        our_team = self.map.team_ids_by_player_index[asPlayer]
+        route: FlowExpansionCaptureRoute | None = None
+        if any(t.player == -1
+               or (t.player >= 0
+                   and self.map.team_ids_by_player_index[t.player] != our_team)
+               for t in target_x):
+            route = optimize_flow_expansion_capture(
+                self.map, asPlayer, trunk, first_eligible, friend_x, target_x,
+                # The legacy per-anchor gather callback is superseded by
+                # schedule_for, which owns the whole executable schedule; the
+                # old direct-optimizer API still requires a callable, so pass
+                # an empty reservation map (never consulted when schedule_for
+                # is present).
+                lambda _reserved: {},
+                army_at, can_enter,
+                main_budget,
+                max(0, remaining_quota),
+                # Orphan donors cover every friendly tile this plan relies
+                # on - including gather-side tiles outside the BFS window
+                # and originally-owned target pass-throughs - so a detour
+                # that strands their army is charged against the shared
+                # overkill budget. They join reachability only, never the
+                # candidate pool.
+                orphan_friendly=((friendly_tiles | {
+                    t for t in target_x if t.player == asPlayer})
+                    - set(trunk) - split_friendly),
+                schedule_for=schedule_for)
+
+        # Every ordinary real crossover plan emits an explicit segmented
+        # schedule (gather + capture) carrying real flow_paths, whether or not
+        # the capture optimizer found an improvement and whether or not the
+        # unused target side still holds a hostile tile.
+        prefix_tiles = trunk[:first_eligible + 1]
+        main_tiles = trunk[first_eligible:]
+        explicit_plan: FlowExpansionCapturePlan | None = None
+        prune_ok = False
+        active_route: FlowExpansionCaptureRoute | None = None
+        if len(main_tiles) >= 2:
+            if route is not None:
+                # The optimizer already validated this exact schedule through
+                # _validate_schedule on every candidate including the accepted
+                # one, so it is safe to emit directly.
+                active_route = route
+                explicit_plan = FlowExpansionCapturePlan(main_plan, route)
+                prune_ok = True
+            else:
+                # No capture-side improvement: route the baseline spine
+                # geometry through the gather scheduler so the plan still
+                # carries an exact executable order rather than the
+                # approximate gather forest. capture_paths keeps the existing
+                # capture slice (the post-prefix trunk thread), matching the
+                # optimizer's own segment convention.
+                base_geom = (
+                    tuple(Move(a, b) for a, b in zip(prefix_tiles, prefix_tiles[1:])),
+                    tuple(Move(a, b) for a, b in zip(main_tiles, main_tiles[1:])),
+                )
+                base_sched = schedule_for(base_geom)
+                if len(base_sched.moves) <= main_budget:
+                    fallback_route = FlowExpansionCaptureRoute(
+                        capture_paths=(tuple(Move(a, b) for a, b in
+                                             zip(main_tiles, main_tiles[1:])),),
+                        ordered_moves=base_sched.moves,
+                        overkill=0,
+                        paths=base_sched.paths,
+                        gather_indices=base_sched.gather_indices)
+                    fallback = FlowExpansionCapturePlan(main_plan, fallback_route)
+                    # Never emit an illegal plan: adopt the explicit schedule
+                    # only when its exact order still funds every known
+                    # capture under the fog allowance; otherwise fall through
+                    # to the validated baseline wrap below.
+                    if self._routed_plan_is_affordable(fallback, asPlayer, spines.target):
+                        active_route = fallback_route
+                        explicit_plan = fallback
+                        prune_ok = True
+                if explicit_plan is None:
+                    # The new schedule failed strict/fog/budget validation:
+                    # wrap the previous validated exact baseline move order
+                    # with paths split into actual contiguous runs so the plan
+                    # still reports truthful flow_paths without selecting any
+                    # new sends.
+                    baseline_moves = main_plan.get_move_list()
+                    baseline_paths = _contiguous_move_runs(baseline_moves)
+                    active_route = FlowExpansionCaptureRoute(
+                        capture_paths=baseline_paths,
+                        ordered_moves=tuple(baseline_moves),
+                        overkill=0,
+                        paths=baseline_paths)
+                    explicit_plan = FlowExpansionCapturePlan(main_plan, active_route)
+            if prune_ok and active_route is not None:
+                explicit_plan = self._prune_routed_gather_schedule(
+                    explicit_plan, active_route, asPlayer,
+                    main_plan, splits, main_budget, capture_tiles,
+                    expected_overkill, split_targets)
+            # Explicit routed plans report exact coverage only; drop the
+            # flow-estimated approximate captures the base plan carried so
+            # unused targets are never claimed.
+            explicit_plan.approximate_capture_tiles = set()
+            plans_out[0] = explicit_plan
+
+        # Disjoint split plans also carry explicit segmented schedules: the
+        # gather router is adopted only when it reproduces the exact footprint
+        # within budget, otherwise their already-exact compiled moves are
+        # wrapped into contiguous runs.
+        for idx, split in enumerate(splits):
+            if idx + 1 < len(plans_out):
+                explicit_split = self._explicit_disjoint_split_plan(
+                    split, plans_out[idx + 1], asPlayer, can_enter, main_budget)
+                if explicit_split is not None:
+                    plans_out[idx + 1] = explicit_split
+
+        # Econ: base+priority weight per actual covered target, residual
+        # (city premium) preserved only over retained enemy cities.
+        weights: dict[Tile, float] = {}
+        for t in capping:
+            weight = 1.0
+            if t.player >= 0 and self.map.team_ids_by_player_index[t.player] == self.target_team:
+                weight = ITERATIVE_EXPANSION_EN_CAP_VAL
+            if self.bonus_capture_point_matrix is not None:
+                weight += self.bonus_capture_point_matrix.raw[t.tile_index]
+            weights[t] = weight
+        residual = capture_entry.econ_value - sum(weights.values())
+        bonus_targets = {t for t in capping if t.isCity and t.player >= 0} or set(capping)
+        for plan in plans_out:
+            covered = set(plan.tileSet) & capping
+            econ = sum(weights[t] for t in covered)
+            if bonus_targets:
+                econ += residual * len(covered & bonus_targets) / len(bonus_targets)
+            plan.econValue = econ
+            friendly_sources = [t for t in plan.tileSet if t.player == asPlayer]
+            plan.gathered_army = sum(max(0, self._get_tile_army(t) - 1) for t in friendly_sources)
+        return plans_out
+
     def _materialize_plans(
         self,
         solution: dict,
@@ -3876,14 +4541,37 @@ class ArmyFlowExpanderV2:
                     continue
                 gathing = connected_gathing
 
+            # Snapshot the pure gather side before target-crossable pass-through
+            # tiles are merged in below; the routed converter needs the original
+            # ownership so overlap tiles keep their gather-side classification.
+            gather_side_tiles = set(gathing)
+
             # Reconstruct capture tile set from included target flow nodes.
             # Target-crossable friendly islands (team == self.team) on the capture path
             # are pass-through gather nodes, not captures — include them in gathing.
             capping: set = set()
+            target_side_pass_through: set = set()
             for flow_node in capture_entry.included_target_flow_nodes:
                 island = flow_node.island
                 if island.team == self.team:
-                    gathing.update(tile for tile in island.tile_set if not tile.isGeneral)
+                    # Tests/test_FlowExpansion.py::FlowExpansionTests.test_should_gather_into_choke_without_friendly_detour
+                    # + Tests/test_FlowExpansionGatherCapturePlanConverter.py:
+                    # a partially-selected crossable island must use the same
+                    # explicit capture budget as regular target islands rather
+                    # than sweeping its whole tile set into the pass-through.
+                    if (capture_entry.incomplete_target_island_id is not None and
+                            island.unique_id == capture_entry.incomplete_target_island_id):
+                        tiles_to_capture = island.tile_count - capture_entry.incomplete_target_tile_count
+                        if tiles_to_capture <= 0:
+                            continue
+                        pass_through = {
+                            tile for tile in self._select_partial_capture_tiles(
+                                island, gathing | capping | target_side_pass_through, tiles_to_capture)
+                            if not tile.isGeneral}
+                    else:
+                        pass_through = {tile for tile in island.tile_set if not tile.isGeneral}
+                    gathing.update(pass_through)
+                    target_side_pass_through.update(pass_through)
                     continue
 
                 # Check if this island has partial capture (incomplete capture)
@@ -3984,6 +4672,19 @@ class ArmyFlowExpanderV2:
                 logbook.info(f'  gathing tiles: {" | ".join(f"{t.x},{t.y}" for t in sorted(gathing, key=lambda t: (t.x, t.y)))}')
                 logbook.info(f'  capping tiles: {" | ".join(f"{t.x},{t.y}" for t in sorted(capping, key=lambda t: (t.x, t.y)))}')
                 logbook.info(f'  root_tiles: {" | ".join(f"{t.x},{t.y}" for t in sorted(root_tiles, key=lambda t: (t.x, t.y)))}')
+
+            # Tests/test_FlowExpansion.py::FlowExpansionTests.test_should_gather_into_choke_without_friendly_detour
+            # + Tests/test_FlowExpansionGatherCapturePlanConverter.py:
+            # ordinary solo plans with a real capture and a physical island
+            # crossover route through explicit choke-outward spines plus disjoint
+            # border splits instead of the value-ordered capture MST, which can
+            # take a friendly detour around the gather trunk.
+            routed_plans = self._try_materialize_routed_border_plans(
+                border_pair, gather_entry, capture_entry, enriched,
+                gather_side_tiles, gathing, capping, target_side_pass_through, asPlayer)
+            if routed_plans is not None:
+                plans.extend(routed_plans)
+                continue
 
             try:
                 plan = Gather.convert_contiguous_capture_tiles_to_gather_capture_plan(

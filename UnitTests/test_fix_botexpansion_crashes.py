@@ -366,6 +366,7 @@ class BotExpansionOpsCrashRegressionTests(unittest.TestCase):
             teammate_general=None,
             intercept_plans={},
             offense_evasion_options=[],
+            offense_micro_results={},
             largePlayerTiles=[],
             cityAnalyzer=SimpleNamespace(owned_contested_cities=set()),
             city_capture_plan_option=None,

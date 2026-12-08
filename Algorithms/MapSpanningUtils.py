@@ -81,12 +81,64 @@ def get_spanning_tree_set_from_tile_lists(
         map: MapBase,
         requiredTiles: typing.List[Tile],
         bannedSet: TileSet,
+        deterministicTileOrder: bool = False,
+        minimizeSmallTerminalTrees: bool = False,
+        allowUndiscoveredObstacles: bool = False,
         # oneOfTiles: typing.Iterable[Tile] | None = None,
 ) -> typing.Tuple[typing.Set[Tile], typing.Set[Tile]]:
+    """
+    Build a fast heuristic tree connecting the required tiles.
+
+    @param map: map whose tiles are being connected.
+    @param requiredTiles: terminal tiles that should be included in one tree where possible.
+    @param bannedSet: soft/banned tiles that normal traversal should avoid.
+    @param deterministicTileOrder: sort equal-priority BFS seeds by tile index instead of relying on set iteration order.
+    @param minimizeSmallTerminalTrees: for small terminal sets, retry from each terminal root and keep the smallest complete tree.
+    @param allowUndiscoveredObstacles: treat undiscovered obstacles as optimistically traversable (used only for feasibility lower bounds).
+    @return: the connected tree tiles and any required tiles that could not be connected.
+    """
+    uniqueRequiredTiles: typing.List[Tile] = []
+    for requiredTile in requiredTiles:
+        if requiredTile not in uniqueRequiredTiles:
+            uniqueRequiredTiles.append(requiredTile)
+
+    # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_build_land_between_known_emergences:
+    # the greedy inserter is root-sensitive: connecting the two emergences first can produce a
+    # two-tile-longer detour and then force the general to attach as a separate tail, while rooting
+    # the same three-terminal problem at either end of the general/emergence backbone shares the
+    # 10,8 corridor. Rebuilding from each terminal and keeping the smallest fully connected tree
+    # preserves the existing fast heuristic but removes that ordering artifact. The small-terminal
+    # cap keeps this linear-in-terminals cost bounded for fog evidence sets.
+    if minimizeSmallTerminalTrees and 1 < len(uniqueRequiredTiles) <= 6:
+        bestIncluded: typing.Set[Tile] = set()
+        bestMissing: typing.Set[Tile] = set(uniqueRequiredTiles)
+        firstRoot = True
+        for rootTile in uniqueRequiredTiles:
+            reorderedRequired = [rootTile]
+            for requiredTile in uniqueRequiredTiles:
+                if requiredTile is not rootTile:
+                    reorderedRequired.append(requiredTile)
+            included, missingIncluded, costPer = get_spanning_tree_set_from_tile_lists_with_cost_per(
+                map,
+                reorderedRequired,
+                set(bannedSet),
+                deterministicTileOrder=deterministicTileOrder,
+                allowUndiscoveredObstacles=allowUndiscoveredObstacles
+            )
+            if (firstRoot
+                    or len(missingIncluded) < len(bestMissing)
+                    or (len(missingIncluded) == len(bestMissing) and len(included) < len(bestIncluded))):
+                bestIncluded = included
+                bestMissing = missingIncluded
+                firstRoot = False
+        return bestIncluded, bestMissing
+
     included, missingIncluded, costPer = get_spanning_tree_set_from_tile_lists_with_cost_per(
         map,
         requiredTiles,
-        bannedSet
+        bannedSet,
+        deterministicTileOrder=deterministicTileOrder,
+        allowUndiscoveredObstacles=allowUndiscoveredObstacles
     )
     return included, missingIncluded
 
@@ -95,6 +147,8 @@ def get_spanning_tree_set_from_tile_lists_with_cost_per(
         map: MapBase,
         requiredTiles: typing.Iterable[Tile],
         bannedSet: TileSet,
+        deterministicTileOrder: bool = False,
+        allowUndiscoveredObstacles: bool = False,
         # oneOfTiles: typing.Iterable[Tile] | None = None,
 ) -> typing.Tuple[typing.Set[Tile], typing.Set[Tile], typing.Dict[Tile, int]]:
     """
@@ -103,10 +157,12 @@ def get_spanning_tree_set_from_tile_lists_with_cost_per(
     This does not require iterating all nodes in the map, so if you connect a bunch of nearby tiles, the rest of the map shouldn't affect runtime.
     Should be something like T log (T) where T is the number of nodes in the resulting tree.
 
-    @param map:
-    @param bannedSet:
-    @param requiredTiles:
-    @return:
+    @param map: map whose tiles are being connected.
+    @param requiredTiles: terminal tiles that should be included in one tree where possible.
+    @param bannedSet: soft/banned tiles that normal traversal should avoid.
+    @param deterministicTileOrder: sort equal-priority BFS seeds by tile index instead of relying on set iteration order.
+    @param allowUndiscoveredObstacles: treat undiscovered obstacles as optimistically traversable (used only for feasibility lower bounds).
+    @return: connected tree tiles, unconnected required tiles, and per-tile insertion costs.
     """
 
     # TODO this can be implemented as a bfs from all required tiles,
@@ -151,7 +207,15 @@ def get_spanning_tree_set_from_tile_lists_with_cost_per(
         # iter += 1
         if LOG_VERBOSE:
             logbook.info(f'missingIncluded iter {iteration}')
-        path = SearchUtils.breadth_first_find_queue(map, usefulStartSet, findFunc, skipTiles=bannedSet, noLog=True)  # , prioFunc=lambda t: (ourGen.x - t.x)**2 + (ourGen.y - t.y)**2
+        # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_build_land_between_known_emergences:
+        # fog-land connectivity must not depend on Python's per-process set hash ordering when
+        # several equal-length connectors exist. Legacy callers keep their iteration order; the
+        # deterministic opt-in is used where equal connectors would otherwise flip land hypotheses.
+        spanningStartTiles = (
+            sorted(usefulStartSet, key=lambda t: t.tile_index)
+            if deterministicTileOrder
+            else usefulStartSet)
+        path = SearchUtils.breadth_first_find_queue(map, spanningStartTiles, findFunc, skipTiles=bannedSet, noLog=True, allowUndiscoveredObstacles=allowUndiscoveredObstacles)  # , prioFunc=lambda t: (ourGen.x - t.x)**2 + (ourGen.y - t.y)**2
         if path is None:
             if LOG_VERBOSE:
                 logbook.info(f'  Path NONE! Performing altBanned set')

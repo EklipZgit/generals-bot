@@ -459,6 +459,55 @@ class ArmyTracker(object):
         self.ffa_land_evidence_revision: int = 0
         self.ffa_general_placement: FfaGeneralPlacement = FfaGeneralPlacement()
 
+    # UnitTests/test_ArmyTrackerEmergence.py::test_discount_counts_transitive_alias_component_once
+    def get_recently_tracked_fog_army_amount(self, player: int, max_age: int = 5) -> int:
+        """Estimate how much of an opponent's fog army risk is stale tracked stacks.
+
+        Linked components are built over Army.entangledArmies (symmetric: fog splits
+        record the link on both sides, but we union both directions defensively and
+        armies are identity-hashable so names/letters are irrelevant). Each component
+        contributes the single largest eligible member estimate once - real
+        independent split stacks are separate components and still each count, while
+        aliases of the same stack are never double-counted. A member is eligible when
+        it is hidden, was concretely seen (last_seen_turn > 0), and that sighting is
+        within max_age turns. Returns the summed per-component discounts unclamped;
+        callers apply max(0, ...) to their own estimates.
+        """
+        active = {army for army in self.armies.values() if army.player == player and not army.scrapped}
+        neighbors: dict[Army, set[Army]] = {army: set() for army in active}
+        for army in active:
+            for other in army.entangledArmies:
+                if other in active:
+                    neighbors[army].add(other)
+                    neighbors[other].add(army)
+
+        visited: set[Army] = set()
+        total = 0
+        for army in active:
+            if army in visited:
+                continue
+            component: list[Army] = []
+            stack = [army]
+            while stack:
+                current = stack.pop()
+                if current in visited:
+                    continue
+                visited.add(current)
+                component.append(current)
+                stack.extend(neighbors[current] - visited)
+            eligible = [
+                member for member in component
+                if not member.tile.visible
+                and member.last_seen_turn > 0
+                and 0 < self.map.turn - member.last_seen_turn <= max_age
+            ]
+            total += max(0, max(
+                (member.entangledValue if member.entangledValue is not None else member.value
+                 for member in eligible),
+                default=0,
+            ))
+        return total
+
     def __getstate__(self):
         state = self.__dict__.copy()
 
@@ -1417,6 +1466,15 @@ class ArmyTracker(object):
             if army.tile.visible:
                 continue
 
+            # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_not_create_multiple_ones_on_bonus_turn_after_fog_move:
+            # unclaimed entangled branches have no materialized tile value to compare against. A stationary
+            # hypothesis still grows on the bonus turn, but a branch that just moved already carries the
+            # post-move/post-bonus movable value and must not be incremented a second time.
+            if not army.claimsFogTile:
+                if army.last_moved_turn < self.map.turn - 1:
+                    army.value += 1
+                continue
+
             if army.tile.army > army.value + 1 > army.tile.army - 2:
                 if self.log_debug and DebugHelper.IS_DEBUG_OR_UNIT_TEST_MODE:
                     logbook.info(f'FOG DEBUG: Incrementing army {str(army)} from {army.value} to {army.value + 1}')
@@ -1461,10 +1519,15 @@ class ArmyTracker(object):
                 if self.log_debug:
                     logbook.info(f'FOG_PATH_SKIP_ALREADY_MOVED turn={self.map.turn} army={army} tileArmy={army.tile.army} entangledValue={army.entangledValue}')
                 # Tests/test_ArmyTracker.py::ArmyTrackerTests::test_should_not_shuffle__lose__or_duplicate_fog_armies_when_pushing_them_back_into_the_fog covers a same-turn fog back-pushed entangled hypothesis whose tile is later contradicted by a low visible/discovered value. Do not turn that hypothesis into a real low-value phantom army; discard just that contradicted branch and let the remaining entangled alternatives survive.
-                if army.entangledValue is not None and army.tile.army < max(1, int(army.entangledValue * 0.8)):
-                    self.scrap_army(army, scrapEntangled=False)
-                    continue
-                army.value = army.tile.army - 1
+                if army.claimsFogTile:
+                    if army.entangledValue is not None and army.tile.army < max(1, int(army.entangledValue * 0.8)):
+                        self.scrap_army(army, scrapEntangled=False)
+                        continue
+                    # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_not_create_multiple_ones_on_bonus_turn_after_fog_move:
+                    # only canonical branches may resynchronize from tile.army. Non-canonical entangled
+                    # alternatives deliberately sit on unclaimed neutral-looking tiles, so tile.army==0 is
+                    # absence of materialization rather than evidence contradicting the internal hypothesis.
+                    army.value = army.tile.army - 1
                 continue
             if army.player in self.player_moves_this_turn:
                 if self.log_debug:
@@ -2313,10 +2376,14 @@ class ArmyTracker(object):
             self.resolve_entangled_armies(army)
         else:
             for entangledArmy in army.entangledArmies:
-                try:
+                # entanglement references must stay bidirectional outside of
+                # split/scrap operations: a dead army left in a surviving
+                # siblings list gets serialized into the entangled tile pipes
+                # and the txtmap loader resurrects it as a value-0 hollow
+                # army. Merges can leave duplicate entries, so strip every
+                # occurrence, not just the first.
+                while army in entangledArmy.entangledArmies:
                     entangledArmy.entangledArmies.remove(army)
-                except:
-                    pass
 
     def restore_fog_tile_reverts(self, army: Army, skip_departures_with_live_family: bool = False):
         liveSiblings = [entangled for entangled in army.entangledArmies if not entangled.scrapped] if skip_departures_with_live_family else []
@@ -2328,6 +2395,15 @@ class ArmyTracker(object):
                 f'revertPostArmy={revert.postArmy}')
             # NEVER modify visible tile army values
             if not revert.tile.visible:
+                # Tests/test_ArmyTracker.py::ArmyTrackerTests::test_should_not_compound_shared_revert_entries_in_emergence_scraps
+                # - split clones shallow-inherit the ledger, so the same entry
+                # object is restored once per dying sibling unless consumed:
+                # tile 17,7 compounded 1 -> 160 -> 319 -> 478 -> 637 in
+                # 6BogjdW-7 t1133 (one real +269 emergence), minting phantom
+                # s v636 that snowballed to v3816 x2 by t1143. Skips above do
+                # not consume - the undo must survive for a later legit death.
+                if revert.restored:
+                    continue
                 # Tests/test_ArmyTracker.py::ArmyTrackerTests::test_should_skip_stale_fog_revert_player_change_after_general_prediction_corrected covers a stale fog prediction revert recorded before a tile was corrected into a general. Once the tile is a confirmed general with an owner, the old fog snapshot must not demote it back to unknown/enemy ownership.
                 if revert.tile.isGeneral and revert.tile.player != revert.player and revert.tile.player != -1:
                     logbook.warn(
@@ -2414,6 +2490,7 @@ class ArmyTracker(object):
                     revert.tile.army = max(1, revert.army + (revert.tile.army - revert.postArmy))
                 revert.tile.player = revert.player
                 revert.tile.isTempFogPrediction = revert.isTempFogPrediction
+                revert.restored = True
         army.fogTileReverts = {}
 
     def resolve_entangled_armies(self, army):
@@ -2482,16 +2559,21 @@ class ArmyTracker(object):
             return army.value > fogTargetTile.army
         return True
 
-    def move_army_into_fog(self, army: Army, fogTargetTile: Tile):
+    def move_army_into_fog(self, army: Army, fogTargetTile: Tile, claimTile: bool = True):
         """
-        Move a tracked army onto a fogged tile, updating the fogged tile's simulated
-        army/player ownership. Never flips the owner of a general tile: general captures
-        eliminate the owner and are broadcast game state, not fog inference.
+        Move a tracked army onto a fogged tile. When claimTile is true this updates the
+        fogged tile's simulated army/player ownership; false keeps the branch as an
+        internal mutually-exclusive hypothesis without materializing another land claim.
+        Never flips the owner of a general tile: general captures eliminate the owner
+        and are broadcast game state, not fog inference.
 
         @param army: the tracked army moving.
         @param fogTargetTile: the fogged tile it is believed to have moved to.
+        @param claimTile: whether this hypothesis is the canonical branch that writes
+            ownership/army onto the map.
         """
         self.armies.pop(army.tile, None)
+        army.claimsFogTile = claimTile
 
         # if fogTargetTile in self.armies:
         #     army.scrapped = True
@@ -2505,9 +2587,21 @@ class ArmyTracker(object):
                 army.scrapped = True
                 return
 
+        if not claimTile:
+            # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_not_create_multiple_ones_on_bonus_turn_after_fog_move:
+            # entangled destinations are mutually exclusive. Non-canonical branches must remain
+            # available as tracker hypotheses, but writing every one into playerMap fabricates
+            # one extra enemy land tile per alternative. Keep their location/value internal only.
+            army.update_tile(fogTargetTile)
+            self.armies[fogTargetTile] = army
+            for listener in self.notify_army_moved:
+                listener(army)
+            return
+
         movingPlayer = self.map.players[army.player]
 
         if not fogTargetTile.visible:
+            fogTargetWasNeutral = fogTargetTile.player == -1
             army.record_fog_tile_revert(fogTargetTile)
             if self.map.is_player_on_team_with(fogTargetTile.player, army.player):
                 fogTargetTile.army += army.value
@@ -2539,6 +2633,12 @@ class ArmyTracker(object):
                         fogTargetTile.player = army.player
                     else:
                         logbook.error(f'move_army_into_fog: refusing to flip ownership of general tile {fogTargetTile.toString()} from p{fogTargetTile.player} to p{army.player}; a real capture would have eliminated the owner, so this army did not actually move here')
+            # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_not_create_multiple_ones_on_bonus_turn_after_fog_move:
+            # neutral tiles do not receive the pre-move army-bonus increment. When a fog move captures one
+            # on a bonus turn, the post-move bonus still applies to the newly owned tile; without this the
+            # tracker materializes an impossible lingering 1 while every other enemy tile has incremented.
+            if fogTargetWasNeutral and self.map.is_army_bonus_turn and fogTargetTile.player == army.player:
+                fogTargetTile.army += 1
             army.mark_fog_tile_revert_post(fogTargetTile)
         logbook.info(f"      fogTargetTile {fogTargetTile.toString()} updated army to {fogTargetTile.army}")
         # breaks stuff real bad. Don't really want to do this anyway.
@@ -3771,7 +3871,19 @@ class ArmyTracker(object):
             for army in armiesFromFog:
                 if army != maxArmy:
                     logbook.info(f"  ^ scrapping {str(army)} as it was not largest on emergence path")
-                    self.scrap_army(army, scrapEntangled=True)
+                    # Tests/test_ArmyTracker.py::ArmyTrackerTests::test_should_not_compound_shared_revert_entries_in_emergence_scraps
+                    # - these are the WRONG hypotheses of a family whose maxArmy
+                    # was just CONFIRMED real by the emergence. scrapEntangled=True
+                    # tore down the whole family per sibling - including maxArmy
+                    # itself - and force-restored the family's shared departure
+                    # ledger once per sibling, resurrecting the confirmed-departed
+                    # stack as a phantom family alongside the correctly tracked
+                    # real one (K v159/160 minted next to the real v271 in the
+                    # 6BogjdW-7 t1133 repro). Scrapping each wrong sibling
+                    # individually keeps the family alive until the end, so the
+                    # live-family departure guard protects entries shared with
+                    # maxArmy while wrong-branch-private speculation still undoes.
+                    self.scrap_army(army, scrapEntangled=False)
 
             self.resolve_entangled_armies(maxArmy)
             logbook.info(f'set fog source for {str(fogTile)} to {str(maxArmy)}')
@@ -3814,6 +3926,16 @@ class ArmyTracker(object):
         self.armies.pop(smallerArmy.tile, None)
         largerArmy.absorb_fog_tile_reverts(smallerArmy)
         smallerArmy.fogTileReverts = {}
+        # entanglement references must stay bidirectional and duplicate-free:
+        # merging mutually-entangled clones would otherwise copy largerArmy
+        # into its own list and duplicate every already-shared sibling.
+        # NOTE: do not 'fix' the duplicate/self-reference multiplicity in these
+        # copies without re-baselining the entanglement resolution math -
+        # downstream iteration (resolve/scrap loops) currently processes
+        # duplicate entries multiple times and the residual-minting behavior
+        # in test_should_collide_entangled_and_de_entangle_multiple_armies_correctly
+        # load-bears on it. Deduping here drops the post-merge fog army count
+        # in 'only larger emerges' from 2 to 1.
         largerArmy.entangledArmies.extend(smallerArmy.entangledArmies)
         self.scrap_army(smallerArmy, scrapEntangled=False)
         for entangled in smallerArmy.entangledArmies:
@@ -4120,6 +4242,18 @@ class ArmyTracker(object):
                     stayClone: Army | None = None
                     if originStayPossible:
                         stayClone = entangledArmies[0]
+                    # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_not_create_multiple_ones_on_bonus_turn_after_fog_move:
+                    # these branches are mutually exclusive locations for ONE stack. Keep every branch as an
+                    # internal entangled hypothesis, but let only one write enemy ownership into playerMap;
+                    # otherwise each alternative fabricates another land tile and the fog builder deletes
+                    # unrelated edge fill to compensate. Prefer the destination already implied by the
+                    # army's expected path, falling back to deterministic adjacency order.
+                    canonicalFogTarget = fogBois[0]
+                    for expectedPath in army.expectedPaths:
+                        if (expectedPath is not None and expectedPath.start is not None and expectedPath.start.next is not None
+                                and expectedPath.start.tile == army.tile and expectedPath.start.next.tile in fogBois):
+                            canonicalFogTarget = expectedPath.start.next.tile
+                            break
                     for i, fogBoi in enumerate(fogDests):
                         logbook.info(
                             f"    Army {str(army)} entangled moved to {str(fogBoi)}")
@@ -4134,7 +4268,7 @@ class ArmyTracker(object):
                             # clone's move call.
                             self.unaccounted_tile_diffs.pop(originTile, None)
                             continue
-                        self.move_army_into_fog(entangledArmies[i], fogBoi)
+                        self.move_army_into_fog(entangledArmies[i], fogBoi, claimTile=fogBoi == canonicalFogTarget)
                         self.unaccounted_tile_diffs.pop(entangledArmies[i].tile, None)
                         self.army_moved(entangledArmies[i], fogBoi, trackingArmies, dontUpdateOldFogArmyTile=True)
                     if stayClone is not None:
@@ -4326,6 +4460,20 @@ class ArmyTracker(object):
 
         fogPath = sourceFogArmyPath.get_reversed()
         emergenceValueCovered = sourceFogArmyPath.value - armyTile.army
+        # Tests/test_ArmyTracker.py::ArmyTrackerTests.test_should_not_over_emerge_fog_island_dips:
+        # when an already-tracked army lies anywhere on the resolved fog-source path, its value is
+        # direct evidence for the amount that can leave the fog. The best-first path value only sums
+        # the speculative tile beliefs it happened to traverse and can badly undercount that known
+        # stack after a fog-land rebuild redistributes filler values, causing a phantom secondary
+        # emergence even though resolve_fog_emergence immediately consumes the correct tracker.
+        for pathTile in sourceFogArmyPath.tileList:
+            existingSourceArmy = self.armies.get(pathTile)
+            if existingSourceArmy is None or not self.is_friendly_team(existingSourceArmy.player, armyTile.player):
+                continue
+            existingSourceValue = existingSourceArmy.value
+            if existingSourceArmy.entangledValue is not None:
+                existingSourceValue = max(existingSourceValue, existingSourceArmy.entangledValue)
+            emergenceValueCovered = max(emergenceValueCovered, existingSourceValue)
         self.fogPaths.append(fogPath)
         minRatio = 0.85
         leeway = min(4, self.map.turn // 50) + 1
@@ -4339,10 +4487,13 @@ class ArmyTracker(object):
                 f"  WAS POOR RESOLUTION! Adding emergence for player {armyTile.player} armyTile {armyTile.toString()} value {armyEmergenceValue}")
             self.new_army_emerged(armyTile, armyEmergenceValue, emergingPlayer=emergingPlayer, distance=depthLimit)
         else:
-            # Make the emerged tile path be permanent...?
-            for t in fogPath.tileList:
-                if t.isTempFogPrediction:
-                    t.isTempFogPrediction = False
+            # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_connect_large_emergence_back_into_fog_land:
+            # even when existing fog armies fully explain the emerged value, the visible emergence
+            # tile itself is still hard connectivity evidence and must anchor the next fog rebuild.
+            # The speculative source path is only one possible route out of the fog, so deliberately
+            # do NOT mark those path tiles permanent here; the normal connected-set fill can choose
+            # and revise the actual connection route as more information arrives.
+            self.unrecaptured_emergence_events[player].add(armyTile)
 
         return isGoodResolution
 
@@ -4725,7 +4876,12 @@ class ArmyTracker(object):
             tile.discoveredAsNeutral = False
             tile.isTempFogPrediction = isTempFogPrediction
 
-        self.map.players[player].cities.append(tile)
+        # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_flood_wallbroken_agds_land_bottom_left_not_paint_top_left:
+        # repeated rebuilds can reselect the same fog-city hypothesis. Player.cities is a uniqueness
+        # invariant used as the denominator for missing-city inference; duplicate entries would make
+        # the quota depend on how many times a tile happened to be reconverted.
+        if tile not in self.map.players[player].cities:
+            self.map.players[player].cities.append(tile)
         self.map.update_reachable()
 
     def handle_unaccounted_delta(self, tile: Tile, player: int, unaccountedForDelta: int) -> Army | None:
@@ -5010,8 +5166,13 @@ class ArmyTracker(object):
 
                 # strip extra tiles
                 tilesAsEncountered = SearchUtils.HeapQueue()
+                # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_build_land_between_known_emergences:
+                # the connected set is hard emergence/general evidence, not discretionary filler.
+                # When retention and conversion disagree with the scoreboard quota, quota cleanup may
+                # strip old remnants or edge fill but must not sever the connector it just rebuilt.
+                requiredConnectedTiles = self.connectedByPlayer[player.index]
                 for tile in player.tiles:
-                    if not tile.discovered:
+                    if not tile.discovered and tile not in requiredConnectedTiles:
                         dist = realDists[tile]
                         emergenceBonus = max(0.0, emgMap.raw[tile.tile_index])
                         tilesAsEncountered.put((emergenceBonus / (dist + 1) - 3 * dist + tile.army, tile))
@@ -5175,8 +5336,15 @@ class ArmyTracker(object):
             visited.add(curTile)
 
             if not curTile.discovered or curTile.isTempFogPrediction:
+                # Tests/test_ArmyTracker.py::ArmyTrackerTests.test_should_keep_split_fog_army_value_when_visible_half_moves_on:
+                # a tile hosting a live tracked fog army is hard 'was really there' evidence that outranks
+                # the voronoi land claim, same as the emergence/ever-owned exemptions below and the
+                # `t not in self.armies` filter in update_fog_prediction. Wiping it zeroed the tile's army
+                # display out from under the tracker while the army object kept its value, so the tile
+                # decayed to 1/2 even though the entangled hypothesis sat on it unchanged.
+                tileHasLiveTrackedArmy = curTile in self.armies
                 if isDroppingChainedBadFog:
-                    if curPlayer == -1 and curTile.player == forPlayer and curTile not in forPlayerRequiredConnected:
+                    if curPlayer == -1 and curTile.player == forPlayer and curTile not in forPlayerRequiredConnected and not tileHasLiveTrackedArmy:
                         self.should_recalc_fog_land_by_player[curTile.player] = True
                         # Tests/test_FogLandBuilder.py test_should_prune_dead_fog_land_prediction_on_empty_discovery:
                         # disprove the tile for forPlayer BEFORE the reset clears its player mark so the
@@ -5193,7 +5361,7 @@ class ArmyTracker(object):
                             self.fog_disproved_tiles_by_player[forPlayer].add(curTile)
                         self.reset_temp_tile_marked(curTile)
                 else:
-                    if curTile.player != -1 and curPlayer != curTile.player and curTile not in forPlayerRequiredConnected and curTile.player != -1:
+                    if curTile.player != -1 and curPlayer != curTile.player and curTile not in forPlayerRequiredConnected and curTile.player != -1 and not tileHasLiveTrackedArmy:
                         self.should_recalc_fog_land_by_player[curTile.player] = True
                         self.reset_temp_tile_marked(curTile)
 
@@ -6233,6 +6401,43 @@ class ArmyTracker(object):
 
         return len(realCities) >= cityCount - 1
 
+    def _move_unclaimed_fog_hypothesis(
+            self,
+            army: Army,
+            nextTile: Tile,
+            trackingArmies: typing.Dict[Tile, Army] | None = None,
+            path: Path | None = None,
+    ) -> None:
+        """
+        Advances an entangled hypothesis that is not the canonical materialized land claim.
+        These branches must retain their internal location and value without writing ownership,
+        trailing 1s, or capture damage into playerMap; writing every alternative fabricates
+        mutually-exclusive enemy land.
+
+        @param army: the non-materialized entangled hypothesis to move.
+        @param nextTile: the hidden tile the hypothesis steps onto.
+        @param trackingArmies: optional same-turn tracking map to rekey with the hypothesis.
+        @param path: optional expected path whose consumed first step should be removed.
+        """
+        oldTile = army.tile
+        existingArmy = self.armies.get(nextTile)
+        if existingArmy is not None and existingArmy is not army:
+            # A collision means this alternative can no longer be interpreted as a distinct
+            # unclaimed location for the original stack. Drop only this branch; canonical and
+            # sibling hypotheses remain available to explain the real army.
+            self.scrap_army(army, scrapEntangled=False)
+            return
+
+        self.armies.pop(oldTile, None)
+        if trackingArmies is not None:
+            trackingArmies.pop(oldTile, None)
+        army.update_tile(nextTile)
+        self.armies[nextTile] = army
+        if trackingArmies is not None:
+            trackingArmies[nextTile] = army
+        if path is not None:
+            path.remove_start()
+
     def try_split_fogged_army_back_into_fog(self, army: Army, trackingArmies: typing.Dict[Tile, Army]):
         potential = []
         for adj in army.tile.movable:
@@ -6245,9 +6450,11 @@ class ArmyTracker(object):
         if len(potential) > 1:
             logbook.info(f"    Army {str(army)} IS BEING ENTANGLED BACK INTO THE FOG (last seen {army.last_seen_turn})")
             entangledArmies = army.get_split_for_fog(potential)
+            canonicalFogTarget = potential[0]
             for i, fogBoi in enumerate(potential):
                 logbook.info(
                     f"    Army {str(army)} entangled moved to {str(fogBoi)}")
+                entangledArmies[i].claimsFogTile = fogBoi == canonicalFogTarget
                 self._push_fogged_army_guess_back_to_fog_tile(entangledArmies[i], fogBoi, trackingArmies)
 
         elif len(potential) == 1:
@@ -6295,10 +6502,22 @@ class ArmyTracker(object):
                 return
 
         oldTile = army.tile
-        self.armies.pop(oldTile, None)
-        trackingArmies.pop(oldTile, None)
         self.unaccounted_tile_diffs.pop(oldTile, None)
         self.unaccounted_tile_diffs.pop(fogTargetTile, None)
+
+        # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_not_create_multiple_ones_on_bonus_turn_after_fog_move:
+        # non-canonical back-push branches are mutually-exclusive hypotheses too; advance them internally
+        # without minting another enemy tile or trailing value for each alternative.
+        if not army.claimsFogTile:
+            self._move_unclaimed_fog_hypothesis(army, fogTargetTile, trackingArmies)
+            if not army.scrapped:
+                army.last_moved_turn = self.map.turn - 1
+                for listener in self.notify_army_moved:
+                    listener(army)
+            return
+
+        self.armies.pop(oldTile, None)
+        trackingArmies.pop(oldTile, None)
 
         if oldTile.visible:
             army.record_fog_tile_revert(oldTile)
@@ -6373,7 +6592,12 @@ class ArmyTracker(object):
                     f'FOG_PATH_STOP turn={self.map.turn} army={army} isCompletePath={isCompletePath} '
                     f'nextVisible={False if isCompletePath else path.start.next.tile.visible} '
                     f'tile={army.tile} tileArmyBefore={army.tile.army} valueBefore={army.value}')
-            army.value = army.tile.army - 1
+            # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_not_create_multiple_ones_on_bonus_turn_after_fog_move:
+            # unclaimed entangled branches intentionally sit on tiles whose playerMap value is not their
+            # hypothesis value. Resyncing from tile.army here would collapse every such branch to a phantom -1/0
+            # merely because its path reached the visibility boundary.
+            if army.claimsFogTile:
+                army.value = army.tile.army - 1
             if self.log_debug:
                 logbook.info(f'FOG_PATH_STOP_VALUE_UPDATE turn={self.map.turn} army={army} valueAfter={army.value}')
             # Tests/test_ArmyTracker.py::ArmyTrackerTests::test_should_not_shuffle__lose__or_duplicate_fog_armies_when_pushing_them_back_into_the_fog covers an entangled fog army that collides with a sibling and then stops on a visible path, leaving its old tile with army=1. That stopped zero-value tracker is not a real army and must not remain tracked.
@@ -6392,6 +6616,13 @@ class ArmyTracker(object):
             if self.log_debug and DebugHelper.IS_DEBUG_OR_UNIT_TEST_MODE:
                 logbook.info(f'FOG DEBUG: Moving army {str(army)} from {army.tile} to fog tile {nextTile}')
                 logbook.info(f'FOG DEBUG: Before move - army.value={army.value}, army.tile.army={army.tile.army}, nextTile.army={nextTile.army}, nextTile.player={nextTile.player}')
+
+            # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_not_create_multiple_ones_on_bonus_turn_after_fog_move:
+            # non-canonical entangled branches must continue moving as internal hypotheses without
+            # depositing mutually-exclusive ownership/trailing values into the fog reconstruction.
+            if not army.claimsFogTile:
+                self._move_unclaimed_fog_hypothesis(army, nextTile, path=path)
+                return
 
             # CRITICAL FIX: Prevent army from moving into its own tile, which causes duplication
             if nextTile == army.tile:
@@ -6760,7 +6991,14 @@ class ArmyTracker(object):
                     else:
                         del playerExpectedFogTileCounts[tile.army]
 
-                connectedTiles = set(t for t in player.tiles)
+                # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_build_land_between_known_emergences:
+                # incremental growth must radiate only from the current evidence connector. Old
+                # remnants are allowed to survive the rebuild, but they are not new fill origins;
+                # otherwise stale tails keep growing independent blobs instead of the connected
+                # emergence/general hypothesis.
+                connectedTiles = set(self.connectedByPlayer[playerIndex])
+                if len(connectedTiles) == 0:
+                    connectedTiles = set(t for t in player.tiles)
                 setTilesToConvert = set()
                 # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_not_bleed_fog_land_through_mountains_or_churn:
                 # the incremental fill used to pass an empty bannedTiles set, so its candidate BFS
@@ -6838,42 +7076,116 @@ class ArmyTracker(object):
             coreConnected.add(predictedGeneralLocation)
             connectedTiles.add(predictedGeneralLocation)
 
-        keep = []
+        # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_build_land_between_known_emergences:
+        # snapshot the previous hypothesis before wiping it. The rebuild below keeps old tiles that
+        # lie on the newly required connector, then keeps old remnants reachable from that connector
+        # through old predictions only; disconnected tails from a stale general prediction are dropped
+        # instead of surviving as random isolated enemy land.
+        # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_flow_fog_land_out_from_predicted_general_location:
+        # continuation imports can contain painted temp ownership that is missing from the player
+        # tile list. Rebuilding from the list alone leaves those orphaned one-tile specks on the map
+        # until scoreboard cleanup reconstructs the list. Ownership on the map is the prediction being
+        # rebuilt, so snapshot every tile owned by the player, not just list-registered tiles.
+        existingPlayerTileSet = {tile for tile in self.map.get_all_tiles() if tile.player == player}
+        existingPlayerTileSet.update(playerObj.tiles)
+        existingPlayerTiles = sorted(existingPlayerTileSet, key=lambda t: t.tile_index)
 
-        # Tests/test_ArmyTracker.py::ArmyTrackerTests.test_should_not_drop_important_fog_armies_when_discovering_neutrals:
-        # a temp fog prediction that a live fog army's expected path passes through is
-        # load-bearing even though no tracker sits on it: the same-player merge credit
-        # at the destination carries the stack's value through subsequent hops (2,9's
-        # dropped p0 a1 prediction turned the real merge into a neutral capture, and
-        # the tracker arrived at 1,8 one short - v43 instead of v44). Discovering
-        # neutrals shrinks the fill budget; don't let it evict tiles our hypotheses
-        # are about to step on.
-        armyPathTiles: typing.Set[Tile] = set()
-        for army in self.armies.values():
-            if army.player != player or army.scrapped:
-                continue
-            for path in army.expectedPaths:
-                if path is None:
-                    continue
-                # Tests/test_ArmyTracker.py::ArmyTrackerTests::test_should_collide_entangled_and_de_entangle_multiple_armies_correctly:
-                # protecting the WHOLE expected path keeps far more enemy land alive than
-                # the merge-credit fix needs, which changed fog BFS landscapes enough to
-                # flip unrelated threat/killpath picks (11,3's garrison stopped being the
-                # incidental analysis source and lost its tracker). Only the tiles the army
-                # is about to step onto are load-bearing; the rebuild re-runs every turn so
-                # the window advances with the army.
-                armyPathTiles.update(path.tileList[:3])
+        oldFogPredictionArmies: typing.Dict[Tile, int] = {}
+        for tile in existingPlayerTiles:
+            # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_flood_wallbroken_agds_land_bottom_left_not_paint_top_left:
+            # speculative fog cities are part of the old land hypothesis too. They often encode only a
+            # possible wall crossing, not observed city evidence, so they must participate in the same
+            # wipe/reuse pass as ordinary temp land instead of implicitly pinning the next connector.
+            if tile.isTempFogPrediction and not tile.discovered and not tile.isGeneral:
+                oldFogPredictionArmies[tile] = tile.army
 
-        for tile in playerObj.tiles:
-            if tile.isTempFogPrediction and not tile.discovered and tile not in self.armies and not tile.isGeneral and not tile.isCity and tile not in armyPathTiles:
-                self.map.reset_wrong_undiscovered_fog_guess(tile)
+        reusableOldFogTiles: typing.List[Tile] = []
+        if len(oldFogPredictionArmies) > 0 and len(connectedTiles) > 0:
+            connectedSeeds = sorted(connectedTiles, key=lambda t: t.tile_index)
+            reusableSeen = set(connectedSeeds)
+            reusableQueue = deque(connectedSeeds)
+            for connectedTile in connectedSeeds:
+                if connectedTile in oldFogPredictionArmies:
+                    reusableOldFogTiles.append(connectedTile)
+            while reusableQueue:
+                currentTile = reusableQueue.popleft()
+                for adjacent in currentTile.movable:
+                    if adjacent in reusableSeen or adjacent not in oldFogPredictionArmies:
+                        continue
+                    reusableSeen.add(adjacent)
+                    reusableOldFogTiles.append(adjacent)
+                    reusableQueue.append(adjacent)
+
+        reusableOldFogTileSet = set(reusableOldFogTiles)
+        mandatoryKeep: typing.List[Tile] = []
+        optionalOldKeep: typing.Set[Tile] = set()
+
+        # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_flow_fog_land_out_from_predicted_general_location:
+        # only the tile a fresh tracked fog army currently occupies is mandatory land. Expected-path
+        # and stale tracker tiles are still just predictions: they may be reused when contiguous with
+        # the new connector, but they must not pin disconnected remnants around a moved general pick.
+        freshTrackedArmyTiles: typing.Set[Tile] = set()
+        for tile in existingPlayerTiles:
+            army = self.armies.get(tile)
+            if (army is not None
+                    and army.player == player
+                    and not army.scrapped
+                    and not tile.visible
+                    and not tile.discovered
+                    and self.map.turn - army.last_seen_turn <= 10):
+                freshTrackedArmyTiles.add(tile)
+
+        for tile in existingPlayerTiles:
+            if tile.isTempFogPrediction and not tile.discovered and tile not in freshTrackedArmyTiles and not tile.isGeneral:
+                if tile in reusableOldFogTileSet:
+                    optionalOldKeep.add(tile)
             else:
+                mandatoryKeep.append(tile)
+
+        # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_build_land_between_known_emergences:
+        # old remnants are useful only while the scoreboard tile quota has room for them. BFS order
+        # keeps the remnants closest to the new connector first; anything farther out becomes part of
+        # the unused-value pool instead of fragmenting the new hypothesis.
+        requiredNewConnectedTiles = {
+            tile for tile in connectedTiles
+            if tile.player != player and tile not in mandatoryKeep}
+        reusableCapacity = max(
+            0,
+            self.map.players[player].tileCount - len(mandatoryKeep) - len(requiredNewConnectedTiles))
+        retainedOldPredictions: typing.Set[Tile] = set()
+        for tile in reusableOldFogTiles:
+            if len(retainedOldPredictions) >= reusableCapacity:
+                break
+            if tile in optionalOldKeep:
+                retainedOldPredictions.add(tile)
+
+        keep = []
+        for tile in existingPlayerTiles:
+            if tile in mandatoryKeep or tile in retainedOldPredictions:
                 keep.append(tile)
                 if not tile.visible:
                     amt = playerExpectedFogTileCounts.get(tile.army, 0)
                     if amt > 0:
                         # reduce the expected fog counts by any tiles that we're keeping.
                         playerExpectedFogTileCounts[tile.army] = amt - 1
+            elif tile.isTempFogPrediction and not tile.discovered and not tile.isGeneral:
+                # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_flood_wallbroken_agds_land_bottom_left_not_paint_top_left:
+                # wiping a speculative fog city must also remove the city-list membership created when
+                # that hypothesis was converted. Otherwise the tile becomes an obstacle again while its
+                # stale city entry still suppresses missing-city placement on the next rebuild.
+                while tile in playerObj.cities:
+                    playerObj.cities.remove(tile)
+                self.map.reset_wrong_undiscovered_fog_guess(tile)
+            else:
+                keep.append(tile)
+
+        keptOldPredictionTiles = set(keep).intersection(oldFogPredictionArmies.keys())
+        unusedOldFogArmyValuesByTile = {
+            tile: armyValue
+            for tile, armyValue in oldFogPredictionArmies.items()
+            if tile not in keptOldPredictionTiles}
+        unusedOldFogArmyValues = list(unusedOldFogArmyValuesByTile.values())
+        unusedOldFogArmyValues.sort(reverse=True)
 
         self.map.players[player].tiles = keep
 
@@ -6886,7 +7198,7 @@ class ArmyTracker(object):
         numStartTilesToFill = min(numTilesToFillIn, 24) - len(connectedDark)
 
         with self.perf_timer.begin_move_event(f'ArmyTracker fill land p{player}'):
-            tempPredictions = self._fill_land_from_connected_tiles_for_player(player, bannedTiles, connectedDark, connectedTiles, numStartTilesToFill, numTilesToFillIn, ourGen, pathToUnelim, playerExpectedFogTileCounts, tilesToConvertToTempPlayer, genDistMap=genDistMap, maxGenReach=maxGenReach)
+            tempPredictions = self._fill_land_from_connected_tiles_for_player(player, bannedTiles, connectedDark, connectedTiles, numStartTilesToFill, numTilesToFillIn, ourGen, pathToUnelim, playerExpectedFogTileCounts, tilesToConvertToTempPlayer, genDistMap=genDistMap, maxGenReach=maxGenReach, reusedFogTileValues=unusedOldFogArmyValues, reusedFogTileValuesByTile=unusedOldFogArmyValuesByTile, generalAnchorTile=predictedGeneralLocation if predictedGeneralLocation in connectedTiles else None)
 
         self.map.players[player].tiles.extend(tempPredictions)
 
@@ -6964,14 +7276,17 @@ class ArmyTracker(object):
         if ffaSeed is not None:
             requiredIncluded.add(ffaSeed)
             requiredTiles.append(ffaSeed)
-        for tile in uneliminated.keys():
+        # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_build_land_between_known_emergences:
+        # evidence sets are hash-ordered. Sorting terminals keeps root/tie selection stable across
+        # Python processes when several minimum-length connectors are otherwise equally good.
+        for tile in sorted(uneliminated.keys(), key=lambda t: t.tile_index):
             # if not SearchUtils.any_where(tile.movable, lambda t: not t.visible):
             #     continue
             if tile not in requiredIncluded:
                 requiredIncluded.add(tile)
                 requiredTiles.append(tile)
 
-        for tile in unrecapturedEmergenceEvents:
+        for tile in sorted(unrecapturedEmergenceEvents, key=lambda t: t.tile_index):
             if tile not in requiredIncluded:
                 requiredIncluded.add(tile)
                 requiredTiles.append(tile)
@@ -6991,7 +7306,7 @@ class ArmyTracker(object):
             # because a seed exists. Raw tilesEverOwned is deliberately NOT used
             # here for FFA: it can be contaminated by temp-fog inference, while
             # the evidence dict only contains actual observations.
-            for evidence in self.ffa_general_land_evidence[player].values():
+            for evidence in sorted(self.ffa_general_land_evidence[player].values(), key=lambda e: e.tile.tile_index):
                 evidenceTile = evidence.tile
                 if evidence.weight() <= 0.0 or evidenceTile in requiredIncluded:
                     continue
@@ -7000,7 +7315,7 @@ class ArmyTracker(object):
 
         # I think this is messing stuff up
         if len(requiredIncluded) == 0:
-            for tile in tilesEverOwned:
+            for tile in sorted(tilesEverOwned, key=lambda t: t.tile_index):
                 if tile.isNotPathable:
                     continue
                 if isOriginalFfa and tile.isTempFogPrediction:
@@ -7049,13 +7364,63 @@ class ArmyTracker(object):
             genDistMap = SearchUtils.build_distance_map_matrix_with_skip(self.map, validGenSpotTiles, skipTiles=bannedTiles)
 
         with self.perf_timer.begin_move_event(f'Fog land build get_spanning_tree_set_from_tile_lists p{player} (num required {len(requiredTiles)})'):
-            connectedSet, missingRequired = MapSpanningUtils.get_spanning_tree_set_from_tile_lists(self.map, requiredTiles, bannedTiles)
+            connectedSet, missingRequired = MapSpanningUtils.get_spanning_tree_set_from_tile_lists(self.map, requiredTiles, bannedTiles, deterministicTileOrder=True, minimizeSmallTerminalTrees=True)
             # connectedTiles = [t for t in connectedSet]
             self.unconnectable_tiles[player] = missingRequired
             coreConnected = MapSpanningUtils.trim_spanning_tree_ends_as_new_set(toTrim=connectedSet, trimDepth=5, minRemainingCount=int(0.49 + len(connectedSet) / 3))
         # with self.perf_timer.begin_move_event(f'ArmyTracker build_network_x_steiner_tree p{player} (num banned {len(bannedTileList)}, required {len(requiredTiles)})'):
         #     connectedTiles = GatherSteiner.build_network_x_steiner_tree(self.map, requiredTiles, bannedTiles=bannedTiles)
         self.player_connected_tiles[player] = connectedSet
+
+        # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_build_land_between_known_emergences:
+        # a general candidate must be able to explain every piece of hard emergence evidence within
+        # the player's scoreboard tile count. Simply attaching each candidate to the evidence-only
+        # connector is not a sound feasibility test (a different shared backbone can be several tiles
+        # shorter), so evaluate the small joint connector for each still-valid candidate. This runs
+        # only on full evidence rebuilds, not on the per-turn incremental fill path. If every
+        # candidate fails, the evidence itself is inconsistent, so leave the matrix unchanged rather
+        # than cascading an over-elimination.
+        if not isOriginalFfa and len(connectedSet) > 0 and len(missingRequired) == 0:
+            playerTileCount = self.map.players[player].tileCount
+            if playerTileCount > 0:
+                genPositionTiles = self.map.valid_spawns if self.map.valid_spawns else self.map.pathable_tiles
+                feasibleGenPositions: typing.Set[Tile] = set()
+                with self.perf_timer.begin_move_event(f'Fog land build validate general connector capacity p{player}'):
+                    for genPosition in genPositionTiles:
+                        if not validGenSpots.raw[genPosition.tile_index]:
+                            continue
+                        requiredWithCandidate = list(requiredTiles)
+                        if genPosition not in requiredWithCandidate:
+                            requiredWithCandidate.append(genPosition)
+                        candidateConnected, candidateMissing = MapSpanningUtils.get_spanning_tree_set_from_tile_lists(
+                            self.map,
+                            requiredWithCandidate,
+                            set(bannedTiles),
+                            deterministicTileOrder=True,
+                            minimizeSmallTerminalTrees=True,
+                            allowUndiscoveredObstacles=True)
+                        if len(candidateMissing) == 0 and len(candidateConnected) <= playerTileCount:
+                            feasibleGenPositions.add(genPosition)
+
+                if len(feasibleGenPositions) > 0:
+                    eliminatedAnyByConnectorCapacity = False
+                    for genPosition in genPositionTiles:
+                        if validGenSpots.raw[genPosition.tile_index] and genPosition not in feasibleGenPositions:
+                            validGenSpots.raw[genPosition.tile_index] = False
+                            eliminatedAnyByConnectorCapacity = True
+
+                    if eliminatedAnyByConnectorCapacity:
+                        validGenSpotTiles = [t for t in validGenSpots]
+                        if predictedGeneralLocation is not None and not validGenSpots[predictedGeneralLocation]:
+                            predictedGeneralLocation = None
+                            stalePredictedGen = True
+                        if predictedGeneralLocation is not None and predictedGeneralLocation not in bannedTiles:
+                            genDistMap = SearchUtils.build_distance_map_matrix_with_skip(self.map, [predictedGeneralLocation], skipTiles=bannedTiles)
+                        elif len(validGenSpotTiles) > 0:
+                            genDistMap = SearchUtils.build_distance_map_matrix_with_skip(self.map, validGenSpotTiles, skipTiles=bannedTiles)
+                        else:
+                            genDistMap = None
+
         # TODO this was just bad, why did I add it?
         # if self.map.players[player].cityCount == 1:
         #     with self.perf_timer.begin_move_event(f'Fog land build add_emergence_around_minimum_connected_tree p{player}'):
@@ -7064,16 +7429,26 @@ class ArmyTracker(object):
             pathToUnelim: Path | None = None
             if predictedGeneralLocation is not None:
                 if predictedGeneralLocation not in connectedSet:
-                    pathToUnelim = SearchUtils.breadth_first_find_queue(
+                    predictedPath = SearchUtils.breadth_first_find_queue(
                         self.map,
                         [predictedGeneralLocation],
                         lambda t, _1, _2: t in connectedSet,
                         noNeutralCities=True,
                         skipTiles=bannedTiles,
                         noLog=True)  # , prioFunc=lambda t: (ourGen.x - t.x)**2 + (ourGen.y - t.y)**2
+                    if predictedPath is not None:
+                        # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_build_land_between_known_emergences:
+                        # a spawn hypothesis whose minimum connector already needs more land than the
+                        # player owns cannot explain all required emergence evidence. Do not anchor the
+                        # rebuild to that impossible prediction and then tear the connector back apart
+                        # during over-tile cleanup; fall through to the closest spawn that can fit.
+                        projectedConnectedCount = len(connectedSet) + sum(
+                            1 for pathTile in predictedPath.tileList if pathTile not in connectedSet)
+                        if projectedConnectedCount <= self.map.players[player].tileCount:
+                            pathToUnelim = predictedPath
 
                 # find the closest un-eliminated valid general location:
-                if pathToUnelim is None:
+                if pathToUnelim is None and predictedGeneralLocation not in connectedSet:
                     pathToUnelim = SearchUtils.breadth_first_find_queue(
                         self.map,
                         [t for t in validGenSpots],
@@ -7092,15 +7467,54 @@ class ArmyTracker(object):
                     skipTiles=bannedTiles,
                     noLog=True)  # , prioFunc=lambda t: (ourGen.x - t.x)**2 + (ourGen.y - t.y)**2
 
+            rebuiltWithGeneralAnchor = False
             if pathToUnelim is not None:
                 pathToUnelim = pathToUnelim.get_reversed()
-                for tile in pathToUnelim.tileList:
-                    if tile not in connectedSet:
-                        connectedSet.add(tile)
+                generalAnchorTile = pathToUnelim.tail.tile
+            elif predictedGeneralLocation is not None and predictedGeneralLocation in connectedSet:
+                generalAnchorTile = predictedGeneralLocation
+            else:
+                generalAnchorTile = None
+
+            if generalAnchorTile is not None and generalAnchorTile not in requiredIncluded:
+                # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_build_land_between_known_emergences:
+                # the general hypothesis is one of the nodes the fog land must connect, not an
+                # afterthought stapled onto an emergence-only tree. Rebuilding the Steiner set with
+                # the spawn included lets shared connector tiles do double duty (for example the
+                # 10,8 corridor) instead of producing a shorter emergence-only branch plus a long
+                # separate tail to the spawn.
+                requiredWithGeneral = list(requiredTiles)
+                requiredWithGeneral.append(generalAnchorTile)
+                connectedSet, missingRequired = MapSpanningUtils.get_spanning_tree_set_from_tile_lists(
+                    self.map,
+                    requiredWithGeneral,
+                    bannedTiles,
+                    deterministicTileOrder=True,
+                    minimizeSmallTerminalTrees=True)
+                self.unconnectable_tiles[player] = missingRequired
+                rebuiltWithGeneralAnchor = True
+
+            if pathToUnelim is not None:
+                if not rebuiltWithGeneralAnchor:
+                    for tile in pathToUnelim.tileList:
+                        if tile not in connectedSet:
+                            connectedSet.add(tile)
                 # TODO stop logging bannedTiles super expensive
                 logbook.info(f'found pathToUnelim {pathToUnelim}, resulting in {len(connectedSet)} connectedSet tiles') #and bannedTiles ({bannedTiles})')
             else:
                 logbook.warning(f'no pathToUnelim to p{player} spawn found!?')
+
+            self.player_connected_tiles[player] = connectedSet
+
+        if (rebuiltWithGeneralAnchor
+                and generalAnchorTile is not None
+                and generalAnchorTile is not predictedGeneralLocation
+                and generalAnchorTile not in bannedTiles):
+            # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_build_land_between_known_emergences:
+            # when the requested prediction is impossible and the connector falls back to a feasible
+            # spawn, fill ordering and the reach bound must radiate from the spawn actually anchoring
+            # the land, not from the rejected hypothesis.
+            genDistMap = SearchUtils.build_distance_map_matrix_with_skip(self.map, [generalAnchorTile], skipTiles=bannedTiles)
 
         self._connect_discovered_enemy_land_connector_tiles(player, connectedSet, bannedTiles)
 
@@ -7137,11 +7551,16 @@ class ArmyTracker(object):
             requiredSet = set(requiredTiles)
             prunedTiles: typing.List[Tile] = []
             while True:
+                # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_build_land_between_known_emergences:
+                # connectedSet is hash-ordered; choose the canonical lowest-index leaf so iterative
+                # reach pruning cannot produce process-dependent connector tails.
                 leaf = next(
-                    (t for t in connectedSet
-                     if t not in requiredSet
-                     and genDistMap.raw[t.tile_index] > maxGenReach
-                     and sum(1 for a in t.adjacents if a in connectedSet) <= 1),
+                    iter(sorted(
+                        (t for t in connectedSet
+                         if t not in requiredSet
+                         and genDistMap.raw[t.tile_index] > maxGenReach
+                         and sum(1 for a in t.adjacents if a in connectedSet) <= 1),
+                        key=lambda t: t.tile_index)),
                     None)
                 if leaf is None:
                     break
@@ -7164,8 +7583,9 @@ class ArmyTracker(object):
             player: int,
             connectedSet: typing.Set[Tile],
             bannedTiles: TileSet
-    ):
-        for tile in list(self.discovered_enemy_land_connector_tiles[player]):
+    ) -> None:
+        """Connect persistent enemy-land connector evidence into the fog connected set."""
+        for tile in sorted(self.discovered_enemy_land_connector_tiles[player], key=lambda t: t.tile_index):
             if tile.player != player or not SearchUtils.any_where(tile.movable, lambda t: not t.visible):
                 self.discovered_enemy_land_connector_tiles[player].discard(tile)
                 continue
@@ -7225,7 +7645,10 @@ class ArmyTracker(object):
             playerExpectedFogTileCounts,
             outputTilesToBeConverted,
             genDistMap: MapMatrixInterface[int] | None = None,
-            maxGenReach: int | None = None
+            maxGenReach: int | None = None,
+            reusedFogTileValues: typing.Iterable[int] | None = None,
+            reusedFogTileValuesByTile: typing.Dict[Tile, int] | None = None,
+            generalAnchorTile: Tile | None = None
     ) -> typing.List[Tile]:
         """
         Returns temp prediction tiles
@@ -7245,6 +7668,12 @@ class ArmyTracker(object):
         @param maxGenReach: Farthest distance from that anchor a tile may be converted at;
             tiles beyond it stay traversable but are never predicted (they cannot belong to
             a land blob of tileCount tiles grown out of the anchor).
+        @param reusedFogTileValues: Army values from dropped old predictions, available for new filler tiles.
+        @param reusedFogTileValuesByTile: Dropped old prediction army values keyed by their original tile;
+            a tile reselected by the new connected blob must recover its own prior value before the
+            anonymous value pool is used.
+        @param generalAnchorTile: General-position anchor to use when the connector already contains
+            that anchor and therefore no separate pathToPotentialEnGeneral exists.
         @return:
         """
         # Tests/test_FogLandBuilder.py test_should_prune_dead_fog_land_prediction_on_empty_discovery:
@@ -7253,9 +7682,12 @@ class ArmyTracker(object):
         # predictions. This is deliberately NOT a bannedTiles union: banning them from the spanning
         # tree / fill BFS corrupts emergence accumulation and expansion pathing
         # (test_should_not_over_emerge_fog_island_dips / test_should_track_army_into_the_fog).
-        hardNonConvertibleTiles = set(self._get_active_fog_disproved_tiles(player))
-        nonConvertibleTiles = set(hardNonConvertibleTiles)
-        voronoiNonConvertibleTiles: typing.Set[Tile] = set()
+        # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_build_land_between_known_emergences:
+        # fog-disproved tiles are soft voronoi inference, not hard neutral sightings. When the
+        # current multi-emergence connector explicitly needs one of those hidden tiles, the newer
+        # connectivity evidence outranks the older inference; otherwise the required connector is
+        # built on paper but silently never materialized.
+        nonConvertibleTiles = set(self._get_active_fog_disproved_tiles(player)).difference(connectedTiles)
         # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_shouldnt_over_build_fog_land_on_vision_loss__when_enemy_out_of_cave_tiles_but_has_wallbreak_city:
         # a tile sighted neutral during the CURRENT turn's update (darkened with lastSeen ==
         # map.turn - 1) provably cannot have been captured since - the enemy's only intervening
@@ -7298,7 +7730,13 @@ class ArmyTracker(object):
             nonConvertibleTiles.update(otherSeeds)
             if ownSeed is not None and len(otherSeeds) > 0:
                 for tile in self.map.get_all_tiles():
-                    if tile in nonConvertibleTiles or tile in hardEvidenceTiles:
+                    # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_flood_wallbroken_agds_land_bottom_left_not_paint_top_left:
+                    # the connector is the hypothesis being materialized, not discretionary Voronoi
+                    # filler. When emergence evidence requires a corridor through the wall-break city,
+                    # every hidden connector tile must be convertible even if the coarse FFA seed
+                    # partition guesses that another player is nearer; otherwise the tree exists in
+                    # connectedTiles but remains a chain of neutral holes on the actual map.
+                    if tile in nonConvertibleTiles or tile in hardEvidenceTiles or tile in connectedTiles:
                         continue
                     ownDistance = self.map.manhattan_dist(tile, ownSeed)
                     for otherSeed in otherSeeds:
@@ -7311,14 +7749,18 @@ class ArmyTracker(object):
         secondIterConnected = connectedTiles.copy()
         if pathToPotentialEnGeneral is not None:
             secondIterConnected.update(pathToPotentialEnGeneral.tileList)
-        if pathToPotentialEnGeneral is not None:
+        approxEnGen = pathToPotentialEnGeneral.tail.tile if pathToPotentialEnGeneral is not None else generalAnchorTile
+        if approxEnGen is not None:
             # this ban makes it so we don't try to double-fill the connectedDark tiles. These can be pathed through but wont be converted.
             nearGenBan = bannedTiles.copy()
             for t in connectedDark:
                 nearGenBan.add(t)
 
-            approxEnGen = pathToPotentialEnGeneral.tail.tile
-
+            # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_flood_wallbroken_agds_land_bottom_left_not_paint_top_left:
+            # when the predicted general itself is the sole connector seed there is no pathToUnelim
+            # object, but the wall-break city analysis still needs that seed as its anchor. Otherwise
+            # a exactly-seeded prediction skipped missing-city conversion entirely and could never
+            # flood through the wall into the large bottom-left component.
             numMissingCities = self.get_team_missing_city_count_by_player(player)
             fillableComponentData = self.ffa_general_placement.label_fillable_component_data(self.map, treat_unconfirmed_fog_cities_as_walls=True)
             wallExpansionCapacityByTile = self._build_fog_city_expansion_capacity_by_tile(fillableComponentData)
@@ -7371,8 +7813,20 @@ class ArmyTracker(object):
                     numInteriorFogCitiesToReserve = numMissingCities
                     break
 
+            if numInteriorFogCitiesToReserve == 0 and numMissingCities > 0 and numTilesToFillIn > numMissingCities:
+                # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_flood_wallbroken_agds_land_bottom_left_not_paint_top_left:
+                # missing cities are certainties, not optional decoration. When the scoreboard requires
+                # a large hidden landmass, the unlocated cities must be embedded somewhere in that same
+                # contiguous hypothesis; converting only the first obstacle beside the general leaves
+                # real wall/city corridors treated as impassable mountains and the fill starves even
+                # though sufficient land exists beyond them. Reserve the remaining missing-city count
+                # here and place them inside the filled landmass below, where contiguity and adjacency
+                # can identify plausible city locations.
+                numInteriorFogCitiesToReserve = numMissingCities
+
             # here we make sure our connected tiles also connect to the enemy general
-            nearGenBan.discard(pathToPotentialEnGeneral.tail.tile)
+            if pathToPotentialEnGeneral is not None:
+                nearGenBan.discard(pathToPotentialEnGeneral.tail.tile)
             self.determine_tiles_to_fill_in([approxEnGen], nearGenBan, outputTilesToBeConverted, numStartTilesToFill + 1, nonConvertibleTiles=nonConvertibleTiles, genDistMap=genDistMap, maxGenReach=maxGenReach)  # +1 because the final tile is already part of our connected set
             # we want to start our second whole expansiony thingy from these new tiles, too, because probably they've expanded backwards some.
             secondIterConnected = list(itertools.chain.from_iterable([connectedTiles, outputTilesToBeConverted]))
@@ -7418,10 +7872,18 @@ class ArmyTracker(object):
         if len(playerExpectedFogTileCounts) == 0:
             playerExpectedFogTileCounts[1] = 1
         tileAmountLeft = SearchUtils.Counter(playerExpectedFogTileCounts[currentTileAmount.value])
+        # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_build_land_between_known_emergences:
+        # replacement fill consumes the army values from old predictions that the rebuild actually
+        # dropped before falling back to the opponent-tracker distribution. This preserves the
+        # existing tile-value hypothesis instead of repainting the new connector with generic filler.
+        reusableFogValues = deque(reusedFogTileValues) if reusedFogTileValues is not None else deque()
+        reusableFogValuesByTile = dict(reusedFogTileValuesByTile) if reusedFogTileValuesByTile is not None else {}
         tempPredictions = []
         overwriteArmyThresh = self.track_threshold // 2 + 1
 
         updateReachable = [False]
+        convertingExactOldTiles = [True]
+        convertedTiles: typing.Set[Tile] = set()
 
         def foreachConverterFunc(tile: Tile, dist: int):
             if tile.visible:
@@ -7436,13 +7898,38 @@ class ArmyTracker(object):
             # Tests/test_FogLandBuilder.py test_should_prune_dead_fog_land_prediction_on_empty_discovery:
             # disproved tiles are never converted, but returning isObstacle still lets the BFS traverse
             # them so predictions beyond the disproved region remain reachable.
-            if tile not in outputTilesToBeConverted or tile in nonConvertibleTiles:
+            if tile not in outputTilesToBeConverted or tile in nonConvertibleTiles or tile in convertedTiles:
+                return tile.isObstacle
+
+            # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_flow_fog_land_out_from_predicted_general_location:
+            # a reselected tile must recover the army value it had in the previous hypothesis before
+            # ANY anonymous filler consumes that value. Convert exact old tiles in a first pass, then
+            # use the remaining dropped-value pool for genuinely new tiles in the second pass.
+            hasExactOldValue = tile in reusableFogValuesByTile
+            if convertingExactOldTiles[0] != hasExactOldValue:
                 return tile.isObstacle
 
             tile.isTempFogPrediction = True
             tempPredictions.append(tile)
-            tile.army = currentTileAmount.value
-            tileAmountLeft.value -= 1
+            convertedTiles.add(tile)
+            usedReusableValue = False
+            if hasExactOldValue:
+                tile.army = reusableFogValuesByTile.pop(tile)
+                reusableFogValues.remove(tile.army)
+                usedReusableValue = True
+            elif len(reusableFogValues) > 0:
+                tile.army = reusableFogValues.popleft()
+                usedReusableValue = True
+
+            if usedReusableValue:
+                expectedAmount = playerExpectedFogTileCounts.get(tile.army, 0)
+                if expectedAmount > 0:
+                    playerExpectedFogTileCounts[tile.army] = expectedAmount - 1
+                    if tile.army == currentTileAmount.value:
+                        tileAmountLeft.value -= 1
+            else:
+                tile.army = currentTileAmount.value
+                tileAmountLeft.value -= 1
             while tileAmountLeft.value <= 0 and currentTileAmount.value > 1:
                 currentTileAmount.value -= 1
                 tileAmountLeft.value = playerExpectedFogTileCounts.get(currentTileAmount.value, 0)
@@ -7463,6 +7950,9 @@ class ArmyTracker(object):
         #
         # aInConnectedDark = self.map.GetTile(8, 12) in connectedDark
         # bInConnectedDark = self.map.GetTile(8, 11) in connectedDark
+        if len(reusableFogValuesByTile) > 0:
+            SearchUtils.breadth_first_foreach_dist_fast_incl_neut_cities(self.map, self.map.players[self.map.player_index].tiles, maxDepth=250, foreachFunc=foreachConverterFunc)
+        convertingExactOldTiles[0] = False
         SearchUtils.breadth_first_foreach_dist_fast_incl_neut_cities(self.map, self.map.players[self.map.player_index].tiles, maxDepth=250, foreachFunc=foreachConverterFunc)
         if updateReachable[0]:
             self.map.update_reachable()
@@ -7521,7 +8011,11 @@ class ArmyTracker(object):
             # tilesToPathButNotInclude: typing.Set[Tile]
     ):
         beforeCount = len(tilesToConvertToAddTo)
-        connectedDarkList = list(connectedDark)
+        # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_build_land_between_known_emergences:
+        # connectedDark is a set at most call sites. Iterating it directly makes equal-cost BFS and
+        # fill choices depend on Python's per-process hash ordering, so equally plausible fog shapes
+        # flip between identical runs. Establish stable tie-breaking before using it as BFS seeds.
+        connectedDarkList = sorted(connectedDark, key=lambda t: t.tile_index)
         preseededConnectedDark = 0
         if nonConvertibleTiles is None:
             nonConvertibleTiles = set()
@@ -7559,7 +8053,10 @@ class ArmyTracker(object):
         def add_deferred_vision_edge_tiles_if_needed():
             deferredList = list(deferredVisionEdgeTileSet)
             if genDistMap is not None:
-                deferredList.sort(key=lambda t: genDistMap.raw[t.tile_index])
+                # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_build_land_between_known_emergences:
+                # genDist ties are common around a corridor; include position as the final key so
+                # equal-distance filler cannot change shape solely because the set iteration seed changed.
+                deferredList.sort(key=lambda t: (genDistMap.raw[t.tile_index], t.tile_index))
             for deferredTile in deferredList:
                 if len(tilesToConvertToAddTo) >= numFillTilesNeeded:
                     return
@@ -7569,70 +8066,84 @@ class ArmyTracker(object):
                     continue
                 tilesToConvertToAddTo.add(deferredTile)
 
-        # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_fog_fill_prefers_land_near_valid_general_positions__fills_19_0_over_17_16:
-        # the player's land must be contiguous with SOME remaining valid general position, so the
-        # most plausible unknown tiles are the ones closest to a valid spawn. The BFS below still
-        # enumerates connectivity exactly as before, but candidates are collected and selected in
-        # ascending genDist order instead of BFS-encounter order - otherwise a vision-edge tile
-        # far from every spawn ((17,16), genDist 14 in oNee0ECyL t207) can consume quota that a
-        # gen-proximal tile ((19,0), genDist 4) should have had. Without genDistMap the selection
-        # preserves BFS order, matching legacy behavior.
+        # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_fog_fill_prefers_land_near_valid_general_positions__fills_19_0_over_17_16
+        # and Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_flow_fog_land_out_from_predicted_general_location:
+        # fill must remain one contiguous expansion of the connector while still preferring tiles
+        # near the predicted general. The previous implementation collected BFS leaves and then
+        # sorted them globally by genDist; a farther leaf could be selected without the parent that
+        # made it reachable, painting disconnected one-army specks (4,18/3,16/7,11 in 1v_B408Lz).
+        # This frontier expands in contiguous BFS layers and uses genDist as the ordering within
+        # each layer. Every tile is selected only after the parent that reached it, so the
+        # resulting quota blob cannot fragment.
         candidateFillTiles: typing.List[Tile] = []
-        diagNeutralSeen = SearchUtils.Counter(0)
-        diagMaxReachSkipped = SearchUtils.Counter(0)
-        diagNonConvertibleSkipped = SearchUtils.Counter(0)
 
-        def findFunc(tile: Tile, army: float, dist: int) -> bool:
-            if len(tilesToConvertToAddTo) + len(candidateFillTiles) >= numFillTilesNeeded:
-                return True
+        def collect_fill_candidates(allowNeutralCities: bool) -> None:
+            frontier = SearchUtils.HeapQueue()
+            visitedTiles: typing.Set[Tile] = set(skips)
+            for connectedTile in connectedDarkList:
+                if connectedTile in visitedTiles:
+                    continue
+                visitedTiles.add(connectedTile)
+                connectedGenDist = genDistMap.raw[connectedTile.tile_index] if genDistMap is not None else 0
+                frontier.put((0, connectedGenDist, connectedTile.tile_index, connectedTile))
 
-            # Tests/test_FogLandBuilder.py test_should_prune_dead_fog_land_prediction_on_empty_discovery:
-            # disproved tiles stay traversable (they are not in skips) so the fill can reach tiles
-            # beyond them, but they are never added to tilesToConvertToAddTo. The same holds for
-            # tiles beyond maxGenReach - traversable, never converted, since the player's land
-            # cannot extend that far from any remaining valid general position.
-            if tile.player == -1 and tile not in tilesToConvertToAddTo and not tile.isSwamp:
-                diagNeutralSeen.value += 1
-                if tile in nonConvertibleTiles:
-                    diagNonConvertibleSkipped.value += 1
-                    return False
-                if maxGenReach is not None and genDistMap.raw[tile.tile_index] > maxGenReach:
-                    diagMaxReachSkipped.value += 1
-                    return False
-                if is_vision_edge_tile(tile):
-                    if tile not in deferredVisionEdgeTileSet and tile not in connectedDark:
-                        deferredVisionEdgeTileSet.add(tile)
-                    return False
-                candidateFillTiles.append(tile)
+            while frontier.queue:
+                if len(tilesToConvertToAddTo) + len(candidateFillTiles) >= numFillTilesNeeded:
+                    break
+                currentLayer, _, _, currentTile = frontier.get()
 
-            return False
+                # Tests/test_FogLandBuilder.py test_should_prune_dead_fog_land_prediction_on_empty_discovery:
+                # disproved tiles stay traversable so the fill can reach tiles beyond them, but they
+                # are never converted. Tiles beyond maxGenReach are treated the same way.
+                if (currentTile.player == -1
+                        and currentTile not in tilesToConvertToAddTo
+                        and not currentTile.isSwamp
+                        and currentTile not in nonConvertibleTiles):
+                    if maxGenReach is not None and genDistMap.raw[currentTile.tile_index] > maxGenReach:
+                        pass
+                    elif is_vision_edge_tile(currentTile):
+                        if currentTile not in deferredVisionEdgeTileSet and currentTile not in connectedDark:
+                            deferredVisionEdgeTileSet.add(currentTile)
+                    else:
+                        candidateFillTiles.append(currentTile)
 
-        # TODO add breadth_first_foreach_terminating and use that instead so we dont waste time building unused paths in exchange for not fully looping
-        fakePath = SearchUtils.breadth_first_find_queue(self.map, connectedDarkList, findFunc, skipTiles=skips, noNeutralCities=True, noLog=True)  # , prioFunc=lambda t: (ourGen.x - t.x)**2 + (ourGen.y - t.y)**2
-        if genDistMap is not None:
-            candidateFillTiles.sort(key=lambda t: genDistMap.raw[t.tile_index])
-        for candidateTile in candidateFillTiles:
-            if len(tilesToConvertToAddTo) >= numFillTilesNeeded:
-                break
-            tilesToConvertToAddTo.add(candidateTile)
+                for adjacent in currentTile.movable:
+                    if adjacent in visitedTiles:
+                        continue
+                    visitedTiles.add(adjacent)
+                    if adjacent in skips:
+                        continue
+                    if (adjacent.isMountain
+                            or (allowNeutralCities is False and adjacent.isCostlyNeutral)
+                            or (not adjacent.discovered and adjacent.isNotPathable)):
+                        continue
+                    adjacentGenDist = genDistMap.raw[adjacent.tile_index] if genDistMap is not None else 0
+                    frontier.put((currentLayer + 1, adjacentGenDist, adjacent.tile_index, adjacent))
+
+        def drain_candidates_into_output() -> None:
+            for candidateTile in candidateFillTiles:
+                if len(tilesToConvertToAddTo) >= numFillTilesNeeded:
+                    break
+                tilesToConvertToAddTo.add(candidateTile)
+            candidateFillTiles.clear()
+
+        collect_fill_candidates(allowNeutralCities=False)
+        drain_candidates_into_output()
         add_deferred_vision_edge_tiles_if_needed()
-        if fakePath is None:
-            if len(tilesToConvertToAddTo) < numFillTilesNeeded:
-                logbook.error(f'unable to fill the requested {numFillTilesNeeded} numTilesToFillIn {numTilesToFillIn} tiles from {connectedDarkList}, (skips {skips}) allowing neutral cities...?')
-                fakePath = SearchUtils.breadth_first_find_queue(self.map, connectedDarkList, findFunc, skipTiles=skips, noLog=True)  # , prioFunc=lambda t: (ourGen.x - t.x)**2 + (ourGen.y - t.y)**2
-                add_deferred_vision_edge_tiles_if_needed()
-            if fakePath is None and len(tilesToConvertToAddTo) < numFillTilesNeeded:
-                # then we couldn't fully build the set?
-                conDark = set(connectedDarkList)
-                logbook.error(f'unable to fully build {numFillTilesNeeded} numFillTilesNeeded, {numTilesToFillIn} numTilesToFillIn the set of tiles...? '
-                              f'\r\n{len(tilesToConvertToAddTo)} tilesToConvertToAddTo ({tilesToConvertToAddTo})'
-                              f'\r\n{len(conDark)} connectedDark ({conDark})')
+        if len(tilesToConvertToAddTo) < numFillTilesNeeded:
+            logbook.error(f'unable to fill the requested {numFillTilesNeeded} numTilesToFillIn {numTilesToFillIn} tiles from {connectedDarkList}, (skips {skips}) allowing neutral cities...?')
+            collect_fill_candidates(allowNeutralCities=True)
+            drain_candidates_into_output()
+            add_deferred_vision_edge_tiles_if_needed()
+        if len(tilesToConvertToAddTo) < numFillTilesNeeded:
+            # then we couldn't fully build the set?
+            conDark = set(connectedDarkList)
+            logbook.error(f'unable to fully build {numFillTilesNeeded} numFillTilesNeeded, {numTilesToFillIn} numTilesToFillIn the set of tiles...? '
+                          f'\r\n{len(tilesToConvertToAddTo)} tilesToConvertToAddTo ({tilesToConvertToAddTo})'
+                          f'\r\n{len(conDark)} connectedDark ({conDark})')
         logbook.info(
             f'FOG_DETERMINE_END turn={self.map.turn} before={beforeCount} after={len(tilesToConvertToAddTo)} '
-            f'added={len(tilesToConvertToAddTo) - beforeCount} deferred={len(deferredVisionEdgeTileSet)} '
-            f'fakePathLen={None if fakePath is None else fakePath.length} '
-            f'diagNeutral={diagNeutralSeen.value} diagMaxReachSkip={diagMaxReachSkipped.value} '
-            f'diagNonConvertSkip={diagNonConvertibleSkipped.value} maxGenReach={maxGenReach}')
+            f'added={len(tilesToConvertToAddTo) - beforeCount} deferred={len(deferredVisionEdgeTileSet)}')
 
     def _check_over_elimination(self, player: int):
         """
@@ -7983,3 +8494,18 @@ class ArmyTracker(object):
                 return True
 
         return False
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

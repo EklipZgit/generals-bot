@@ -1,0 +1,60 @@
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+                         a5   a5   a3   a3   a3   aG49 a3   a4   a4   a6   M                        M
+     M         M    M    a5   a3   a3   a4   a3   M    aC50 M    a4   a4        M
+                    M    a3   a3   a4   a4   a15  a1   M    M    M    a4                  M
+          C40       M    a3   M    a4   M    a4   M              M                   M         M
+               a4   a4   a3   a5   M    a6   a4   M    M         M
+          a4   a4   a5   a3   a4   a4   a6   a6   M                                  M         M
+          a4   M    a2   a2   M    a5        a3   a3   M    M         M    M
+M    M    a2   a2   a2   a2   M    a5   M    a12  a1   a20  a1   M         C50
+a3   a2   a2        M    a2   C48  C48       M    a1   a1   a1   aC28 M    M    C41                 M
+a3        a2   a3   a3   a2   a4        a2   M    a1   a6   M    a2   M    a2   a2
+a3   a3   a2   M    a4   a2   b2   M    a2   a5   a5   a1   M    a2   a2   a2   a2                       M
+a3   C40  a2   a2   a4   a2   b2   a1   a2   M    a1   a15  M    b4   M    a1   a2   M              M
+a3   a2   C41  a2   M    a2   b1   a6   M              C43  M    b4   b4   a6   b5   M         M
+a3   a2   a2   a2   M    M    b1   b1        M    M         M    M    b4   b3   b6             M
+a3   a3   a2                  M    b2   b2   b2   b6   M              b3   b3   M    b1   b1        M
+a3   M    M    M         M    b2   b2   b2   b2   b2   b2   M    M    b3   C50       b1   b1   b1   b1
+a3   a3   b5   b2   M    bG18 b2   b2   b2   bC16 b4   b2   b2   b4   b3   M    M    b1   b1   b1   b1   M
+M    a6   b5   b2   b2   b2   b2   b2   M              M    b2   b2   b3   b4   b1   b1   b1   b1   b1   M
+b5   b5   b5   b2   b2             M                   M         M    b4   b4   b23  M
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+turn=573
+player_index=0
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=1
+mode=1v1
+aUsername=Human.exe
+aStars=71
+aScore=529
+aTiles=118
+aStandingArmy=411
+aCityCount=3
+aGeneral=10,0
+aDead=False
+aLeftGame=False
+aLeftGameTurn=-1
+aAggressionFactor=0
+aDelta25Tiles=12
+aDelta25Score=72
+aCityGainedTurn=0
+aCityLostTurn=0
+aLastSeenMoveTurn=571
+aKnowsKingLocation=False
+bUsername=Chris.P.Bacon
+bStars=31
+bScore=223
+bTiles=70
+bStandingArmy=153
+bCityCount=2
+bGeneral=5,16
+bDead=False
+bLeftGame=True
+bLeftGameTurn=762
+bAggressionFactor=1228.0
+bDelta25Tiles=-6
+bDelta25Score=-5
+bCityGainedTurn=517
+bCityLostTurn=0
+bLastSeenMoveTurn=552
+bKnowsKingLocation=True

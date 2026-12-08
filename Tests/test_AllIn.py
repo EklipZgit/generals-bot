@@ -15,6 +15,7 @@ import logbook
 from BoardAnalyzer import BoardAnalyzer
 from Gather.GatherCapturePlan import GatherCapturePlan
 from BotModules.BotCombatOps import BotCombatOps
+from BotModules.BotRendering import BotRendering
 from BotModules.BotStealthAllIn import BotStealthAllIn, StealthAllInState
 from BotModules.BotStateQueries import BotStateQueries
 from CityAnalyzer import CityAnalyzer
@@ -1208,6 +1209,11 @@ class AllInTests(TestBase):
             allAfkExceptMapPlayer=True)
         simHost.queue_player_moves_str(enemyGeneral.player, "None")
         bot = self.get_debug_render_bot(simHost, general.player)
+        self.assertIsNotNone(bot.committed_quick_kill)
+        self.assertEqual(109, bot.committed_quick_kill_cutoff)
+        dumped = BotRendering.dump_turn_data_to_string(bot)
+        self.assertIn(f'bot_committed_quick_kill={bot.committed_quick_kill}', dumped.splitlines())
+        self.assertIn('bot_committed_quick_kill_cutoff=109', dumped.splitlines())
 
         self.begin_capturing_logging()
         logOutput = io.StringIO()

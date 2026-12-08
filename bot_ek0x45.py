@@ -28,13 +28,16 @@ from Algorithms import MapSpanningUtils, TileIslandBuilder, WatchmanRouteUtils, 
 from Army import Army
 from ArmyAnalyzer import ArmyAnalyzer
 from BehaviorAlgorithms.FlowExpansion import ArmyFlowExpanderV2
-from BehaviorAlgorithms.ExpansionPlanPersistence import PersistedExpansionPlanOption
+from BehaviorAlgorithms.ExpansionPlanPersistence import (
+    PersistedExpansionPlanOption, ReinjectedPlanOption, advance_and_prune_cached_flow_options,
+    classify_last_move)
+from BehaviorAlgorithms.FlowExpansionCaptureOptimizer import FlowExpansionCapturePlan
 # from ArmyEngine import ArmyEngine, ArmySimResult
 from Behavior.ArmyInterceptor import ArmyInterceptor, ArmyInterception, ThreatBlockInfo, InterceptionOptionInfo
 from Behavior.FlowAnalyzer import FlowAnalyzer
-from Behavior.OffenseAnalyzer import OffenseAnalysisMove, OffensiveThreatOptionInfo
+from Behavior.OffenseAnalyzer import OffenseAnalysisMove, OffensiveThreatOptionInfo, OffenseEvasionResult
 from Behavior.ArmyInterceptionModels import MIN_BLOCK_RESERVE_ARMY
-from BehaviorAlgorithms.IterativeExpansion import ArmyFlowExpander, FlowExpansionPlanOptionCollection
+from BehaviorAlgorithms.IterativeExpansion import ArmyFlowExpander, FlowExpansionPlanOptionCollection, ITERATIVE_EXPANSION_EN_CAP_VAL
 from BehaviorAlgorithms.LaunchPlanOption import LaunchPlanOption
 from CityAnalyzer import CityAnalyzer, CityScoreData
 from Communication import TeammateCommunicator, TileCompressor
@@ -155,12 +158,24 @@ class EklipZBot(object):
         self.curPath: Path | None = None
         self.last_move: Move | None = None
         self.curPathPrio = -1
+        # Board turn for which the committed segmented curPath was last advanced by
+        # the actually-submitted prior move.  init_turn reconciles a segmented
+        # curPath exactly once per turn and stamps this; a txtmap resume restores it
+        # to the dumped turn so an already-advanced snapshot is not advanced twice.
+        self.flow_cur_path_advanced_turn: int = -1
         self.gathers = 0
         self.attacks = 0
 
         self.leafMoves: typing.List[Move] = []
         """All frontier leaves that border an enemy or neutral tile, regardless of whether the tile has enough army to capture the adjacent. These are expansion/gather-plan-extension inputs, not gather-tree leaf-ordering moves."""
         self.captureLeafMoves: typing.List[Move] = []
+        self.round_capture_leaf_moves: typing.List[Move] | None = None
+        """The captureLeafMoves snapshot frozen at the start of the current 50-turn round.
+       Gather-matrix penalties read this instead of the live re-ranked list so leaf
+       penalties cannot flicker turn-to-turn inside a round. None = never snapshotted
+       (pre-first-scan or legacy resume); consumers fall back to the live list then.
+       Round-trips through txtmap (bot_round_capture_leaf_moves)."""
+        self.round_capture_leaf_moves_round: int = -1
         """All frontier leaf moves that can capture the adjacent. These are expansion inputs, not gather-tree leaf-ordering moves."""
 
         self.targetPlayerLeafMoves: typing.List[Move] = []
@@ -320,6 +335,7 @@ class EklipZBot(object):
         self.intercept_plans: typing.Dict[Tile, ArmyInterception] = {}
         self.offense_evasion_options: list[OffensiveThreatOptionInfo] = []
         self.offense_evasion_sources_by_blocker: dict[Tile, set[Tile]] = {}
+        self.offense_micro_results: dict[Tile, OffenseEvasionResult] = {}
 
         self.generalApproximations: typing.List[typing.Tuple[float, float, int, Tile | None]] = []
         """
@@ -433,6 +449,10 @@ class EklipZBot(object):
         self._should_recalc_tile_islands: bool = False
         self.last_flow_expander: ArmyFlowExpander | None = None
         self.last_flow_opt_collection: FlowExpansionPlanOptionCollection | None = None
+        # Tiles with ownership or unexplained interaction deltas in the map update that
+        # started this turn. Passive production increments are deliberately absent; the
+        # flow-option cache invalidation consumes and clears this set in init_turn.
+        self.tile_delta_tiles_this_turn: typing.Set[Tile] = set()
         self.armyTracker: ArmyTracker = None
         self.army_interceptor: ArmyInterceptor = None
         self.win_condition_analyzer: WinConditionAnalyzer = None
@@ -742,6 +762,20 @@ class EklipZBot(object):
                 self.history.move_history[self._map.turn] = []
             self.history.move_history[self._map.turn].append(move)
 
+            # A committed segmented curPath keeps independent executable segment
+            # heads, so the actually-submitted move is classified against every head
+            # (not just the first flat move).  An out-of-order/non-head source or a
+            # wrong-dest/half spend from a head breaks that segment's dependency, so
+            # invalidate the stored plan on this same board now instead of letting
+            # next turn's init_turn pop a head whose feed never ran.  A matched head
+            # or unrelated move leaves the plan for init_turn to advance; no pop
+            # happens here - advancement is init_turn's job, once per board turn.
+            if move is not None and self.curPath is not None and self.curPath.flow_paths:
+                _seg_match, _seg_invalid = classify_last_move(self.curPath.flow_paths, move)
+                if _seg_invalid:
+                    self.curPath = None
+                    self.curPathPrio = -1
+
             BotRendering.prep_view_info_for_render(self, move)
 
         return move
@@ -751,6 +785,23 @@ class EklipZBot(object):
         if self._map.is_chess_clock and self.lastTurnStartTime != 0 and self.last_init_turn == self._map.turn:
             return round(time.perf_counter() - self.lastTurnStartTime, 3)
         return round(self.perf_timer.get_elapsed_since_update(self._map.turn), 3)
+
+    def get_last_executed_move(self) -> Move | None:
+        """
+        The move we actually EXECUTED last turn, inferred by the client map's delta
+        analysis (MapBase._apply_last_player_move validates the submission against
+        observed unexplained army/ownership deltas and yields None when the move was
+        dropped, fully cancelled by a mutual attack, or killed with priority at the
+        source). history.move_history records submissions instead - a submitted move
+        proves nothing about the board, so cross-turn plan advancement must use this.
+        """
+        lastMoveTuple = self._map.players[self._map.player_index].last_move
+        if lastMoveTuple is None:
+            return None
+        source, dest, moveHalf = lastMoveTuple
+        if source is None or dest is None:
+            return None
+        return Move(source, dest, moveHalf)
 
     # STEP2: Stay in EklipZBotV2.py. Core turn initialization/orchestration entrypoint spanning trackers, analyzers, communications, targeting, and caches; keep on shell and delegate sub-steps later.
     def init_turn(self, secondAttempt=False):
@@ -781,6 +832,7 @@ class EklipZBot(object):
         self.contest_city_plan_option = None
         self.contested_city_recapture_plan_options = []
         self.cities_for_preemptive_recapture = {}
+        self.offense_micro_results.clear()
 
         self.was_defending_economy = self.defend_economy
         self.defend_economy = False
@@ -874,6 +926,60 @@ class EklipZBot(object):
 
         if self._map.turn - 1 in self.history.move_history:
             lastMove = self.history.move_history[self._map.turn - 1][0]
+
+        # Tests/test_Expansion.py::ExpansionTests.test_should_continue_flow_expansion_plan_after_first_move
+        # The high-priority flank/vision path can consume last turn's flow-expansion
+        # options before the main expansion solver runs. Those options must therefore be
+        # reconciled with the just-applied board update here, at the true start of the
+        # turn: pop the one option whose first hop we executed, and discard every option
+        # invalidated by any other ownership/interaction delta.
+        if self.last_flow_opt_collection is not None:
+            # Pass the live map/player/bonus so segmented flow options are not only
+            # advanced by the executed segment head but also revalued on the current
+            # board (ownership/army/legality) instead of keeping last turn's stale
+            # econValue.  Score the early revalue with the flow expander's own
+            # bonus_capture_point_matrix rather than get_expansion_weight_matrix:
+            # building that matrix here would cache _expansion_value_matrix before
+            # this turn's army/board/target state is refreshed and could skew the
+            # main knapsack's later scoring.  The knapsack still computes its own
+            # current weight matrix unchanged when it runs.
+            advance_and_prune_cached_flow_options(
+                self.last_flow_opt_collection.expansion_options,
+                self.tile_delta_tiles_this_turn,
+                self.get_last_executed_move(),
+                map=self._map,
+                player_index=self.player.index,
+                bonus_matrix=(self.last_flow_expander.bonus_capture_point_matrix
+                              if self.last_flow_expander is not None else None),
+                en_cap_val=ITERATIVE_EXPANSION_EN_CAP_VAL)
+        self.tile_delta_tiles_this_turn.clear()
+
+        # Advance a committed segmented curPath exactly once per board turn by the
+        # move actually executed on the prior turn.  get_last_executed_move is the
+        # delta-validated executed move (None when the submission was dropped or
+        # cancelled), so a non-executed move never consumes a segment head.
+        # flow_cur_path_advanced_turn guards the txtmap-resume case: a snapshot
+        # restored already carrying this turn's advance is skipped, while a live
+        # dump (always taken after init_turn) re-loads with the field equal to the
+        # saved turn and is likewise not re-advanced.  An invalidating move or an
+        # exhausted plan clears curPath+prio; nothing is re-installed automatically.
+        if (self.curPath is not None
+                and self.curPath.flow_paths
+                and self.flow_cur_path_advanced_turn != self._map.turn):
+            _cur_move = self.get_last_executed_move()
+            if _cur_move is not None:
+                _cur_match, _cur_invalid = classify_last_move(self.curPath.flow_paths, _cur_move)
+                if _cur_invalid:
+                    self.curPath = None
+                    self.curPathPrio = -1
+                elif _cur_match is not None and isinstance(
+                        self.curPath, (FlowExpansionCapturePlan, ReinjectedPlanOption)):
+                    _popped = self.curPath.pop_flow_segment_head(_cur_match)
+                    if (_popped is None or self.curPath.length <= 0
+                            or self.curPath.get_first_move() is None):
+                        self.curPath = None
+                        self.curPathPrio = -1
+            self.flow_cur_path_advanced_turn = self._map.turn
 
         with self.perf_timer.begin_move_event(f'ArmyTracker Move/Emerge'):
             self.armies_moved_this_turn = []
@@ -1395,6 +1501,22 @@ class EklipZBot(object):
                 self.viewInfo.add_info_line(
                     f'EXP OA SCOUT {final_move}: {len(option.scout_reveals)} possible general positions '
                     f'in {option.length}t ({option.econValue:.1f}v)')
+            # Tests/test_OffenseAnalyzer.py::test_should_keep_forcing_after_enemy_blocker_enters_fog
+            # A selected kill threat keeps its fog blockers' interception forecasts alive:
+            # prepend the certified forcing walk and drop stale expectedPaths that would
+            # either repeat that same first hop or backtrack toward the blocker's origin,
+            # while unrelated hypotheses (e.g. the 5,13 lane) are preserved.
+            if option is not None and option.is_kill_threat and not final_move.move_half:
+                for army, intercept in option.forcing_intercept_paths:
+                    if army.tile.visible or self.armyTracker.armies.get(army.tile) is not army:
+                        continue
+                    backtrack = army.path.tail.prev.tile if army.path is not None and army.path.tail is not None and army.path.tail.prev is not None else None
+                    army.expectedPaths = [intercept.clone(), *(
+                        path for path in army.expectedPaths
+                        if path.length > 0 and path.start.tile == army.tile
+                        and path.start.next.tile != intercept.start.next.tile
+                        and path.start.next.tile != backtrack
+                    )]
         return final_move
 
     # STEP2: Stay in EklipZBotV2.py. Central post-prep decision tree coordinating combat, defense, city capture, expansion, and continuation logic; keep on shell and delegate subroutines out.
@@ -2607,6 +2729,28 @@ class EklipZBot(object):
                 self.info(f'Playing deferred opt {deferred[0]} because no non-deferred found')
                 return deferred[0]
 
+            # Tests/test_Expansion.py::ExpansionTests.test_should_not_defer_usable_launch_into_round_end:
+            # every non-launch move source has now failed: quickExpand, quick-capture, the main
+            # gather, the selected-option shortcut, and every other bundle option above. When the
+            # knapsack-winning plan is a launch held only by its launch_turn scheduling gate,
+            # holding it longer is pure waste - in the fQ6kJJI6Q t76 repro the bot no-opd 6 straight
+            # turns waiting for t82 while the enemy regenned, and the launch was the only productive
+            # use of the army (a launch chain self-uses regen as the general feeds the moving
+            # column). Move launch timing down to now and trigger the launch; never in FFA, where
+            # holding back while others fight is correct.
+            if (isinstance(selectedOption, LaunchPlanOption)
+                    and selectedOption.launch_turn > self._map.turn
+                    and self._map.remainingPlayers <= 2):
+                launchMove = selectedOption.get_first_move()
+                if (launchMove is not None and launchMove.source.player == self._map.player_index
+                        and launchMove.source.army > 1
+                        and BotPathingUtils.is_move_safe_valid(self, launchMove)):
+                    self.timings.launchTiming = self._map.cycleTurn
+                    selectedOption.launch_turn = self._map.turn
+                    self.viewInfo.add_info_line(
+                        f'EXP LAUNCH TIMING MOVED TO NOW - no other move to play, committing launch {selectedOption.econValue:.1f}v/{selectedOption.length}t')
+                    return BotExpansionOps.commit_launch(self, selectedOption, launchMove)
+
         if not BotStateQueries.is_all_in(self):
             with self.perf_timer.begin_move_event(f'No move found leafMove'):
                 leafMove = BotExpansionOps.find_leaf_move(self, self.leafMoves)
@@ -2882,6 +3026,19 @@ class EklipZBot(object):
 
         self.captureLeafMoves = BotExpansionOps.prioritize_expansion_leaves(self, self.captureLeafMoves, distPriorityMap=self.board_analysis.shortest_path_distances)
 
+        # Tests/test_Gather.py::GatherTests.test_should_not_late_gather_through_drained_1s:
+        # freeze the prioritized capture-leaf list for the rest of the 50-turn round.
+        # The live list re-ranks and re-counts every turn (24 -> 23 -> 21 leaves across
+        # three turns in that fixture), which flickered the -0.5/army gather penalties on
+        # border tiles and re-priced gather items mid-execution, contributing to the
+        # chain-direction flip-flop. The snapshot refreshes only when the round number
+        # advances (army bonus turn boundary); a fresh resume with no serialized snapshot
+        # captures the first scanned turn and freezes from there.
+        currentRound = self._map.turn // 50
+        if self.round_capture_leaf_moves is None or self.round_capture_leaf_moves_round != currentRound:
+            self.round_capture_leaf_moves = list(self.captureLeafMoves)
+            self.round_capture_leaf_moves_round = currentRound
+
     def _calculate_target_player_considering_dead_current_target(self) -> int:
         """Return the next target player, preferring the current dead target's living teammate before normal targeting."""
         if self.targetPlayer != -1 and self._map.players[self.targetPlayer].dead:
@@ -3088,6 +3245,7 @@ class EklipZBot(object):
         self.has_misty_veil_modifier = self._map.modifiers_by_id[MODIFIER_MISTY_VEIL]
 
         self._map.notify_city_found.append(lambda tile: BotEventHandlers.handle_city_found(self, tile))
+        self._map.notify_tile_deltas.append(lambda tile: self.tile_delta_tiles_this_turn.add(tile))
         self._map.notify_tile_captures.append(lambda tile: BotEventHandlers.handle_tile_captures(self, tile))
         self._map.notify_tile_discovered.append(lambda tile: BotEventHandlers.handle_tile_discovered(self, tile))
         self._map.notify_tile_vision_changed.append(lambda tile: BotEventHandlers.handle_tile_vision_change(self, tile))

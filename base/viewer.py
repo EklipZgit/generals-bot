@@ -352,6 +352,41 @@ class GeneralsViewer(object):
 
         return bottomPos, leftPos, rightPos, topPos, alignTop, alignLeft
 
+    def _get_latest_update_collapsing_backlog(self, block: bool, timeout: float) -> tuple[ViewInfo | None, MapBase | None, bool]:
+        """
+        Get the newest renderable viewer update, discarding stale queued frames when rendering has fallen behind.
+
+        Completion updates are terminal control messages rather than renderable frames. If a completion sentinel
+        sits behind queued map frames, the newest map frame is still returned so the viewer can render the final
+        board once before exiting.
+
+        @param block: Whether the first queue read may block.
+        @param timeout: Timeout in seconds for the first queue read.
+        @return: The newest renderable viewInfo/map pair and whether any drained update completed the game.
+        """
+        # UnitTests/test_ViewerHostFailFast.py::ViewerUpdateLoopTests.test_backlog_drain_preserves_newest_renderable_update_before_complete:
+        # Replaying every queued frame makes the live viewer fall permanently behind a 0.5s/tick game; only the
+        # newest board state is useful once a backlog exists, but a final map frame must survive a None completion sentinel.
+        viewInfo, map, isComplete = self._inbound_update_queue.get(block=block, timeout=timeout)
+        newestViewInfo = viewInfo
+        newestMap = map
+        sawComplete = isComplete
+
+        while True:
+            try:
+                nextViewInfo, nextMap, nextIsComplete = self._inbound_update_queue.get(block=False)
+            except queue.Empty:
+                break
+
+            if nextMap is not None:
+                newestViewInfo = nextViewInfo
+                newestMap = nextMap
+            sawComplete = sawComplete or nextIsComplete
+            if nextIsComplete:
+                break
+
+        return newestViewInfo, newestMap, sawComplete
+
     def run_main_viewer_loop(self, alignTop=True, alignLeft=True):
         MapBase.DO_NOT_RANDOMIZE = True
         termSec = VIEWER_ZOMBIE_TIMEOUT_SECONDS
@@ -411,8 +446,9 @@ class GeneralsViewer(object):
             try:
                 if not self.noLog:
                     logbook.info("GeneralsViewer waiting for queue event:")
-                viewInfo, map, isComplete = self._inbound_update_queue.get(block=True, timeout=1.0)
-                self._map = map
+                viewInfo, map, isComplete = self._get_latest_update_collapsing_backlog(block=True, timeout=1.0)
+                if map is not None:
+                    self._map = map
                 thisUpdateTime = time.perf_counter()
                 diff = thisUpdateTime - self.last_update_received
                 medianUpdateTime = lastWindowUpdateSum / renderIntervalAvgWindow
@@ -435,36 +471,41 @@ class GeneralsViewer(object):
                     lastWindowUpdateSum = lastWindowUpdateSum + diff - rollingUpdateWindow.get()
                     rollingUpdateWindow.put(diff)
 
-                self.updateGrid(viewInfo, map)
+                if map is not None:
+                    self.updateGrid(viewInfo, map)
 
-                sleepFor = max(expectedRenderTime - thisUpdateTime - 0.025, self._min_sleep_time)
-                if sleepFor > 0:
-                    logbook.info(f"GeneralsViewer sleeping for {sleepFor:.3f} calculated expected render {expectedRenderTime:.3f} from medianUpdateTime {medianUpdateTime:.3f} based on lastWindowUpdateSum {lastWindowUpdateSum:.3f}")
-                    time.sleep(sleepFor)
+                    sleepFor = max(expectedRenderTime - thisUpdateTime - 0.025, self._min_sleep_time)
+                    if sleepFor > 0:
+                        logbook.info(f"GeneralsViewer sleeping for {sleepFor:.3f} calculated expected render {expectedRenderTime:.3f} from medianUpdateTime {medianUpdateTime:.3f} based on lastWindowUpdateSum {lastWindowUpdateSum:.3f}")
+                        time.sleep(sleepFor)
 
-                start = time.perf_counter()
-                if not self.noLog:
-                    logbook.info("GeneralsViewer drawing _grid:")
-                try:
-                    self._drawGrid()
-                except Exception as ex:
-                    errorMessage = f'VIEWER ERROR {traceback.format_exc()}'
-                    logbook.error(errorMessage)
-                    self._event_queue.put(('ERROR', errorMessage))
-
-                self.last_render_time = start
-
-                if not self.noLog:
-                    logbook.info(f"GeneralsViewer drawing _grid took {time.perf_counter() - start:.3f}")
-
-                if not self.noLog:
                     start = time.perf_counter()
-                    logbook.info("GeneralsViewer saving image:")
-                    self.save_image()
+                    if not self.noLog:
+                        logbook.info("GeneralsViewer drawing _grid:")
+                    try:
+                        self._drawGrid()
+                    except Exception as ex:
+                        errorMessage = f'VIEWER ERROR {traceback.format_exc()}'
+                        logbook.error(errorMessage)
+                        self._event_queue.put(('ERROR', errorMessage))
 
-                    logbook.info(f"GeneralsViewer saving image took {time.perf_counter() - start:.3f}")
+                    self.last_render_time = start
 
-                    gc.collect()
+                    if not self.noLog:
+                        logbook.info(f"GeneralsViewer drawing _grid took {time.perf_counter() - start:.3f}")
+
+                    if not self.noLog:
+                        start = time.perf_counter()
+                        logbook.info("GeneralsViewer saving image:")
+                        self.save_image()
+
+                        logbook.info(f"GeneralsViewer saving image took {time.perf_counter() - start:.3f}")
+
+                    # UnitTests/test_ViewerHostFailFast.py::ViewerUpdateLoopTests.test_viewer_loop_collapses_backlog_and_only_collects_generation_zero:
+                    # Each queued map is a large cyclic object graph that must be collected, but a full generation-2
+                    # scan cost ~0.5-0.8s/frame in live games and alone pushed the viewer permanently behind real time.
+                    # Generation-zero collection reclaims the young per-frame cycles without scanning every live object.
+                    gc.collect(0)
             except queue.Empty:
                 elapsed = time.perf_counter() - self.last_update_received
                 if not self.noLog:

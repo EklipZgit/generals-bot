@@ -954,6 +954,12 @@ class EklipZBot(object):
                 en_cap_val=ITERATIVE_EXPANSION_EN_CAP_VAL)
         self.tile_delta_tiles_this_turn.clear()
 
+        # Tests/test_FFA.py::FFATests.test_should_expand_without_zero_turn_options:
+        # The flow cache advances shared city paths in place, even on turns that skip
+        # rebuilding city options. A finished path must not retain its capture value in expansion.
+        if self.city_capture_plan_option is not None and self.city_capture_plan_option.length <= 0:
+            self.city_capture_plan_option = None
+
         # Advance a committed segmented curPath exactly once per board turn by the
         # move actually executed on the prior turn.  get_last_executed_move is the
         # delta-validated executed move (None when the submission was dropped or

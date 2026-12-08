@@ -613,7 +613,8 @@ class ArmyFlowExpanderV2:
         # Process additional_options (intercepts, etc.) into MKCP-compatible format
         external_options: list[ExternalPlanOption] = []
         if additional_options:
-            external_options = self._convert_additional_options_to_external(additional_options, turns)
+            with self.perf_timer.begin_move_event('FE phase3.5 prepare external options'):
+                external_options = self._convert_additional_options_to_external(additional_options, turns)
 
         # Phase 4: Solve grouped knapsack for turn budget (includes external options like intercepts)
         with self.perf_timer.begin_move_event('V2 phase4 _solve_grouped_knapsack'):
@@ -3688,39 +3689,40 @@ class ArmyFlowExpanderV2:
         )
         if self.plan_solver != PlanSolver.MkcpPlusGreedyConflictResolution:
             with self.perf_timer.begin_move_event(f'{str(self.plan_solver).split(".")[-1]} solve_tile_plan_options'):
-                # negligible cost
-                tile_plan_options = [
-                    GenericTilePlanOption(
-                        item=item,
-                        length=weights[index],
-                        tileSet={
-                            self.map.tiles_by_index[tile_index]
-                            for tile_index in item_tile_sets[index]
-                        },
-                        econValue=econ_values[index],
-                        army_source_key=army_source_keys[index],
-                        army_spent=army_spents[index])
-                    for index, item in enumerate(items)
-                ]
+                with self.perf_timer.begin_move_event('FE phase4 prepare tile-plan solver input'):
+                    # negligible cost
+                    tile_plan_options = [
+                        GenericTilePlanOption(
+                            item=item,
+                            length=weights[index],
+                            tileSet={
+                                self.map.tiles_by_index[tile_index]
+                                for tile_index in item_tile_sets[index]
+                            },
+                            econValue=econ_values[index],
+                            army_source_key=army_source_keys[index],
+                            army_spent=army_spents[index])
+                        for index, item in enumerate(items)
+                    ]
 
-                # Tests/test_Expansion.py::ExpansionTests.test_should_flow_edge_2_to_close_neutral_not_march_8_tiles_to_8_2:
-                # econ price per *excess* queue turn a plan occupies vs the
-                # shortest same-army-source alternative that spends comparable
-                # army (see GatherCaptureGroupKnapsacker._get_tile_plan_option_objective_values),
-                # scaled by the 85th-percentile owned tile army. On an early
-                # board of 1s a freed queue turn immediately funds fresh general
-                # production (and earlier enemy-land army sinking), so short
-                # plans that spend all their army can outbid slightly-higher-econ
-                # long ones; on a developed board (pct85 >= 3) large stacks make
-                # the queue turn itself the resource and the price phases out.
-                # Linear between: pct85=1 -> 0.45, pct85=3 -> 0.
-                ownedArmies: list[int] = sorted(
-                    tile.army
-                    for tile in self.map.players[self.map.player_index].tiles)
-                pct85Army: int = ownedArmies[min(len(ownedArmies) - 1, int(0.85 * len(ownedArmies)))] if len(ownedArmies) > 0 else 0
-                freedTurnPrice: float = 0.45 * max(0.0, min(1.0, (3.0 - pct85Army) / 2.0))
-                if self.log_debug:
-                    logbook.info(f'Grouped knapsack freed-turn price={freedTurnPrice:.3f}/turn (pct85 owned tile army={pct85Army})')
+                    # Tests/test_Expansion.py::ExpansionTests.test_should_flow_edge_2_to_close_neutral_not_march_8_tiles_to_8_2:
+                    # econ price per *excess* queue turn a plan occupies vs the
+                    # shortest same-army-source alternative that spends comparable
+                    # army (see GatherCaptureGroupKnapsacker._get_tile_plan_option_objective_values),
+                    # scaled by the 85th-percentile owned tile army. On an early
+                    # board of 1s a freed queue turn immediately funds fresh general
+                    # production (and earlier enemy-land army sinking), so short
+                    # plans that spend all their army can outbid slightly-higher-econ
+                    # long ones; on a developed board (pct85 >= 3) large stacks make
+                    # the queue turn itself the resource and the price phases out.
+                    # Linear between: pct85=1 -> 0.45, pct85=3 -> 0.
+                    ownedArmies: list[int] = sorted(
+                        tile.army
+                        for tile in self.map.players[self.map.player_index].tiles)
+                    pct85Army: int = ownedArmies[min(len(ownedArmies) - 1, int(0.85 * len(ownedArmies)))] if len(ownedArmies) > 0 else 0
+                    freedTurnPrice: float = 0.45 * max(0.0, min(1.0, (3.0 - pct85Army) / 2.0))
+                    if self.log_debug:
+                        logbook.info(f'Grouped knapsack freed-turn price={freedTurnPrice:.3f}/turn (pct85 owned tile army={pct85Army})')
                 # Tests/test_Expansion.py::ExpansionTests.test_should_solve_expansion_cpsat_knapsack_quickly:
                 # dominance + greedy-cap prune keeps the solver feed near its old
                 # ~150-option scale on boards where prefix enumeration explodes.
@@ -4081,16 +4083,17 @@ class ArmyFlowExpanderV2:
         # adjacency inside the selected tile sets.
         friendly_border = {t for t in friendly_tiles if island_by_tile.get(t) == border_pair.friendly_island_id}
         target_border = {t for t in target_side_tiles if island_by_tile.get(t) == border_pair.target_island_id}
-        spines = find_flow_expansion_spines(
-            friendly_tiles, target_side_tiles, friendly_border, target_border,
-            asPlayer, can_enter)
-        if spines is None:
-            friendly_border = {t for t in friendly_tiles if any(a in target_side_tiles for a in t.movable)}
-            target_border = {t for t in target_side_tiles if any(a in friendly_tiles for a in t.movable)}
-            if friendly_border and target_border:
-                spines = find_flow_expansion_spines(
-                    friendly_tiles, target_side_tiles, friendly_border, target_border,
-                    asPlayer, can_enter)
+        with self.perf_timer.begin_move_event('FE phase5 find capture and gather spines'):
+            spines = find_flow_expansion_spines(
+                friendly_tiles, target_side_tiles, friendly_border, target_border,
+                asPlayer, can_enter)
+            if spines is None:
+                friendly_border = {t for t in friendly_tiles if any(a in target_side_tiles for a in t.movable)}
+                target_border = {t for t in target_side_tiles if any(a in friendly_tiles for a in t.movable)}
+                if friendly_border and target_border:
+                    spines = find_flow_expansion_spines(
+                        friendly_tiles, target_side_tiles, friendly_border, target_border,
+                        asPlayer, can_enter)
         if spines is None:
             return None
 
@@ -4204,11 +4207,13 @@ class ArmyFlowExpanderV2:
 
         # Path search treats target-crossable friendly islands as traversable
         # target-side tiles; the split solver only spends real captures.
-        splits = find_flow_expansion_border_splits(
-            spines, friendly_tiles, capture_tiles, island_by_tile, army_at,
-            expected_overkill, can_enter, selection_is_viable=main_is_viable)
+        with self.perf_timer.begin_move_event('FE phase5 search disjoint border splits'):
+            splits = find_flow_expansion_border_splits(
+                spines, friendly_tiles, capture_tiles, island_by_tile, army_at,
+                expected_overkill, can_enter, selection_is_viable=main_is_viable)
 
-        main_plan = build_main_plan(splits)
+        with self.perf_timer.begin_move_event('FE phase5 build main trunk plan'):
+            main_plan = build_main_plan(splits)
         if main_plan is None:
             return None
         plans_out: list[Gather.GatherCapturePlan] = [main_plan]
@@ -4309,27 +4314,28 @@ class ArmyFlowExpanderV2:
                or (t.player >= 0
                    and self.map.team_ids_by_player_index[t.player] != our_team)
                for t in target_x):
-            route = optimize_flow_expansion_capture(
-                self.map, asPlayer, trunk, first_eligible, friend_x, target_x,
-                # The legacy per-anchor gather callback is superseded by
-                # schedule_for, which owns the whole executable schedule; the
-                # old direct-optimizer API still requires a callable, so pass
-                # an empty reservation map (never consulted when schedule_for
-                # is present).
-                lambda _reserved: {},
-                army_at, can_enter,
-                main_budget,
-                max(0, remaining_quota),
-                # Orphan donors cover every friendly tile this plan relies
-                # on - including gather-side tiles outside the BFS window
-                # and originally-owned target pass-throughs - so a detour
-                # that strands their army is charged against the shared
-                # overkill budget. They join reachability only, never the
-                # candidate pool.
-                orphan_friendly=((friendly_tiles | {
-                    t for t in target_x if t.player == asPlayer})
-                    - set(trunk) - split_friendly),
-                schedule_for=schedule_for)
+            with self.perf_timer.begin_move_event('FE phase5 optimize capture route (includes gather scheduling)'):
+                route = optimize_flow_expansion_capture(
+                    self.map, asPlayer, trunk, first_eligible, friend_x, target_x,
+                    # The legacy per-anchor gather callback is superseded by
+                    # schedule_for, which owns the whole executable schedule; the
+                    # old direct-optimizer API still requires a callable, so pass
+                    # an empty reservation map (never consulted when schedule_for
+                    # is present).
+                    lambda _reserved: {},
+                    army_at, can_enter,
+                    main_budget,
+                    max(0, remaining_quota),
+                    # Orphan donors cover every friendly tile this plan relies
+                    # on - including gather-side tiles outside the BFS window
+                    # and originally-owned target pass-throughs - so a detour
+                    # that strands their army is charged against the shared
+                    # overkill budget. They join reachability only, never the
+                    # candidate pool.
+                    orphan_friendly=((friendly_tiles | {
+                        t for t in target_x if t.player == asPlayer})
+                        - set(trunk) - split_friendly),
+                    schedule_for=schedule_for)
 
         # Every ordinary real crossover plan emits an explicit segmented
         # schedule (gather + capture) carrying real flow_paths, whether or not
@@ -4359,7 +4365,8 @@ class ArmyFlowExpanderV2:
                     tuple(Move(a, b) for a, b in zip(prefix_tiles, prefix_tiles[1:])),
                     tuple(Move(a, b) for a, b in zip(main_tiles, main_tiles[1:])),
                 )
-                base_sched = schedule_for(base_geom)
+                with self.perf_timer.begin_move_event('FE phase5 schedule baseline gathers'):
+                    base_sched = schedule_for(base_geom)
                 if len(base_sched.moves) <= main_budget:
                     fallback_route = FlowExpansionCaptureRoute(
                         capture_paths=(tuple(Move(a, b) for a, b in
@@ -4392,10 +4399,11 @@ class ArmyFlowExpanderV2:
                         paths=baseline_paths)
                     explicit_plan = FlowExpansionCapturePlan(main_plan, active_route)
             if prune_ok and active_route is not None:
-                explicit_plan = self._prune_routed_gather_schedule(
-                    explicit_plan, active_route, asPlayer,
-                    main_plan, splits, main_budget, capture_tiles,
-                    expected_overkill, split_targets)
+                with self.perf_timer.begin_move_event('FE phase5 prune and revalidate gathers'):
+                    explicit_plan = self._prune_routed_gather_schedule(
+                        explicit_plan, active_route, asPlayer,
+                        main_plan, splits, main_budget, capture_tiles,
+                        expected_overkill, split_targets)
             # Explicit routed plans report exact coverage only; drop the
             # flow-estimated approximate captures the base plan carried so
             # unused targets are never claimed.
@@ -4406,12 +4414,14 @@ class ArmyFlowExpanderV2:
         # gather router is adopted only when it reproduces the exact footprint
         # within budget, otherwise their already-exact compiled moves are
         # wrapped into contiguous runs.
-        for idx, split in enumerate(splits):
-            if idx + 1 < len(plans_out):
-                explicit_split = self._explicit_disjoint_split_plan(
-                    split, plans_out[idx + 1], asPlayer, can_enter, main_budget)
-                if explicit_split is not None:
-                    plans_out[idx + 1] = explicit_split
+        if splits:
+            with self.perf_timer.begin_move_event('FE phase5 schedule disjoint split gathers'):
+                for idx, split in enumerate(splits):
+                    if idx + 1 < len(plans_out):
+                        explicit_split = self._explicit_disjoint_split_plan(
+                            split, plans_out[idx + 1], asPlayer, can_enter, main_budget)
+                        if explicit_split is not None:
+                            plans_out[idx + 1] = explicit_split
 
         # Econ: base+priority weight per actual covered target, residual
         # (city premium) preserved only over retained enemy cities.

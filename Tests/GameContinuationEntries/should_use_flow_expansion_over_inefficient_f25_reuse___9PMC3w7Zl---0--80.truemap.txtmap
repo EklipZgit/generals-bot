@@ -1,0 +1,63 @@
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+C41            M         a1   M    M    a1   a1   a1   aG19 a1   a1   C42  M         M    M
+                    M    a1   a1   a1   a1   a1   a1   a1   a1   a1             M
+     M              a1   a1   a1   M    M    a1   a1   a1   a1   M         M
+     M              M    a1   a1   a1   a1   a1   M    a1   a1   M
+               a1   a1   a1   M    a1   a1   a1        a1                  M    C40
+                                   M    a1   M    C44  a1
+          M                   a1   a1   a1   a1   a1
+          C49       M    M    a1   a1             M                        M
+          M    M              a1   b14  M                        M    M         M
+                         b1   b1   b1             M    M    M                        C49  M
+M                        b1   b1   b1        M    M    b1   b1   M
+                    b1   b1   b1   b1   M              b1   b1   M    M                   M
+                    b1   b1   b1   b1   C44  b1   b1   M    b1   b1
+C40  M              b1   b1   b1   b1   b1   b1   b1   b1   b1   M
+     M              b1   b1   b1        b1   M    M    b1   b1   M                   M    M
+          M    M    M         b1   M              M         M              M
+M    b1   b1   b1   b1   b1   bG6  M    M                             M         C41  M
+                         M    b1   M              M
+                    C42       M         M    M         M         M    M
+                    M                                       M              M
+M                                  M                   M
+                    M
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+turn=80
+player_index=0
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=1
+mode=1v1
+aUsername=Human.exe
+aStars=74
+aScore=65
+aTiles=47
+aStandingArmy=18
+aCityCount=1
+aGeneral=11,0
+aDead=False
+aLeftGame=True
+aLeftGameTurn=464
+aAggressionFactor=0
+aDelta25Tiles=39
+aDelta25Score=49
+aCityGainedTurn=0
+aCityLostTurn=0
+aLastSeenMoveTurn=80
+aKnowsKingLocation=False
+bUsername=imp25
+bStars=57
+bScore=64
+bTiles=46
+bStandingArmy=18
+bCityCount=1
+bGeneral=6,16
+bDead=False
+bLeftGame=False
+bLeftGameTurn=-1
+bAggressionFactor=30
+bDelta25Tiles=38
+bDelta25Score=48
+bCityGainedTurn=0
+bCityLostTurn=0
+bLastSeenMoveTurn=80
+bKnowsKingLocation=False

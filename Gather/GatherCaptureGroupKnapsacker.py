@@ -255,6 +255,7 @@ def solve_tile_plan_options_with_cp_sat(
             values=objective_values,
             mutually_exclusive_option_indices_by_tile=constraints.mutually_exclusive_option_indices_by_tile,
             cp_sat_config=cp_sat_config,
+            perf_timer=perf_timer,
         )
     finally:
         if evt is not None:
@@ -392,23 +393,27 @@ def _solve_tile_plan_option_arrays_with_cp_sat(
         values: list[int],
         mutually_exclusive_option_indices_by_tile: list[list[int]],
         cp_sat_config: CpSatConfig | None = None,
+        perf_timer: PerformanceTimer | None = None,
 ) -> tuple[list[int], int, int]:
     """
     Solve an exact 0/1 integer-array knapsack with optional tile-conflict constraints using OR-Tools CP-SAT.
 
     Args:
         cp_sat_config: Optional CpSatConfig with solver parameters. If None, uses default settings.
+        perf_timer: Optional PerformanceTimer; when provided, model-build and solve are timed as child events.
     """
-    model: CpModel = cp_model.CpModel()
-    selected_vars = [
-        model.new_bool_var(f'tile_plan_option_{option_index}')
-        for option_index in range(len(weights))
-    ]
-    model.add(sum(weights[option_index] * selected_vars[option_index] for option_index in range(len(weights))) <= turn_budget)
-    for mutually_exclusive_option_indices in mutually_exclusive_option_indices_by_tile:
-        model.add(sum(selected_vars[option_index] for option_index in mutually_exclusive_option_indices) <= 1)
+    model_timing = perf_timer.begin_move_event(f'CP-SAT build model ({len(weights)} options, {len(mutually_exclusive_option_indices_by_tile)} conflict constraints)') if perf_timer is not None else nullcontext()
+    with model_timing:
+        model: CpModel = cp_model.CpModel()
+        selected_vars = [
+            model.new_bool_var(f'tile_plan_option_{option_index}')
+            for option_index in range(len(weights))
+        ]
+        model.add(sum(weights[option_index] * selected_vars[option_index] for option_index in range(len(weights))) <= turn_budget)
+        for mutually_exclusive_option_indices in mutually_exclusive_option_indices_by_tile:
+            model.add(sum(selected_vars[option_index] for option_index in mutually_exclusive_option_indices) <= 1)
 
-    model.maximize(sum(values[option_index] * selected_vars[option_index] for option_index in range(len(weights))))
+        model.maximize(sum(values[option_index] * selected_vars[option_index] for option_index in range(len(weights))))
 
     solver = cp_model.CpSolver()
     if cp_sat_config is not None:
@@ -421,7 +426,9 @@ def _solve_tile_plan_option_arrays_with_cp_sat(
         else:
             logbook.info(f'CP-SAT using config {cp_sat_config.name}: {cp_sat_config.description}')
 
-    status = solver.solve(model)
+    solve_timing = perf_timer.begin_move_event('CP-SAT solve model') if perf_timer is not None else nullcontext()
+    with solve_timing:
+        status = solver.solve(model)
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         return [], 0, status
 

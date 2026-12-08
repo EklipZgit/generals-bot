@@ -2871,3 +2871,25 @@ bot_target_player=1
         self.assertIsNone(winner)
         self.assertNoFriendliesKilled(map, general)
         self.assertOwned(general.player, playerMap.GetTile(9, 16), 'the continued flow plan must capture the enemy city immediately')
+
+    def test_should_use_flow_expansion_over_inefficient_f25_reuse(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_use_flow_expansion_over_inefficient_f25_reuse___9PMC3w7Zl---0--80.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_use_flow_expansion_over_inefficient_f25_reuse___9PMC3w7Zl---0--80.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 80, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=80)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 20 turns after turn 80
+        # simHost.queue_player_moves_str(general.player, '11,0->11,1->12,1->13,1->14,1->14,2->14,3->15,3->16,3->17,3->17,4->17,5->17,6->17,7->18,7->18,8  none  18,8->18,7->18,6->18,5->18,4')  # replay line for Human.exe
+        simHost.queue_player_moves_str(1, '7,8->6,8->6,7->7,7->8,7->8,6->7,6->6,6  6,16->5,16->5,15->5,14->4,14->3,14->2,14->2,13->2,12->2,11->2,10->2,9  6,16->5,16->4,16')  # replay moves: imp25
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=5)
+        self.assertNoFriendliesKilled(map, general)
+
+        self.skipTest("TODO add asserts for should_use_flow_expansion_over_inefficient_f25_reuse")

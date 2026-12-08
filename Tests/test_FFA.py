@@ -3100,3 +3100,46 @@ class FFATests(TestBase):
 
         # proof: reinforce and hold - purple splats on the wall and the general never even gets hit
         # simHost.queue_player_moves_str(general.player, '5,21->6,21')  # proof
+
+    def test_should_expand_without_zero_turn_options(self) -> None:
+        """A completed city capture must not be priced again as expansion work."""
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_expand_without_zero_turn_options___oHn5zYCDc---2--410.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_expand_without_zero_turn_options___oHn5zYCDc---2--410.truemap.txtmap'
+        gameMap, general, _ = self.load_map_and_generals(trueMapFile, 410, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=410)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(gameMap, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # Replay the opponents' moves on turn 410.
+        simHost.queue_player_moves_str(3, '10,9->11,9')  # replay moves: sair
+        simHost.queue_player_moves_str(5, '13,6->12,6')  # replay moves: kuba47
+        simHost.queue_player_moves_str(7, '23,11->23,12')  # replay moves: IBZ
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+        capturedCity = playerMap.At(22, 26)
+        self.assertOwned(general.player, capturedCity)
+
+        # Resume data doesn't store the stale city option. Recreate the Path left
+        # in memory after the flow cache popped the final capture at t321.
+        completedCityPath = Path(2)
+        completedCityPath.add_next(playerMap.At(23, 26))
+        completedCityPath.add_next(capturedCity)
+        completedCityPath.econValue = 26.097
+        completedCityPath.pop_first_move()
+        bot.city_capture_plan_option = completedCityPath
+
+        def assert_no_completed_path_in_expansion() -> None:
+            """Check the plan from the failing turn, before the final refresh."""
+            if simHost.sim.turn == 410:
+                self.assertNotIn(completedCityPath, bot.expansion_plan.all_paths)
+
+        simHost.run_between_turns(assert_no_completed_path_in_expansion)
+        # proof: this gather step is legal when the finished option is absent.
+        # simHost.queue_player_moves_str(general.player, '6,25->7,25')
+        simHost.set_move_assertions([(None, None)], player=general.player)
+
+        self.begin_capturing_logging()
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=1)
+        self.assertNoFriendliesKilled(gameMap, general)

@@ -82,6 +82,7 @@ class BotHostBase(object):
         self.mgr: SyncManager | None = mgr
 
         self.bot_client: typing.Any | None = None
+        self._game_over_notified: bool = False
 
         self._chess_clock_start_holding_sent: bool = False
         self._chess_clock_stop_holding_sent: bool = False
@@ -353,14 +354,27 @@ class BotHostBase(object):
             self._viewer.handle_viewer_events()
 
     def notify_game_over(self):
-        self.eklipz_bot._map.complete = True
+        # UnitTests/test_BotHost.py::BotHostLifecycleTests.test_game_over_notification_is_idempotent:
+        # Game end can be reached through both the websocket result path and the host run loop returning;
+        # viewer shutdown side effects must happen only once no matter how many of those paths fire.
+        if self._game_over_notified:
+            return
+        self._game_over_notified = True
+
+        # UnitTests/test_BotHost.py::BotHostLifecycleTests.test_game_over_before_first_map_closes_viewer_without_final_update:
+        # Queue cancellation and websocket startup failures can end the client before the first map exists;
+        # that lifecycle still owns viewer cleanup but must not invent a final frame for a game that never started.
+        current_map = self.eklipz_bot._map
+        if current_map is not None:
+            current_map.complete = True
         # Close the FFA kill-gather feature's private WRP worker so no process leaks.
         BotFfaKillGather.shutdown(self.eklipz_bot)
         if self.has_viewer and self._viewer is not None:
-            self._viewer.send_update_to_viewer(
-                self.eklipz_bot.viewInfo,
-                self.eklipz_bot._map,
-                isComplete=True)
+            if current_map is not None:
+                self._viewer.send_update_to_viewer(
+                    self.eklipz_bot.viewInfo,
+                    current_map,
+                    isComplete=True)
             self._viewer.kill()
 
     def handle_chat_message(self, chatUpdate: ChatUpdate):
@@ -456,6 +470,11 @@ class BotHostLiveServer(BotHostBase):
             logbook.info('unknown error occurred in bot_client.run(), notifying game over. Error was:')
             logbook.info(traceback.format_exc())
 
+            self.notify_game_over()
+        else:
+            # UnitTests/test_BotHost.py::BotHostLifecycleTests.test_normal_bot_client_return_notifies_game_over:
+            # Normal game results make bot_client.run return without raising; that path still must publish the
+            # final frame/completion sentinel and shut down viewer-side workers instead of leaving os._exit to kill them.
             self.notify_game_over()
 
 

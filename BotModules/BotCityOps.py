@@ -1995,11 +1995,11 @@ class BotCityOps:
                 # Tests/test_CityGather.py::CityGatherTests.test_should_take_neutral_city_immediately_when_behind_on_cities:
                 # DESPITE previously read as though an explicit commitment override had fired, but the
                 # dominant reason can be that being behind on cities skipped the hard safety gates entirely.
-                despiteReason = 'unvetoed'
+                despiteReason = 'unknown'
                 if not evenOrUpOnCities:
                     despiteReason = 'behind'
                 elif hackToEnsureCity > 0 and risk <= defAfterCity + hackToEnsureCity:
-                    despiteReason = 'hysteresis'
+                    despiteReason = 'sticky'
                 elif risk <= 5:
                     despiteReason = 'lowrisk'
                 bot.viewInfo.add_stats_line(f'ALLOW neut cities DESPITE ({despiteReason}) danger {risk} in {threatTurns} > {defAfterCity} ({defValue} + cityDefVal {cityDefVal}) (defTurns {defTurns}, cycleLeft {cycleLeft}, distPenalty {distPenalty}, enDistPenalty {enDistPenalty}, rtOffs {roundTimingOffset})')

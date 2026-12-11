@@ -10,6 +10,7 @@ from ExpandUtils import get_round_plan_with_expansion
 from Interfaces import TilePlanInterface
 from Models import Move
 from Path import MoveListPath, Path
+from PerformanceTimer import MoveTimer
 from Sim.GameSimulator import GameSimulatorHost
 from Strategy.WinConditionAnalyzer import RecaptureLine
 from Tests.TestBase import TestBase
@@ -3123,3 +3124,79 @@ bot_target_player=1
                          f't177: general army must rally toward the locked launch, played {t177Move}')
         self.assertEqual((7, 16), (t177Move.dest.x, t177Move.dest.y),
                          f't177: general army must step toward launch point 9,15, played {t177Move}')
+
+    def _load_ffa_expansion_timing_replay(
+            self, mapFile: str, trueMapFile: str, turn: int,
+    ) -> tuple[GameSimulatorHost, MapBase, Tile]:
+        self.addCleanup(random.setstate, random.getstate())
+        random.seed(0)
+        self.addCleanup(setattr, MapBase, 'DO_NOT_RANDOMIZE', MapBase.DO_NOT_RANDOMIZE)
+        MapBase.DO_NOT_RANDOMIZE = True
+
+        map, general, _ = self.load_map_and_generals(trueMapFile, turn, fill_out_tiles=True)
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=turn)
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(
+            map, player_with_viewer=general.player, playerMapVision=rawMap,
+            allAfkExceptMapPlayer=True, respectTurnTimeLimitToDropMoves=False)
+        return simHost, map, general
+
+    def _assert_ffa_expansion_turn_budget(
+            self, simHost: GameSimulatorHost, map: MapBase, general: Tile, turn: int,
+    ) -> None:
+        bot = simHost.get_bot(general.player)
+        # Match live WRP scheduling rather than timing the simulator's inline search.
+        bot.run_background_work_synchronously = False
+        moveTimers: list[MoveTimer] = []
+
+        def record_move_timer() -> None:
+            if simHost.sim.turn != turn:
+                return
+            moveTimer = bot.perf_timer.current_move
+            self.assertIsNotNone(moveTimer)
+            self.assertEqual(turn, moveTimer.turn)
+            self.assertIsNotNone(moveTimer.move_sent_time)
+            self.assertIsNotNone(simHost.sim.moves[general.player], 'the bot must submit a move')
+            moveTimers.append(moveTimer)
+
+        simHost.run_between_turns(record_move_timer)
+        # Do not attach the test's verbose log handler or start the viewer for a timing test.
+        try:
+            simHost.run_sim(run_real_time=False, turn_time=0.25, turns=1)
+        finally:
+            if bot.wrp_worker_process is not None:
+                bot.wrp_worker_process.close()
+        self.assertNoFriendliesKilled(map, general)
+        self.assertEqual(1, len(moveTimers), f'expected exactly one completed t{turn} move')
+        moveTimer = moveTimers[0]
+        duration = moveTimer.move_sent_time - moveTimer.move_beginning_time
+        expansionTime = sum(event.get_duration() for event in moveTimer.event_list
+                            if event.event_name == 'Expansion quick check')
+        self.assertLessEqual(
+            duration, 0.25,
+            f't{turn} took {duration:.3f}s for the whole bot turn '
+            f'({expansionTime:.3f}s in Expansion quick check; budget 0.250s)')
+
+    def test_should_bound_flow_expansion_work_at_round_start_in_large_ffa(self):
+        mapFile = 'GameContinuationEntries/should_bound_flow_expansion_work_at_round_start_in_large_ffa___TLu_i8lo7---2--650.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_bound_flow_expansion_work_at_round_start_in_large_ffa___TLu_i8lo7---2--650.truemap.txtmap'
+        simHost, map, general = self._load_ffa_expansion_timing_replay(mapFile, trueMapFile, 650)
+        # replay moves for the 1 turns after turn 650
+        simHost.queue_player_moves_str(self.get_player_index_by_name(map, 'aawrail'), '9,20->9,19')  # replay moves: aawrail
+        self._assert_ffa_expansion_turn_budget(simHost, map, general, 650)
+
+    def test_should_bound_expansion_turn_553_in_large_ffa(self):
+        mapFile = 'GameContinuationEntries/should_bound_expansion_turn_553_in_large_ffa___TLu_i8lo7---2--553.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_bound_expansion_turn_553_in_large_ffa___TLu_i8lo7---2--553.truemap.txtmap'
+        simHost, map, general = self._load_ffa_expansion_timing_replay(mapFile, trueMapFile, 553)
+        # replay moves for the 1 turns after turn 553
+        simHost.queue_player_moves_str(self.get_player_index_by_name(map, 'aawrail'), '4,10->5,10')  # replay moves: aawrail
+        self._assert_ffa_expansion_turn_budget(simHost, map, general, 553)
+
+    def test_should_bound_expansion_turn_601_in_large_ffa(self):
+        mapFile = 'GameContinuationEntries/should_bound_expansion_turn_601_in_large_ffa___TLu_i8lo7---2--601.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_bound_expansion_turn_601_in_large_ffa___TLu_i8lo7---2--601.truemap.txtmap'
+        simHost, map, general = self._load_ffa_expansion_timing_replay(mapFile, trueMapFile, 601)
+        # replay moves for the 1 turns after turn 601
+        simHost.queue_player_moves_str(self.get_player_index_by_name(map, 'aawrail'), '21,22->22,22')  # replay moves: aawrail
+        self._assert_ffa_expansion_turn_budget(simHost, map, general, 601)

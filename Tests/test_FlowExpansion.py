@@ -1,4 +1,3 @@
-import random
 import unittest
 from Algorithms.TileIslandBuilder import TileIsland
 from BehaviorAlgorithms.Flow.FlowGraphModels import IslandFlowNode
@@ -473,46 +472,6 @@ class FlowExpansionTests(TestBase):
             opponent_moves=SZ5WM1EM3_T129_OPPONENT_MOVES,
             opponent_player=proofEnemy.player)
         self.assertNoFriendliesKilled(proofMap, proofGeneral)
-
-
-    def test_should_bound_flow_expansion_work_at_round_start_in_large_ffa(self):
-        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
-        previousRandomState = random.getstate()
-        self.addCleanup(random.setstate, previousRandomState)
-        random.seed(0)
-        self.addCleanup(setattr, MapBase, 'DO_NOT_RANDOMIZE', MapBase.DO_NOT_RANDOMIZE)
-        MapBase.DO_NOT_RANDOMIZE = True
-        mapFile = 'GameContinuationEntries/should_bound_flow_expansion_work_at_round_start_in_large_ffa___TLu_i8lo7---2--650.txtmap'
-        trueMapFile = 'GameContinuationEntries/should_bound_flow_expansion_work_at_round_start_in_large_ffa___TLu_i8lo7---2--650.truemap.txtmap'
-        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 650, fill_out_tiles=True)
-
-        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=650)
-
-        self.enable_search_time_limits_and_disable_debug_asserts()
-        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
-        # replay moves for the 1 turns after turn 650
-        simHost.queue_player_moves_str(self.get_player_index_by_name(map, 'aawrail'), '9,20->9,19')  # replay moves: aawrail
-        bot = self.get_debug_render_bot(simHost, general.player)
-
-        def assert_round_start_expansion() -> None:
-            """Check the completed expansion pass before the simulator's final refresh."""
-            if simHost.sim.turn != 650:
-                return
-            moveTimer = bot.perf_timer.current_move
-            self.assertIsNotNone(moveTimer)
-            self.assertEqual(650, moveTimer.turn)
-            quickChecks = [event.get_duration() for event in moveTimer.event_list
-                           if event.event_name == 'Expansion quick check']
-            self.assertEqual(1, len(quickChecks), 'turn 650 must exercise the expansion quick check')
-            self.assertIsNotNone(simHost.sim.moves[general.player], 'the bot must still submit a useful move')
-            self.assertLess(quickChecks[0], 0.5,
-                            f'turn 650 expansion alone used {quickChecks[0]:.3f}s of a 0.5s live tick')
-
-        simHost.run_between_turns(assert_round_start_expansion)
-
-        self.begin_capturing_logging()
-        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=1)
-        self.assertNoFriendliesKilled(map, general)
 
 
 # FlowExpansion baseline history

@@ -361,7 +361,10 @@ class FlowExpansionSegmentPersistenceTests(TestBase):
         prior_src = bot._map.GetTile(0, 0)
         prior_dst = bot._map.GetTile(1, 0)
         if prior_src is not None and prior_dst is not None:
-            bot.history.move_history[prior_turn] = [Move(prior_src, prior_dst, False)]
+            # History can contain None pass markers alongside real submissions;
+            # scoped serialization must preserve the real move instead of crashing
+            # on the pass marker.
+            bot.history.move_history[prior_turn] = [None, Move(prior_src, prior_dst, False)]
 
         dumped = BotRendering.dump_turn_data_to_string(bot)
         resumeData = {}
@@ -380,6 +383,12 @@ class FlowExpansionSegmentPersistenceTests(TestBase):
         self.assertIn('bot_flow_prior_move', resumeData)
         prior_key, _, prior_moves_raw = resumeData['bot_flow_prior_move'].partition(':')
         self.assertEqual(str(prior_turn), prior_key)
+
+        # The live first-25 failure mode is a pass-only prior turn: dumping must
+        # succeed and simply omit the scoped prior-move key.
+        bot.history.move_history[prior_turn] = [None]
+        pass_only_dump = BotRendering.dump_turn_data_to_string(bot)
+        self.assertNotIn('bot_flow_prior_move=', pass_only_dump)
 
         rawMap.resume_data.update(resumeData)
         reloadHost = GameSimulatorHost(
@@ -500,3 +509,7 @@ class FlowExpansionSegmentPersistenceTests(TestBase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+# FlowExpansionSegmentPersistence baseline history
+# 0f 7p 0ig 26-12-08 post flow expand route optimization

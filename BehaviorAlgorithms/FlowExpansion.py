@@ -961,8 +961,11 @@ class ArmyFlowExpanderV2:
         A friendly island is target crossable when:
         - it is a friendly island
         - the max-flow graph shows more non-friendly flow sources than friendly flow sources
-        - its parent island contains no more than 1/3 of the friendly team's total tile count
-        - it does not contain more army than its neighboring enemy islands combined
+        - its parent island contains no more than 1/3 of the friendly team's total tile count,
+          UNLESS it is a genuine through-node (exclusively non-friendly inflow plus positive
+          outflow), which bypasses the parent-size heuristic as a crossing waypoint
+        - it does not contain more army than its neighboring enemy islands combined, unless it
+          is sparse enough (avg <= 3 army/tile) to be cheaply crossable
         - the max-flow graph shows pathing into the friendly island from non-friendly sources
         """
         target_crossable = set()
@@ -978,7 +981,12 @@ class ArmyFlowExpanderV2:
             parent_tile_count = island.full_island.tile_count if island.full_island is not None else island.tile_count
             return parent_tile_count <= max_crossable_parent_tiles
 
-        def _has_no_more_army_than_neighboring_enemies(island) -> bool:
+        # Tests/test_FlowExpansion.py::FlowExpansionTests.test_should_flow_across_neutrals_where_possible:
+        # sparse islands (avg <=3 army/tile) are cheap enough to cross regardless of neighboring
+        # enemy strength; only dense stacks must still prove they do not outweigh adjacent enemies.
+        def _has_crossable_army(island) -> bool:
+            if island.sum_army <= 3 * island.tile_count:
+                return True
             neighboring_enemy_army = sum(border_island.sum_army for border_island in island.border_islands if border_island.team == target_team)
             return island.sum_army <= neighboring_enemy_army
 
@@ -991,6 +999,7 @@ class ArmyFlowExpanderV2:
             non_friendly_flow_in_count = 0
             friendly_flow_in_count = 0
             has_non_friendly_flow_in = False
+            has_outgoing_flow = False
 
             # Check both neutral-inclusive and enemy-only flow graphs
             for flow_lookup in [
@@ -1003,21 +1012,30 @@ class ArmyFlowExpanderV2:
                 if flow_node is None:
                     continue
                 for edge in flow_node.flow_from:
+                    if edge.edge_army <= 0:
+                        continue
                     source_team = edge.source_flow_node.island.team
                     if source_team != my_team:
                         non_friendly_flow_in_count += 1
                         has_non_friendly_flow_in = True
                     else:
                         friendly_flow_in_count += 1
+                has_outgoing_flow = has_outgoing_flow or any(edge.edge_army > 0 for edge in flow_node.flow_to)
 
             # Must have more non-friendly flow sources than friendly flow sources
             if non_friendly_flow_in_count <= friendly_flow_in_count:
                 continue
 
-            if not _is_small_enough_to_cross(island):
+            # Tests/test_FlowExpansion.py::FlowExpansionTests.test_should_flow_across_neutrals_where_possible:
+            # a genuine through-node (exclusively non-friendly inflow plus positive outflow) is a
+            # crossing waypoint rather than a parent-size-gated outpost, so it bypasses the 1/3
+            # parent heuristic that would otherwise reject large-parent islands like (5,8).
+            only_non_friendly_through_flow = friendly_flow_in_count == 0 and has_outgoing_flow
+
+            if not only_non_friendly_through_flow and not _is_small_enough_to_cross(island):
                 continue
 
-            if not _has_no_more_army_than_neighboring_enemies(island):
+            if not _has_crossable_army(island):
                 continue
 
             if has_non_friendly_flow_in:
@@ -1042,7 +1060,7 @@ class ArmyFlowExpanderV2:
                     continue
                 if not _is_small_enough_to_cross(island):
                     continue
-                if not _has_no_more_army_than_neighboring_enemies(island):
+                if not _has_crossable_army(island):
                     continue
                 # Must touch at least one enemy island (condition 2 relaxed: eb >= 1 sufficient
                 # during propagation, since the chain anchor already established enemy contact)

@@ -42,6 +42,40 @@ gTiles=1
         map, _ = self.load_map_and_general_from_string(rawMap, turn=200, player_index=0)
         return map, ArmyTracker(map)
 
+    def test_fog_source_rejects_newly_visible_non_one_corridor(self) -> None:
+        """The only path to a known fog source needs a visible departure trail."""
+        rawMap = """|   |   |   |   |
+aG1 b26 b3  bG26
+|   |   |   |   |
+aTiles=1
+bTiles=3
+"""
+        map, _ = self.load_map_and_general_from_string(rawMap, turn=201, player_index=0)
+        tracker = ArmyTracker(map)
+        emerged = map.At(1, 0)
+        corridor = map.At(2, 0)
+        source = map.At(3, 0)
+        emerged.visible = True
+        emerged.delta.gainedSight = True
+        corridor.visible = True
+        corridor.delta.gainedSight = True
+        source.visible = False
+        tracker.tiles_ever_owned_by_player[source.player].add(source)
+
+        for turn, corridorArmy, canRoute in (
+            (200, 2, True), (201, 1, True), (201, 2, True), (201, 3, False),
+            (205, 2, True), (206, 2, False), (239, 1, True), (239, 2, False), (239, 3, False),
+        ):
+            with self.subTest(turn=turn, corridorArmy=corridorArmy):
+                map.turn = turn
+                corridor.army = corridorArmy
+                path = tracker.find_fog_source(source.player, emerged, delta=25, depthLimit=2)
+                if canRoute:
+                    self.assertIsNotNone(path)
+                    self.assertEqual([emerged, corridor, source], path.tileList)
+                else:
+                    self.assertIsNone(path)
+
     def test_default_residual_zero_returns_none_without_touching_map(self) -> None:
         """Default resolution must read unexplainedDelta; a fully explained
         capture has no emergence evidence, so the bound is None before any

@@ -9,10 +9,11 @@ from BehaviorAlgorithms.LaunchPlanOption import LaunchPlanOption
 from ExpandUtils import get_round_plan_with_expansion
 from Interfaces import TilePlanInterface
 from Models import Move
-from Path import MoveListPath
+from Path import MoveListPath, Path
 from Sim.GameSimulator import GameSimulatorHost
 from Strategy.WinConditionAnalyzer import RecaptureLine
 from Tests.TestBase import TestBase
+from EarlyExpandUtils import CityExpansionPlan
 from base.client.map import MapBase
 from base.client.tile import Tile
 from bot_ek0x45 import EklipZBot
@@ -2454,21 +2455,26 @@ bot_target_player=1
 
         self.begin_capturing_logging()
         # In a must-kill all-in the probe must not bleed onto neutral cities
-        # and must not park as a city garrison: the 641 routes around neutral
-        # (24,8) through column 23, captures the enemy city (23,11), and keeps
-        # probing past it. The final-turn edge oscillation near the (25,10)
-        # neutral-city wall is left unasserted - probe direction quality is the
-        # dedicated WRP-route module's domain.
+        # and must not park as a city garrison: the 641 hunts the general
+        # through committed fog waypoints, routes around neutral (24,8), and
+        # keeps probing every turn. Enemy city (23,11) is NOT the probe's
+        # objective anymore - city quick-kill/contestation/split-recapture own
+        # city captures, and they are gated while is_all_in_losing, so the
+        # probe sweeps fog instead of detouring onto it. The final-turn edge
+        # oscillation near the (25,10) neutral-city wall is left unasserted -
+        # probe direction quality is the dedicated WRP-route module's domain.
         simHost.set_move_assertions([
-            (map.At(24, 6), map.At(24, 7)),
+            (map.At(24, 6), map.At(25, 6)),
+            map.At(25, 7),
+            map.At(24, 7),
             map.At(23, 7),
-            map.At(23, 8),
-            map.At(22, 8),
-            map.At(22, 9),
-            map.At(22, 10),
-            map.At(22, 11),
-            map.At(23, 11),  # captures the enemy city
-            map.At(24, 11),  # keeps probing after the capture - no garrison park
+            map.At(23, 6),
+            map.At(22, 6),
+            map.At(21, 6),
+            map.At(21, 7),
+            map.At(20, 7),
+            map.At(19, 7),
+            map.At(18, 7),
             None,
         ])
         winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=10)
@@ -2477,10 +2483,16 @@ bot_target_player=1
         neutralCity = map.At(24, 8)
         self.assertNotEqual(general.player, neutralCity.player,
                             'must-kill probe must not waste army capturing neutral city 24,8')
-        # and the enemy city must have been taken and HELD through the end
+        # the probe hunts the general and never picks a city as an objective -
+        # the enemy city at (23,11) stays enemy while the must-kill all-in owns
+        # the moves (city plans are gated during is_all_in_losing).
         enemyCity = map.At(23, 11)
-        self.assertEqual(general.player, enemyCity.player,
-                         f'probe should have captured enemy city 23,11, is player {enemyCity.player}')
+        self.assertNotEqual(general.player, enemyCity.player,
+                            'probe must not detour onto enemy city 23,11 - city captures belong to city plans')
+        # and the fog sweep kept converting the whole window - the ~615 probe
+        # stack sits deep in enemy land at (19,7) at the end, one submitted hop
+        # from (18,7) which resolves on the next turn.
+        self.assertOwned(general.player, map.At(19, 7))
 
 
     def test_should_not_expand_then_launch_with_same_army(self):
@@ -2885,6 +2897,209 @@ bot_target_player=1
         # replay moves for the 20 turns after turn 80
         # simHost.queue_player_moves_str(general.player, '11,0->11,1->12,1->13,1->14,1->14,2->14,3->15,3->16,3->17,3->17,4->17,5->17,6->17,7->18,7->18,8  none  18,8->18,7->18,6->18,5->18,4')  # replay line for Human.exe
         simHost.queue_player_moves_str(1, '7,8->6,8->6,7->7,7->8,7->8,6->7,6->6,6  6,16->5,16->5,15->5,14->4,14->3,14->2,14->2,13->2,12->2,11->2,10->2,9  6,16->5,16->4,16')  # replay moves: imp25
+        # proof: flow expansion commits the 19-army general down column 12 and into the enemy backfield.
+        # The forced line ends t100 at tile diff -2; the bad F25 replay line ends at -5.
+        # simHost.queue_player_moves_str(general.player, '11,0->12,0->12,1->12,2->12,3->12,4->12,5->12,6->12,7->12,8->11,8->10,8->9,8->9,9->8,9->7,9->7,10->7,11->7,12  none  none')
+        bot = self.get_debug_render_bot(simHost, general.player)
+        # The continuation fixture restores the bad in-progress F25 route from the live game. The decision
+        # under test must be re-made from the persisted strategic state, not blindly resumed from curPath.
+        bot.curPath = None
+        playerMap = simHost.get_player_map(general.player)
+
+        simHost.set_move_assertions([
+            (map.At(11, 0), map.At(12, 0)),
+            map.At(12, 1),
+        ], general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=20)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertIsNone(winner)
+
+        # The visible enemy incursion can justify inserting a general-reinforcement move,
+        # so after the strictly asserted launch turns assert the column-12 attack as an
+        # ordered subsequence rather than requiring impossible turn-exact mind-reading.
+        expectedRouteHops = [
+            ((11, 0), (12, 0)),
+            ((12, 0), (12, 1)),
+            ((12, 1), (12, 2)),
+            ((12, 2), (12, 3)),
+            ((12, 3), (12, 4)),
+            ((12, 4), (12, 5)),
+            ((12, 5), (12, 6)),
+        ]
+        routeIndex = 0
+        for move in simHost.sim.players[general.player].move_history[:20]:
+            if move is None or routeIndex >= len(expectedRouteHops):
+                continue
+            expectedSource, expectedDest = expectedRouteHops[routeIndex]
+            if ((move.source.x, move.source.y) == expectedSource
+                    and (move.dest.x, move.dest.y) == expectedDest):
+                routeIndex += 1
+        self.assertEqual(len(expectedRouteHops), routeIndex, 'the committed expansion must carry the 19-army stack down column 12 to 12,6')
+
+        self.assertTileDifferentialGreaterThan(-3, simHost, 'the flow-expansion proof line reaches tile diff -2 after 20 turns; the bad F25 replay only reaches -5')
+
+    def test_should_value_all_city_capture_plan_segments(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_value_all_city_capture_plan_segments___YQSmeoOfi---1--79.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_value_all_city_capture_plan_segments___YQSmeoOfi---1--79.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 79, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=79)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 79
+        simHost.queue_player_moves_str(enemyGeneral.player, 'none  4,4->6,4->6,5->9,5->9,6->10,6  11,6->10,6  none  4,4->3,4->3,6->4,6->4,7->5,7->5,9  4,4->2,4->2,3  none  2,3->2,1')  # replay moves: EklipZ
+        # simHost.queue_player_moves_str(general.player, '15,11->12,11  15,11->9,11->9,10->8,10->8,9->6,9->6,10->5,10  15,11->15,12->17,12->17,13->16,13  6,9->6,8  17,10->17,9  7,9->7,8  17,13->16,13')  # replay line for Human.exe
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        # Continuation txtmaps do not yet serialize city_expand_plan, so restore the exact
+        # candidate that the live turn-68 optimizer logged and whose value was still being
+        # printed at turn 79: one fifteen-move southeast segment followed by two waits.
+        # The important end-to-end behavior is that the real move pipeline prices this stale
+        # candidate against the current six-army general and does NOT blindly execute it;
+        # normal flow expansion wins and plays the higher-value southeast corridor instead.
+        liveF25Segment = Path.from_string(
+            playerMap,
+            '15,11->15,12->16,12->16,11->16,10->16,9->17,9->17,8->17,7->17,6->17,5->17,4->17,3->17,2->17,1->16,1')
+        bot.city_expand_plan = CityExpansionPlan(
+            0,
+            [liveF25Segment, None, None],
+            79,
+            playerMap.At(15, 11))
+
+        # End-to-end proof on the continuation input: the bot rejects the stale low-value
+        # F25 reuse candidate (whose first move would be 15,11->15,12) and instead executes
+        # the flow-expansion corridor beginning 15,11->15,10->16,10. Later branches from
+        # the general are the flow solver spending newly produced army, not a restart of
+        # the rejected F25 segment.
+        simHost.set_move_assertions([
+            (playerMap.At(15, 11), playerMap.At(15, 10)),
+            (playerMap.At(15, 10), playerMap.At(16, 10)),
+            (playerMap.At(16, 10), playerMap.At(16, 9)),
+            (playerMap.At(16, 9), playerMap.At(16, 8)),
+            (playerMap.At(16, 8), playerMap.At(17, 8)),
+            (playerMap.At(17, 8), playerMap.At(17, 7)),
+            (playerMap.At(17, 7), playerMap.At(17, 6)),
+            (playerMap.At(15, 11), playerMap.At(15, 12)),
+            (playerMap.At(15, 12), playerMap.At(16, 12)),
+            (playerMap.At(15, 11), playerMap.At(16, 11)),
+            (playerMap.At(16, 11), playerMap.At(16, 12)),
+            (playerMap.At(16, 12), playerMap.At(17, 12)),
+        ], player=general.player)
+
+        expansionDecisionRecords: list[logbook.Record] = []
+
+        def capture_expansion_decisions(record: logbook.Record, handler: logbook.Handler) -> bool:
+            message = record.message
+            if 'opt f25' in message or 'BOT_EXP_SELECTED' in message:
+                expansionDecisionRecords.append(record)
+            return True
+
+        self.begin_capturing_logging()
+        with logbook.TestHandler(filter=capture_expansion_decisions, bubble=True):
+            winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=20)
+        self.stop_capturing_logging()
+        self.assertIsNone(winner)
+        self.assertNoFriendliesKilled(map, general)
+
+        firstF25Line = next(
+            record.message for record in expansionDecisionRecords
+            if 'opt f25' in record.message)
+        self.assertIn('endA0', firstF25Line)
+        self.assertIn('seg15/21t', firstF25Line)
+        firstSelectionLine = next(
+            record.message for record in expansionDecisionRecords
+            if 'BOT_EXP_SELECTED' in record.message)
+        self.assertIn('first=15,11->15,10', firstSelectionLine)
+
+    def test_should_not_expand_up_intercept_corridor_before_blocking_threat(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_expand_up_intercept_corridor_before_blocking_threat___YQSmeoOfi---1--75.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_expand_up_intercept_corridor_before_blocking_threat___YQSmeoOfi---1--75.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 75, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=75)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 11 turns after turn 75
+        simHost.queue_player_moves_str(enemyGeneral.player, '10,4->11,4->11,6  none  none  4,4->6,4->6,5->9,5')  # replay moves: EklipZ
+        # simHost.queue_player_moves_str(general.player, '12,7->11,7  11,6->11,7  11,8->11,6  15,11->12,11  15,11->11,11')  # replay line for Human.exe
+        # The behavior under test starts on t76; replay only the t75 setup move so the t76
+        # board and persisted expansion plan match the live decision point.
+        simHost.queue_player_moves_str(general.player, '12,7->11,7')
+        # proof: hold the intercept corridor on t76 with a general move, then step down it on
+        # t77/t78 before the enemy column can continue deeper into our territory.
+        # simHost.queue_player_moves_str(general.player, '12,7->11,7  15,11->14,11  11,8->11,7  11,7->11,6  14,11->13,11')  # proof
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        immediateIntercept = False
+
+        def assert_intercept_corridor_response():
+            turn = simHost.sim.turn
+            nonlocal immediateIntercept
+            move = simHost.sim.moves[general.player]
+            self.assertIsNotNone(move, f't{turn}: passing is not correct while the inbound column must be intercepted')
+            source = (move.source.x, move.source.y)
+            dest = (move.dest.x, move.dest.y)
+            if turn == 75:
+                self.assertEqual(((12, 7), (11, 7)), (source, dest), 't75 is the scripted live-game setup move')
+                return
+            if turn == 76:
+                self.assertNotEqual(
+                    ((11, 6), (11, 7)), (source, dest),
+                    't76 must not drain the 11,6 blocking tile up the intercept corridor ahead of the enemy column')
+                immediateIntercept = (source, dest) == ((11, 8), (11, 7))
+                if not immediateIntercept:
+                    self.assertEqual(
+                        (15, 11), source,
+                        't76 must either start the immediate intercept (11,8->11,7) or spend the turn moving the general')
+                return
+            if turn == 77:
+                if immediateIntercept:
+                    self.assertEqual(
+                        ((11, 7), (11, 6)), (source, dest),
+                        'an immediate t76 intercept must continue into 11,6 on t77')
+                else:
+                    self.assertEqual(
+                        ((11, 8), (11, 7)), (source, dest),
+                        'after a general move on t76, the delayed intercept must start on t77')
+                return
+            if turn == 78:
+                if immediateIntercept:
+                    self.assertEqual(
+                        (15, 11), source,
+                        'once the immediate intercept is committed, the general must start moving instead of idling')
+                else:
+                    self.assertEqual(
+                        ((11, 7), (11, 6)), (source, dest),
+                        'the delayed intercept must continue into 11,6 on t78')
+
+        simHost.run_between_turns(assert_intercept_corridor_response)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=4)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertIsNone(winner)
+
+    def test_should_rally_general_army_for_main_launches(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_rally_general_army_for_main_launches___pN2DJQgkH---1--177.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_rally_general_army_for_main_launches___pN2DJQgkH---1--177.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 177, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=177)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 177
+        simHost.queue_player_moves_str(enemyGeneral.player, '10,0->12,0->12,1  15,0->14,0->14,1->12,1->12,5->11,5  none  11,5->10,5->10,6->11,6->11,11->10,11->10,12  12,7->12,9')  # replay moves: EklipZ
+        # simHost.queue_player_moves_str(general.player, '7,12->11,12->11,6->10,6  7,17->7,16  5,16->7,16  none  13,13->14,13  12,9->11,9  7,13->8,13  11,14->10,14  4,19->4,18  5,10->5,9  3,18->2,18  3,19->2,19  11,16->11,17  6,8->6,7')  # replay line for Human.exe
         bot = self.get_debug_render_bot(simHost, general.player)
         playerMap = simHost.get_player_map(general.player)
 
@@ -2892,4 +3107,19 @@ bot_target_player=1
         winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=5)
         self.assertNoFriendliesKilled(map, general)
 
-        self.skipTest("TODO add asserts for should_use_flow_expansion_over_inefficient_f25_reuse")
+        # move_history is keyed by the submitting turn and is the reliable record of what
+        # the bot actually decided. The general (7,17, 32 army) must rally toward the
+        # locked launch point 9,15 IMMEDIATELY - in the live pN2DJQgkH game a reinjected
+        # zombie plan (35.3e/19t, first=7,12->8,12) won the knapsack and walked a side
+        # chain east instead while the main force sat idle.
+        rawHistory = bot.history.move_history
+        submittedMoves: dict[int, Move | None] = {}
+        for turn, turnMoves in rawHistory.items():
+            submittedMoves[turn] = next((mv for mv in turnMoves if mv is not None), None)
+
+        t177Move = submittedMoves.get(177)
+        self.assertIsNotNone(t177Move, 't177 was a dead turn - the general army must rally for the launch')
+        self.assertEqual((7, 17), (t177Move.source.x, t177Move.source.y),
+                         f't177: general army must rally toward the locked launch, played {t177Move}')
+        self.assertEqual((7, 16), (t177Move.dest.x, t177Move.dest.y),
+                         f't177: general army must step toward launch point 9,15, played {t177Move}')

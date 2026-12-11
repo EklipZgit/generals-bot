@@ -1407,6 +1407,22 @@ class ArmyTracker(object):
         if self.map.is_player_on_team_with(self.map.player_index, player.index):
             return
 
+        # Tests/test_ArmyTracker.py::ArmyTrackerTests.test_should_drain_general_when_fog_city_budget_cannot_cover_it
+        # OpponentTracker has now accounted for the reveals. A route is not proof of departure,
+        # but the general cannot hold more raw army than the entire remaining fog-city pool.
+        general = player.general
+        if (self.opponent_tracker is not None and general is not None and general.isGeneral
+                and general.player == playerIndex and not general.visible and general.army > 1 and self.fogPaths):
+            fogStats = self.opponent_tracker.get_current_cycle_stats_by_player(playerIndex)
+            if (fogStats is not None and general.army > fogStats.approximate_fog_city_army
+                    and any(path.tail.tile.player == playerIndex and path.tail.tile.visible
+                            and path.tail.tile.delta.gainedSight and general in path.tileList
+                            for path in self.fogPaths)):
+                generalArmy = self.armies.pop(general, None)
+                if generalArmy is not None:
+                    self.scrap_army(generalArmy, scrapEntangled=False)
+                general.army = 1 + int(self.map.is_army_bonus_turn) + int(self.map.is_city_bonus_turn)
+
         # Tests/test_FogLandBuilder.py::FogLandBuilderTests.test_should_not_bleed_fog_land_through_mountains_or_churn:
         # Temp fog predictions were never revalidated once placed, so predictions filled under an
         # older seed/vision landscape persisted forever, even when every path to them from the
@@ -3405,6 +3421,7 @@ class ArmyTracker(object):
                      lambda adj: not adj.isNotPathable and adj.was_not_visible_last_turn())
 
         wasDiscoveredEnemyTile = tile.delta.oldOwner == -1 and tile.delta.gainedSight
+        maxVisibleTrailArmy = 2 if self.map.cycleTurn <= 5 else 1
 
         prioritizeCityWallSource = self.detect_army_likely_breached_wall(armyPlayer, tile, delta)
 
@@ -3562,6 +3579,9 @@ class ArmyTracker(object):
             # logbook.info("nextTile {}: negArmy {}".format(nextTile.toString(), negArmy))
             return (
                     False
+                    # UnitTests/test_ArmyTrackerEmergence.py::ArmyTrackerEmergenceDepthTests.test_fog_source_rejects_newly_visible_non_one_corridor
+                    # A spent trail can be 2 just after the land bonus, but not a larger visible stack.
+                    or (nextTile.visible and not 1 <= nextTile.army <= maxVisibleTrailArmy)
                     or (nextTile.visible and not nextTile.delta.gainedSight and not (wasDiscoveredEnemyTile and self.is_friendly_team(nextTile.player, tile.player)))
                     or turnsNegative > 7
                     or consecutiveUndiscovered > 20
@@ -3830,6 +3850,12 @@ class ArmyTracker(object):
         node = sourceFogArmyPath.start.next
         while node is not None:
             logbook.info(f"resolve_fog_emergence tile {str(node.tile)}")
+            # Tests/test_ArmyTracker.py::ArmyTrackerTests.test_should_not_route_fog_army_through_newly_visible_non_one
+            # Keep the route hypothesis, but let the updated fog-city budget decide whether a hidden general was drained.
+            if (self.opponent_tracker is not None and fogTile.visible and fogTile.delta.gainedSight
+                    and node.tile.isGeneral and node.tile.player == player and not node.tile.visible):
+                node = node.next
+                continue
             fogArmy = self.armies.pop(node.tile, None)
             if fogArmy is not None and self.is_friendly_team(fogArmy.player, player):
                 logbook.info(f"  ^ was army {str(node.tile)}")

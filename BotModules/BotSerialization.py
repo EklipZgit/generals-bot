@@ -5,6 +5,7 @@ import typing
 
 import logbook
 from BotModules.BotCentralDefense import BotCentralDefense
+from BotModules.BotProbeHunt import load_probe_hunt_from_resume_data
 from BotModules.BotStateQueries import BotStateQueries
 from Directives import Timings
 from FfaGeneralPlacement import GeneralLandEvidence
@@ -138,6 +139,10 @@ class BotSerialization:
             bot.last_move = BotSerialization.convert_string_to_move(bot, resume_data[f'bot_last_move'])
         else:
             bot.last_move = None
+        # Tests/test_AllIn.py::AllInTests.test_should_keep_active_probe_when_rear_army_becomes_larger:
+        # restore the committed probe head next to last_move - the head-advance
+        # check compares against the same executed move this restores.
+        load_probe_hunt_from_resume_data(bot, resume_data)
         # UnitTests/test_GatherLeafMoveTracking.py::test_last_leaf_gather_move_survives_txtmap_round_trip:
         # Restore the behavior-affecting gather-branch continuation but not the transient candidate list.
         # The one-shot skip prevents the first post-resume init from treating that necessarily empty

@@ -3,12 +3,16 @@ import typing
 
 import SearchUtils
 from ExpandUtils import get_round_plan_with_expansion
+from EarlyExpandUtils import CityExpansionPlan
 from Interfaces import TilePlanInterface
 from Sim.GameSimulator import GameSimulatorHost
+from Path import Path
 from Tests.TestBase import TestBase
+from base import Colors
 from base.client.map import MapBase
 from base.client.tile import Tile
 from bot_ek0x45 import EklipZBot
+from BotModules.BotExpansionOps import BotExpansionOps
 
 
 class ExpansionLegacyUnitTests(TestBase):
@@ -269,6 +273,70 @@ bot_target_player=1
 
         with self.subTest(careLess=True):
             self.assertTilesCaptured(general.player, path, otherPaths, enemyAmount=4, neutralAmount=12, assertNoDuplicates=False)
+
+    def test_first25_knapsack_option_values_all_city_plan_segments_temporally(self):
+        mapFile = 'GameContinuationEntries/should_value_all_city_capture_plan_segments___YQSmeoOfi---1--79.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_value_all_city_capture_plan_segments___YQSmeoOfi---1--79.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 79, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=79)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        # This is a synthetic multi-launch plan on the real turn-79 board, not a claim about
+        # the exact live stale plan (which the turn-68 log shows was one continuous segment).
+        # It covers the generalized whole-plan valuation bug: frozen-board per-segment pricing
+        # evaluates a later independent launch with only the army currently sitting on the
+        # general, while temporal pricing must account for production during the first launch
+        # and value the additional captures the later launch can actually afford before round end.
+        firstSegment = Path.from_string(
+            playerMap,
+            '15,11->15,10->14,10->13,10->13,9->12,9->12,8->12,7->12,6->13,6->13,5')
+        laterSegment = Path.from_string(
+            playerMap,
+            '15,11->15,12->16,12->17,12->17,13->17,14->17,15->17,16->17,17')
+        bot.city_expand_plan = CityExpansionPlan(
+            0,
+            [firstSegment, None, None, None, laterSegment],
+            79,
+            playerMap.At(15, 11))
+
+        remainingCycleTurns = 21
+        option = BotExpansionOps.build_first25_expansion_knapsack_option(
+            bot, remainingCycleTurns, set(), timeLimit=0.2)
+
+        self.assertIsNotNone(option)
+        self.assertEqual(21, option.length)
+        self.assertEqual(0, option.first_segment_remaining_army)
+
+        frozenBoardValue = 0.0
+        for segment in (firstSegment, laterSegment):
+            _, enCaps, _, _, segmentValue, _, _ = BotExpansionOps.calculate_path_capture_econ_values(
+                bot, segment, remainingCycleTurns)
+            frozenBoardValue += segmentValue + 0.2 * enCaps
+
+        # The later segment starts after production turns 80, 82, ..., 92 have rebuilt the
+        # general from 1 back to 8. It therefore captures farther down the neutral southeast
+        # corridor than the same segment can afford when incorrectly priced with only the
+        # general's current turn-79 army.
+        self.assertGreater(option.econValue, frozenBoardValue + 1.0)
+
+        orangeCandidates = [
+            pathColorer for pathColorer in bot.viewInfo.paths
+            if pathColorer.color == Colors.ORANGE]
+        self.assertEqual(2, len(orangeCandidates))
+        firstMoveCoords = set()
+        for pathColorer in orangeCandidates:
+            firstMove = pathColorer.path.get_first_move()
+            firstMoveCoords.add((
+                firstMove.source.x,
+                firstMove.source.y,
+                firstMove.dest.x,
+                firstMove.dest.y))
+        self.assertEqual({(15, 11, 15, 10), (15, 11, 15, 12)}, firstMoveCoords)
 
     def test_should_not_expand_backwards_into_cave_with_full_army(self):
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and False

@@ -4,6 +4,7 @@ import typing
 from unittest.mock import patch
 
 import Gather
+from Gather.GatherCapturePlan import GatherCapturePlan
 from BotModules.BotCityOps import BotCityOps
 from BehaviorAlgorithms import FlowExpansion
 from Path import Path
@@ -2354,14 +2355,65 @@ class CityGatherTests(TestBase):
         simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
         # replay moves for the 25 turns after turn 150
         simHost.queue_player_moves_str(0, '9,0->10,0->9,0->8,0  11,0->10,0->9,0->8,0  9,1->8,1  none  none  3,4->4,4->5,4->6,4->6,3->6,2  5,2->6,2  6,0->6,1->6,2->7,2->8,2  8,0->8,1->8,2->8,3->8,4->8,5->8,6')  # replay moves: xlzl
-        # simHost.queue_player_moves_str(general.player, '10,7->9,7->8,7->7,7->6,7  13,9->13,8  10,13->10,14  7,19->6,19->6,18->5,18->5,17->4,17->3,17->3,16->3,15  7,12->7,13->6,13->5,13->5,14->4,14->4,15->3,15  0,15->0,16->1,16->0,16->0,15')  # replay line for Human.exe
+
         bot = self.get_debug_render_bot(simHost, general.player)
         playerMap = simHost.get_player_map(general.player)
 
+        captureTurns = 20
+        endTurn = simHost.sim.turn + captureTurns
+        cityCandidates = (map.At(2, 15), map.At(5, 16))
+        cityCoords = {city.coords for city in cityCandidates}
+        forwardGatherCoords = {(7, 12), (8, 12), (9, 12), (9, 11)}
+
+        def assert_city_capture_plan_move() -> None:
+            # run_sim calls this once more to render the final state, without executing a move.
+            if simHost.sim.turn >= endTurn or any(city.player == general.player for city in cityCandidates):
+                return
+            move = simHost.sim.moves[general.player]
+            if (move is not None
+                    and ((move.source.x, move.source.y) in forwardGatherCoords
+                         or (move.dest.x, move.dest.y) in forwardGatherCoords)):
+                self.fail(f'turn {simHost.sim.turn}: city gather used forward enemy-side tile in {move}')
+            plan = bot.city_capture_plan_option
+            if plan is None:
+                raise AssertionError(f'turn {simHost.sim.turn}: no city capture plan for 2,15 or 5,16; submitted {move}')
+            if isinstance(plan, GatherCapturePlan):
+                targetCity = plan.gather_target
+            else:
+                targetCity = plan.tail.tile
+            if targetCity is None or targetCity.coords not in cityCoords:
+                raise AssertionError(f'turn {simHost.sim.turn}: city capture plan targets {targetCity} instead of 2,15 or 5,16; submitted {move}')
+            if isinstance(plan, GatherCapturePlan):
+                for node in Gather.GatherTreeNode.iterate_tree_nodes(plan.root_nodes):
+                    if (node.tile.x, node.tile.y) in forwardGatherCoords:
+                        self.fail(f'turn {simHost.sim.turn}: city gather plan includes forward enemy-side tile {node.tile}')
+            expectedMove = plan.get_first_move()
+            if (move is None or expectedMove is None
+                    or move.source.x != expectedMove.source.x or move.source.y != expectedMove.source.y
+                    or move.dest.x != expectedMove.dest.x or move.dest.y != expectedMove.dest.y
+                    or move.move_half != expectedMove.move_half):
+                raise AssertionError(f'turn {simHost.sim.turn}: submitted {move} instead of city capture plan move {expectedMove} for 2,15 or 5,16')
+            if isinstance(plan, GatherCapturePlan) and move.source.isGeneral:
+                for node in Gather.GatherTreeNode.iterate_tree_nodes(plan.root_nodes):
+                    tile = node.tile
+                    if (node.toTile is not None and not node.children and not tile.isGeneral
+                            and tile.player == general.player and tile.army > 1):
+                        self.fail(f'turn {simHost.sim.turn}: moved general via {move} with city gather leaf {tile} still ready')
+
+        simHost.run_between_turns(assert_city_capture_plan_move)
+
         # proof: start the same city-gather tree the live bot eventually used, but start it
         # immediately instead of after the four enemy-territory/expansion moves.
-        # simHost.queue_player_moves_str(general.player, '7,19->6,19->6,18->5,18->5,17->4,17->3,17->2,17  1,18->2,18->2,17->2,16  0,11->0,12  1,12->0,12->0,13->0,14->0,15->0,16->1,16->2,16->2,15')
-
+        # ALSO IMPORTANT, THESE ARE THE ACTUAL OPTIMAL MOVES TO CAPTURE THIS CITY FOR THE FOLLOWING REASONS:
+        # 1. it leaves a gather path next round (or even this round) for avoiding 1 retraversal via 7,19->6,19->6,18  7,17->7,18->5,18->5,17->4,17->4,13
+        # 2. It leaves the general + city attack launch lines open with 2's this round and next, avoiding 1 retraversal: 0,15->0,14->2,14  2,15->2,13->6,13...
+        # 3. It optimizes gathering the largest 3's along with the "furthest backward 2's" (the out of play shit in the 0,12 area "top" (relative to our land, still bottom of the map) corner and the 2,18 area bottom left corner)
+        # 4. It is pretty much the fastest the city could be taken. Maybe you could gain a turn or two by pulling all the 3's from 8,12 area and completely fucking up the end of the round / next round and losing your positional center, but that would be horrible long term play just to net 1 extra army from 2 turns earlier or whatever.
+        # simHost.queue_player_moves_str(general.player, '4,18->2,18  3,15->3,16->2,16  3,17->2,17  1,19->1,18->2,18->2,17->2,16  1,13->0,13  0,11->0,12  1,12->0,12->0,13->0,14->0,15->0,16->1,16->2,16->2,15')
+        # proof (for taking 5,16 instead of 2,15):
+        # This is the optimal for this line and achieves it in 18 moves (instead of 19 for the 2,15 above, so technically this is better and opens up more expansion space too so arguably we'd rather find this city as the target instead.
+        # TODO ^
+        # simHost.queue_player_moves_str(general.player, '3,15->3,16  1,19->1,18->2,18->2,17->2,16  1,13->0,13  0,11->0,12  1,12->0,12->0,13->0,14->0,15  5,17->5,16  0,15->0,16->1,16->2,16->5,16')
         self.begin_capturing_logging()
         # Repro from Human.exe-1v1-2026-12-07_20-33-20---_fhXTQKYs turn 150: at the
         # start of the round the bot targeted neutral city 2,15 even though its own
@@ -2369,12 +2421,13 @@ class CityGatherTests(TestBase):
         # city while the estimated danger rose to 126 in 22, but did not start the
         # gather until after four non-city moves and then captured at t180. Being down
         # a city at the round start makes the neutral city the urgent economic priority:
-        # the correct behavior is to begin the gather immediately and capture within
-        # about 18 moves.
-        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=18)
+        # the correct behavior is to begin the gather immediately and capture within 20 moves.
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=captureTurns)
         self.assertNoFriendliesKilled(map, general)
 
-        self.assertOwned(general.player, map.At(2, 15), 'should take neutral city 2,15 within 18 moves when behind on cities at the round start')
+        self.assertTrue(
+            any(city.player == general.player for city in cityCandidates),
+            'should take neutral city 2,15 or 5,16 within 20 moves when behind on cities at the round start')
 
 
 

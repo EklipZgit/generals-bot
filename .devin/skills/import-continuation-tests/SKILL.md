@@ -30,14 +30,29 @@ From `C:\src\generals-bot` (requires `..\run_config.txt`):
 #  0 disables capture entirely.
 ```
 
+Use only the root entrypoint above. Its internal PowerShell formatting/classification
+helpers live in `game-result-analysis-utils-helpers/` and are not meant to be invoked
+directly; the Node replay dumper remains in `ReplayTools/`.
+
 What it does:
 - Copies the bot-perspective `<turn>.txtmap` into `Tests/GameContinuationEntries/<TestName>___<replayId>---<playerIndex>--<turn>.txtmap`.
 - Dumps the replay TRUE map as a sibling `...truemap.txtmap` via `Invoke-ReplayTrueMapDump`.
 - Records every move each player actually executed over the next `MovesTurns`
   turns (default 25) from the replay, and emits them as `queue_player_moves_str`
   lines in the generated test — opponents' lines active, the bot's own real line
-  commented out.
+  commented out. Straight same-axis runs are emitted in the parser's multi-tile
+  shorthand (`1,0->4,0`, not `1,0->2,0->3,0->4,0`).
 - Appends a test skeleton to `Tests/test_<Category>.py` that loads both.
+
+Generated move lines never hardcode replay player indexes:
+
+- the imported bot's own commented line always uses `general.player`;
+- 1v1 opponents use `enemyGeneral.player`;
+- exact 2v2 games use `allyGen.player`, `enemyGeneral.player`, and
+  `enemyAllyGen.player` according to the team/target-player mapping;
+- FFA and larger team games use `self.get_player_index_by_name(map, 'PlayerName')`.
+  Exact unicode usernames are supported; `*`/`?` wildcards are available if a
+  test author must avoid embedding an awkward unicode character.
 
 **Never copy/rename a txtmap by hand** — that bypasses the truemap dump and produces fixtures
 with no ground truth (`---a--` naming is a pre-importer convention, not what the tool makes;
@@ -55,7 +70,7 @@ rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=<
 self.enable_search_time_limits_and_disable_debug_asserts()
 simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
 # replay moves for the 25 turns after turn <turn>
-simHost.queue_player_moves_str(0, 'x,y->x,y  none  ...')  # replay moves: <enemy username>
+simHost.queue_player_moves_str(enemyGeneral.player, 'x,y->x,y  none  ...')  # replay moves: <enemy username> (1v1 form)
 # simHost.queue_player_moves_str(general.player, 'x,y->x,y  ...')  # replay line for <bot username>
 bot = self.get_debug_render_bot(simHost, general.player)
 playerMap = simHost.get_player_map(general.player)

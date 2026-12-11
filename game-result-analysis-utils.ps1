@@ -1,6 +1,9 @@
 
 
 #>
+
+. (Join-Path $PSScriptRoot 'game-result-analysis-utils-helpers\ReplayTestImportFormat.ps1')
+
 function Get-RunConfigFilePath {
     return [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\run_config.txt'))
 }
@@ -319,6 +322,9 @@ function Invoke-ReplayTrueMapDump {
     $psi.Arguments = (($nodeArgs | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join ' ')
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $psi.StandardOutputEncoding = $utf8NoBom
+    $psi.StandardErrorEncoding = $utf8NoBom
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $proc = [System.Diagnostics.Process]::Start($psi)
@@ -574,21 +580,21 @@ function Create-TestContinuingGameFrom {
     $turn = $map.BaseName
 
 
-    $is2v2 = $false
     $player = 'unk'
-    $content = $map | Get-Content
-    foreach ($line in $content)
+    $content = [string[]]($map | Get-Content -Encoding UTF8)
+    $mapFooterData = ConvertTo-TxtmapKeyValueData -Lines $content
+    if ($mapFooterData.ContainsKey('player_index'))
     {
-        if ($line -like '*player_index*')
-        {
-            $player = $line.Split('=')[1].Trim()
-        }
-
-        if ($line -like '*mode=team*')
-        {
-            $is2v2 = $true
-        }
+        $player = [string]$mapFooterData['player_index']
     }
+
+    # Exact 2v2s get the typed general variables in generated tests; 1v1s use
+    # enemyGeneral, while FFA and larger team formats resolve players by username
+    # at test runtime. The truemap footer (parsed below after the replay dump) is
+    # authoritative when available because old bot txtmaps may omit Username keys.
+    $replayLayout = Get-ReplayGamePlayerLayout -Footer $mapFooterData
+    $moveReferenceFooter = $mapFooterData
+    $is2v2 = $replayLayout.IsExactly2v2
 
     if ($player -eq 'unk')
     {
@@ -613,13 +619,23 @@ function Create-TestContinuingGameFrom {
         if ($null -ne $dumpResult)
         {
             $trueMapName = $newName -replace '\.txtmap$', '.truemap.txtmap'
-            $dumpResult.Map | Copy-Item -Destination "$DestFolder/$trueMapName" -ErrorAction Stop
+            $copiedTrueMapPath = Join-Path $destFolder $trueMapName
+            $dumpResult.Map | Copy-Item -Destination $copiedTrueMapPath -ErrorAction Stop
             $replayMoves = $dumpResult.Moves
+
+            $trueMapFooterData = Read-TxtmapKeyValueData -Path $copiedTrueMapPath
+            $trueMapLayout = Get-ReplayGamePlayerLayout -Footer $trueMapFooterData
+            if ($trueMapLayout.PlayerCount -gt 0 -or $null -ne $trueMapLayout.Teams)
+            {
+                $replayLayout = $trueMapLayout
+                $moveReferenceFooter = $trueMapFooterData
+                $is2v2 = $replayLayout.IsExactly2v2
+            }
         }
     }
 
     $testFile = "$DestFolderRoot/test_$TestCategory.py"
-    $testFileContent = Get-Content $testFile -Raw -ErrorAction Stop
+    $testFileContent = Get-Content $testFile -Raw -Encoding UTF8 -ErrorAction Stop
 
     $countsByPlayer = @{
         ([char]'a') = 0;
@@ -658,19 +674,28 @@ function Create-TestContinuingGameFrom {
     # queued per player so the sim replays what every opponent actually did
     # (queued moves still execute for forced-AFK players). The bot's own real
     # line is emitted commented out - uncommenting it reproduces history.
+    # Never emit raw replay player indexes here: player index is replay-specific,
+    # while the generated test should bind players through the typed general
+    # variables (1v1/2v2) or the username lookup (FFA and larger team games).
     $queueMoveLines = "        simHost.queue_player_moves_str(enemyGeneral.player, 'None')"
     if ($null -ne $replayMoves -and $replayMoves.Count -gt 0)
     {
         $queueMoveLines = "        # replay moves for the $MovesTurns turns after turn $turn`n"
         foreach ($entry in $replayMoves)
         {
+            $playerExpression = Get-ReplayMovePlayerExpression `
+                -PlayerIndex $entry.PlayerIndex `
+                -BotPlayerIndex ([int]$player) `
+                -Layout $replayLayout `
+                -Username ([string]$entry.Username) `
+                -Footer $moveReferenceFooter
             if ($entry.PlayerIndex -eq [int]$player)
             {
-                $queueMoveLines += "        # simHost.queue_player_moves_str(general.player, '$($entry.Moves)')  # replay line for $($entry.Username)`n"
+                $queueMoveLines += "        # simHost.queue_player_moves_str($playerExpression, '$($entry.Moves)')  # replay line for $($entry.Username)`n"
             }
             else
             {
-                $queueMoveLines += "        simHost.queue_player_moves_str($($entry.PlayerIndex), '$($entry.Moves)')  # replay moves: $($entry.Username)`n"
+                $queueMoveLines += "        simHost.queue_player_moves_str($playerExpression, '$($entry.Moves)')  # replay moves: $($entry.Username)`n"
             }
         }
         $queueMoveLines = $queueMoveLines.TrimEnd("`n")

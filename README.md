@@ -35,6 +35,9 @@ Places where it is lacking as a Generals player:
 - I never really figured out the math on time spent gathering vs attacking. It does adjust the timings based on theories I came up with that improve it somewhat, but top players have better instincts for how long to spend expanding and attacking, often.
 - It is 1v1 optimized. It doesn't play FFAs particularly intelligently; while it does have some specific strategy differences in FFA (does not prioritize the middle of the map until down to 3 players, instead prioritizes map edges and city taking) but largely, the bot is optimized for 1v1 and while it can easily do well in an FFA, it is not a consistently good FFA player and does not try to be.
 
+For move-plan valuation and terminology, see the [econ value-per-turn bands
+and glossary](ECONOMY_README.md#econ-value-per-turn).
+
 ## Setup
 
 - [ ] Python 3.14.3 (https://www.python.org/downloads/) or on Windows with Chocolatey, as admin, run `choco install python --version=3.14.3`

@@ -95,9 +95,14 @@ class GatherCapturePlan(TilePlanInterface):
                         negCityCount -= 1
                     army += currentTile.army
                 else:
-                    if currentTile.isGeneral or currentTile.isCity and army + 2 <= currentTile.army:
+                    # Tests/test_CityGather.py::CityGatherTests.test_should_take_neutral_city_immediately_when_behind_on_cities:
+                    # Let a committed neutral-city gather chip the target before the main stack moves.
+                    # if currentTile.isNeutral and currentTile.isCity and army + 2 <= currentTile.army:
+                    #     curIsOurCity = False
+                    if currentTile.isGeneral or (
+                            currentTile.isCity and not currentTile.isNeutral and army + 2 <= currentTile.army
+                    ):
                         curIsOurCity = False
-                        # cityCount += 1
                     unfriendlyTileCount += 1
                     army -= currentTile.army
 
@@ -367,7 +372,9 @@ class GatherCapturePlan(TilePlanInterface):
         rootNodes = GatherPrune.prune_mst_to_army(rootNodes, 1000000000, searchingPlayer, map.team_ids_by_player_index, map.turn, viewInfo)
         plan.root_nodes = rootNodes
 
-        # plan.gathered_army += currentNode.value
+        # UnitTests/test_GatherArmyAccounting.py::GatherArmyAccountingTests.test_reported_army_only_counts_retained_gather_nodes:
+        # Report the actual remaining forest's army, not the sum before invalid moves were removed.
+        plan.gathered_army = sum(node.value for node in rootNodes)
         for currentNode in rootNodes:
             plan._turns += currentNode.gatherTurns
 
@@ -494,8 +501,12 @@ class GatherCapturePlan(TilePlanInterface):
                         plan.friendly_city_count += 1
             else:
                 if not onlyCalculateFriendlyArmy and not isStartNode:
-                    sumArmy -= currentTile.army if overrideArmyCostsFromMatrix is None else overrideArmyCostsFromMatrix.raw[currentTile.tile_index] + 1
-                    # sumPoints -= currentTile.army if overrideArmyCostsFromMatrix is None else overrideArmyCostsFromMatrix.raw[currentTile.tile_index] + 1
+                    # UnitTests/test_GatherArmyAccounting.py::GatherArmyAccountingTests.test_enemy_traversal_deducts_signed_army_cost_on_each_tile:
+                    # The matrix already includes both combat losses and the one army left behind.
+                    if overrideArmyCostsFromMatrix is None:
+                        sumArmy -= currentTile.army
+                    else:
+                        sumArmy = overrideArmyCostsFromMatrix.raw[currentTile.tile_index]
                 if currentTile.player >= 0:
                     econValue += 2.05
                     if currentTile.isCity:

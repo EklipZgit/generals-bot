@@ -3806,6 +3806,85 @@ whoever has less extra troops will always get ahead
         self.assertIn(defenseChoke, connectedSpan, 'the defensive choke and general must share a connected span')
 
 
+    def test_should_schedule_long_launch_early_enough_to_capture_enemy_land(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_schedule_long_launch_early_enough_to_capture_enemy_land___sZ5wm1Em3---1--100.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_schedule_long_launch_early_enough_to_capture_enemy_land___sZ5wm1Em3---1--100.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 100, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=100)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 50 turns after turn 100
+        simHost.queue_player_moves_str(enemyGeneral.player, '11,15->11,13  12,15->13,15  12,16->13,16  11,16->11,17  12,17->13,17  15,15->14,15  15,14->14,14  15,13->15,12->16,12->16,11  14,12->13,12  14,11->13,11  14,10->14,9  10,19->9,19->9,18  13,18->13,21  11,19->11,20  14,18->14,17  15,18->16,18  15,17->16,17  15,16->16,16  9,18->9,17->10,17->10,12->9,12->9,9->7,9->7,7->8,7->8,6->7,6->7,5->8,5  7,18->6,18  5,18->5,19  4,18->3,18  none  8,19->8,20  8,21->7,21')  # replay moves: EklipZ
+        # simHost.queue_player_moves_str(general.player, '8,7->9,7  7,2->8,2  8,5->9,5  7,7->7,6->11,6  1,13->1,14  7,5->7,4  7,3->7,4->5,4->5,3  5,1->5,3->4,3  0,4->0,3  0,1->0,3->1,3  1,1->1,3->2,3  3,0->3,1  4,1->3,1->3,3  4,4->4,3  2,3->2,15->5,15->5,16->6,16->6,18->5,18  5,5->5,6')  # replay line for Human.exe
+        # proof: Follow the recorded opening through t123, then launch 26 moves before the round ends.
+        # simHost.queue_player_moves_str(general.player, '8,7->9,7  7,2->8,2  8,5->9,5  7,7->7,6->11,6  1,13->1,14  7,5->7,4  7,3->7,4->5,4->5,3  5,1->5,3->4,3  0,4->0,3  0,1->0,3->1,3  1,1->1,3->2,3  4,3->2,3->2,15->5,15->5,17->12,17')
+        bot = self.get_debug_render_bot(simHost, general.player)
+        # The snapshot already stores t100's schedule; recompute it at the round boundary.
+        bot.timings.nextRecalcTurn = 100
+        launchTimings: list[int] = []
+
+        def record_launch_timing() -> None:
+            """Capture the round-boundary schedule before the simulator's final refresh."""
+            if simHost.sim.turn == 100:
+                launchTimings.append(bot.timings.launchTiming)
+
+        simHost.run_between_turns(record_launch_timing)
+
+        self.begin_capturing_logging()
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=1)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertEqual(1, len(launchTimings))
+        self.assertLessEqual(
+            launchTimings[0], 50 - 26, 'round launch must leave 26 moves for the proven route into enemy land')
+
+
+    def test_should_not_fallback_to_expansion_plan_that_moves_delayed_intercept_tile(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_fallback_to_expansion_plan_that_moves_delayed_intercept_tile___Jaa3J8BMM---2--185.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_fallback_to_expansion_plan_that_moves_delayed_intercept_tile___Jaa3J8BMM---2--185.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 185, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=185)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 185
+        simHost.queue_player_moves_str(self.get_player_index_by_name(map, 'Slow Thinker'), '21,18->21,19->19,19->19,22->15,22->15,23->13,23->13,29->14,29->14,30->14,28->12,28')  # replay moves: Slow Thinker
+        # simHost.queue_player_moves_str(general.player, '19,10->21,10->21,11')  # replay line for Human.exe
+        simHost.queue_player_moves_str(self.get_player_index_by_name(map, 'Thanatos333'), '0,29->7,29->7,28->9,28->9,27->8,27  none  8,27->8,21  none  none  none  none  8,26->8,27->9,27')  # replay moves: Thanatos333
+        simHost.queue_player_moves_str(self.get_player_index_by_name(map, 'Foobar'), '20,11->17,11  none  17,11->21,11->21,12->19,12->19,13->20,13->20,14->19,14->19,15->18,15  none  18,15->18,14->20,14->20,11  17,11->18,11')  # replay moves: Foobar
+        simHost.queue_player_moves_str(self.get_player_index_by_name(map, 'dsadasfdfsdfsdfsdf'), '2,12->2,15->1,15->1,16->2,16->2,18->1,18  none  1,18->0,18  none  0,18->1,18  none  1,18->0,18  0,21->3,21->3,22->7,22')  # replay moves: dsadasfdfsdfsdfsdf
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        # proof: hold the interception tile in place for one turn, then step onto the incoming army.
+        # simHost.queue_player_moves_str(general.player, 'none  19,10->19,11')
+
+        def assert_opening_move_holds_intercept_tile() -> None:
+            """Fail on the exact turn the reserved interception stack is spent early."""
+            if simHost.sim.turn != 185:
+                return
+            openingMove = simHost.sim.moves[general.player]
+            if openingMove is not None:
+                self.assertNotEqual(map.At(19, 10), openingMove.source,
+                                    'the delayed intercept tile must stay in place on the first turn')
+
+        simHost.run_between_turns(assert_opening_move_holds_intercept_tile)
+        simHost.set_move_assertions([
+            None,
+            (map.At(19, 10), map.At(19, 11)),
+        ])
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=3)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertOwned(general.player, general)
+        self.assertOwned(general.player, map.At(19, 11))
+
+
 # BotBehavior baseline history
 # 101f, 70p, 16s
 # 75f 76p 22ig 26-11-12 scoped gather scoring flag-on rerun

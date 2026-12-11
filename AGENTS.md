@@ -66,25 +66,41 @@ behavior, it is state, not a cache, and must round-trip through txtmap.
 
 ## Test placement
 
+- **Test placement is determined by execution scope, not by fixture use:**
+  any test that directly calls a helper/algorithm and asserts its result
+  without running the bot's main decision-tree logic and per-turn analyzers
+  is a unit test and belongs in `UnitTests/`, never in `Tests/`. This
+  includes direct helper tests that load a real continuation fixture solely
+  to construct inputs. `Tests/` is reserved for behavioral
+  continuation/replay/sim tests that advance game turns through the bot's
+  real move-selection pipeline.
 - **Mock-heavy tests of internal implementation details** (patched
   collaborators, fake tiles/moves/paths, wiring assertions about which helper
   was called with which args) belong in `UnitTests/`, never in `Tests/`.
   Mock-heavy wiring tests are the **least valuable** kind of test — they
   cement whatever implementation existed when written and break precisely
   when the design is fixed correctly — so keep them minimal and prefer
-  asserting behavior/contracts over mocking internals. Behavioral regressions
-  belong in `Tests/` as continuation/replay/sim tests with real fixtures.
+  asserting behavior/contracts over mocking internals.
 - **Tests in `UnitTests/` must never run expensive full-game-simulation
   work:** no `SimTestBase` game runs, no full move-selection pipeline turns,
-  no txtmap continuation loads that simulate game turns. Pure functions,
-  small state objects, and mocked boundaries only. The entire `UnitTests/`
-  folder must run rapidly (seconds) so it can be used as a real gate — if a
-  test needs game simulation, it does not belong in `UnitTests/`.
+  and no continuation simulations that advance game turns through bot
+  decision-making. They may use real fixtures or lightweight bot/map setup
+  when needed as inputs to a direct algorithm/unit call, but the entire
+  `UnitTests/` folder must run rapidly (seconds) so it can be used as a real
+  gate — if a test needs game-turn simulation or the main decision tree, it
+  belongs in `Tests/`.
 - **The game-simulation-level tests under `Tests/` are never run as a whole**
   because they take days. Never run the full `Tests/` folder as validation;
   run only the specific test modules/cases relevant to your change, and use
   `RunUnittestBaseline.py` diffing when you must touch a broadly-shared code
   path.
+- **Regression tests must fail honestly:** never use
+  `unittest.expectedFailure`, xfail-style markers, or `self.skipTest(...)` to
+  hide an imported reproduction whose correct behavior is not yet implemented.
+  Imported regression tests must assert the correct behavior and remain
+  ordinary failing tests until the production fix lands. A red failing test is
+  the desired state; do not convert it to expected-failure/skip just to make
+  test output green.
 
 ## Game economics
 
@@ -97,6 +113,18 @@ playing-safely-when-winning axioms (idle-large-army binary rule,
 contested-city swing math, the +25 real-economy all-in threshold, race math
 vs flank liability). When you discover new axioms while debugging live games,
 codify them into that file.
+
+Use the [econ value-per-turn bands](ECONOMY_README.md#econ-value-per-turn)
+when comparing plans: about 2.2 v/t for spending the rest of the round
+capturing enemy tiles; above about 2.5 v/t is extreme value.
+
+## Terminology
+
+Use the user's terminology and names already established in the relevant code
+in explanations, docs, logs, and new identifiers. Check the
+[move-planning glossary](ECONOMY_README.md#move-planning-glossary) and the code
+first; if the term or its meaning is still unclear, ask the user rather than
+inventing a name. Add confirmed terms to the glossary when useful.
 
 ## Gather leaf move ordering vs gather-plan membership
 
@@ -192,6 +220,23 @@ simHost.set_move_assertions([
   move — the test name plus that turn tells you exactly where to look in the
   log.
 
+## Game-result analysis tooling layout
+
+Root `.ps1` files are only user-facing CLI/workflow entrypoints
+(`game-result-analysis-utils.ps1`, `ScanRecentGamesForFogDesyncs.ps1`,
+`GetLogsForScopeByTurn.ps1`, `CompareLogsWithoutTimes.ps1`, `run-bot.ps1`,
+`linecounter.ps1`). Do not add internal helper scripts at the repo root. Importer-internal
+PowerShell formatting/classification helpers live in
+`game-result-analysis-utils-helpers/`; Node replay-dump helpers live in
+`ReplayTools/`; Python live-game analysis helpers live in `LiveGameAnalysis/`;
+PowerShell/Pester tests live under `Tests/PowerShell/`.
+
+Generated continuation-test replay move lines must not hardcode player indexes:
+1v1 uses `general.player`/`enemyGeneral.player`, exact 2v2 uses
+`general.player`/`allyGen.player`/`enemyGeneral.player`/`enemyAllyGen.player`,
+and FFA or larger team games use `self.get_player_index_by_name(map, '<username>')`
+for non-bot players. Recorded move paths use same-axis multi-tile shorthand.
+
 ## Fundamental decision logging (viewInfo)
 
 Any time you add or change code that alters a **fundamental decision** the bot
@@ -213,6 +258,9 @@ Notes:
   nothing — prefer it over bare `logbook.info` for any decision line.
 - Keep `logbook.info` for verbose math/geometry diagnostics, and keep
   per-candidate spam guards (eligible-only) intact.
+- Keep each rendered `viewInfo.add_info_line` line to about 50 characters or
+  fewer so it doesn't scroll off the side. Split longer messages into short
+  lines and put verbose details in `logbook`.
 - This mirrors the `--- Fundamental decision logging (viewInfo) ---` section
   in `.windsurfrules`.
 

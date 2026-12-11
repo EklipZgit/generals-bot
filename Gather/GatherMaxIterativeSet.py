@@ -91,7 +91,15 @@ def _get_sub_knapsack_max_set_gather(
         useTrueValueGathered: bool = False,
         shouldLog: bool = False,
 ) -> typing.Tuple[int, typing.List[Path]]:
-    subSkip = skipFunc
+    # UnitTests.test_GatherMaxSetDirection.GatherMaxSetDirectionTests.test_explicit_obstacle_root_is_retained_without_crossing_other_city
+    # covers obstacles only ever being explicit start/destination seeds. Expansion must never enqueue an
+    # obstacle or impassable tile as an intermediate neighbor, regardless of the caller's narrower skipFunc.
+    def traversal_skip(tile: Tile, priority: typing.Any) -> bool:
+        return (tile.isObstacle or tile.isNotPathable
+                or (skipTiles is not None and tile in skipTiles)
+                or (skipFunc is not None and skipFunc(tile, priority)))
+
+    subSkip = traversal_skip
 
     # this dies outright in defensive scenarios. Need to either parameterize it or accomplish this some other way.
     # if remainingTurns / fullTurns < 0.6:
@@ -643,7 +651,7 @@ def _knapsack_max_set_gather_iterative_prune(
             if perIterationFunc is not None:
                 perIterationFunc(newStartTilesDict)
 
-            forest = FastDisjointTileSetMultiSum([rewardMatrix, armyCostMatrix])
+            forest = FastDisjointTileSetMultiSum([rewardMatrix, armyCostMatrix], rootTiles)
             for tile, data in newStartTilesDict.items():
                 for mv in tile.movable:
                     if mv in newStartTilesDict:
@@ -819,7 +827,10 @@ def _knapsack_max_set_gather_iterative_prune(
                     armySum += thisRootArmy
 
             curTurns = len(rootForestSubset) - len(rootTiles)
-            if totalTurns > 0:
+            # UnitTests.test_GatherMaxSetDirection.GatherMaxSetDirectionTests.test_explicit_obstacle_root_is_retained_without_crossing_other_city
+            # covers explicit destinations remaining represented in the scored forest. Do not score a rootless
+            # or zero-turn reconstruction as a valid gather plan.
+            if curTurns > 0 and rootTiles.issubset(rootForestSubset):
                 isBestSet = bestVal < gatherVal
                 if maximizeValuePerTurn:
                     isBestSet = bestVal / max(1, bestTurns) < gatherVal / max(1, curTurns)
@@ -882,6 +893,11 @@ def _knapsack_max_set_gather_iterative_prune(
                 # This WAS here to update the start dist
                 # parentPruneFunc=lambda t, prunedNode: _start_tiles_prune_helper(startTilesDict, t, prunedNode)
             )
+            # UnitTests.test_GatherMaxSetDirection.GatherMaxSetDirectionTests.test_explicit_obstacle_root_is_retained_without_crossing_other_city
+            # covers requested destinations staying legal expansion seeds even if a reconnect implementation
+            # cannot physically attach them on a given iteration.
+            for root in rootTiles:
+                newStartTilesDict.setdefault(root, origStartTilesDict[root])
             logEntries.append(
                 f' pruned {ogTotalValue:.2f}v @ {ogTotalTurns}t to {totalValue:.2f}v @ {totalTurns}t (goal was {pruneToTurns}t, overpruneCut {overpruneCutoff}t, maxPerIteration {maxPerIteration}, allowNegative={includeGatherTreeNodesThatGatherNegative})')
 
@@ -1059,6 +1075,7 @@ def prune_set_by_articulation_points(
         map,
         # skipTiles,
         validTiles=toPrune,
+        obstacleRoots=rootTiles,
     )
 
     # pruned = []
@@ -1486,42 +1503,21 @@ def _reconnect_steiner_subprune(
     #     map, valueMatrix, baseWeight=1000, bannedTiles=skipTiles
     # )
     steinerGraph = NetworkXHelpers.build_networkX_graph_flat_weight_mod_scale(
-        map, valueMatrix, bannedTiles=skipTiles
+        map, valueMatrix, bannedTiles=skipTiles, obstacleRoots=rootTiles
     )
-    # Filter out any tiles that were skipped from the graph to avoid NodeNotFound error
-    toReconnectInGraph = [t for t in toReconnect if t not in skipTiles] if skipTiles else toReconnect
-    notInGraph = [t for t in toReconnectInGraph if t.tile_index not in steinerGraph]
-    if notInGraph:
-        logbook.info(
-            f'_reconnect_steiner_subprune: {len(notInGraph)} toReconnect tile(s) NOT in steinerGraph '
-            f'(pathable={[t for t in notInGraph if not t.isObstacle]}, obstacle={[t for t in notInGraph if t.isObstacle]}): '
-            + ' | '.join(f'{t} pl={t.player} army={t.army} isObst={t.isObstacle} isCostlyNeut={t.isCostlyNeutral} idx={t.tile_index}' for t in notInGraph)
-        )
-        logbook.info(
-            f'_reconnect_steiner_subprune: toReconnect full list ({len(toReconnectInGraph)} tiles): '
-            + ' | '.join(f'{t}' for t in toReconnectInGraph)
-        )
-        logbook.info(
-            f'_reconnect_steiner_subprune: skipTiles={[str(t) for t in skipTiles] if skipTiles else None}'
-        )
-        toReconnectInGraph = [t for t in toReconnectInGraph if t.tile_index in steinerGraph]
-    # Filter graph to only include nodes reachable from terminals (connected component)
-    # to avoid NetworkX KeyError on disconnected components
-    terminalIndices = [t.tile_index for t in toReconnectInGraph]
-    if terminalIndices:
-        reachableFromTerminals = set()
-        for idx in terminalIndices:
-            if idx in steinerGraph:
-                reachableFromTerminals.update(nx.single_source_shortest_path_length(steinerGraph, idx).keys())
-        if reachableFromTerminals:
-            steinerGraph = steinerGraph.subgraph(reachableFromTerminals).copy()
-
-    # Guard against empty terminal nodes - NetworkX Steiner tree requires at least one terminal
-    if not toReconnectInGraph:
-        logbook.warn(f'_reconnect_steiner_subprune: No valid terminal nodes after filtering, skipping Steiner tree.')
-        return 0, 0, set()
-
-    reconnectedSubset = GatherSteiner.build_network_x_steiner_tree_from_arbitrary_nx_graph(map, steinerGraph, requiredTiles=toReconnectInGraph)
+    # UnitTests.test_GatherMaxSetDirection.GatherMaxSetDirectionTests.test_explicit_obstacle_root_is_retained_without_crossing_other_city
+    # covers required obstacle destinations. Roots are retained even when physically disconnected, while
+    # non-root terminals outside every root component are orphans and must not be requested from Steiner.
+    toReconnectInGraph = [t for t in toReconnect | rootTiles if t.tile_index in steinerGraph]
+    reconnectedSubset = rootTiles.copy()
+    pendingRoots = {t.tile_index for t in rootTiles if t.tile_index in steinerGraph}
+    while pendingRoots:
+        component = nx.node_connected_component(steinerGraph, min(pendingRoots))
+        pendingRoots.difference_update(component)
+        terminals = [t for t in toReconnectInGraph if t.tile_index in component]
+        if len(terminals) > 1:
+            reconnectedSubset.update(GatherSteiner.build_network_x_steiner_tree_from_arbitrary_nx_graph(
+                map, steinerGraph.subgraph(component), requiredTiles=terminals))
     reconnectionTiles = []
     gathVal = 0
     rawArmy = 0
@@ -1751,7 +1747,7 @@ def _reconnect_iterative_heuristic(
         logEntries.append('starting _reconnect')
     # includedSet = set()
 
-    forest = FastDisjointTileSetMultiSum([valueMatrix, armyCostMatrix])
+    forest = FastDisjointTileSetMultiSum([valueMatrix, armyCostMatrix], rootTiles)
 
     # missingIncluded = curSet.copy()
     newTiles: typing.Set[Tile] = set()
@@ -1877,6 +1873,10 @@ def _reconnect_iterative_heuristic(
             logEntries.append(f'  included so far {forest.subset_size(someRoot)} (missing {forest.n_subsets - 1} subsets), (out of max {pruneTo}, min {bareMinTurns}), excessTurnsLeft {excessTurnsLeft}')
 
         def prioFunc(tile: Tile, prioObj: typing.Tuple):
+            # UnitTests.test_GatherMaxSetDirection.GatherMaxSetDirectionTests.test_explicit_obstacle_root_is_retained_without_crossing_other_city
+            # covers reconnect paths never enqueueing obstacle or impassable tiles as intermediate movement.
+            if tile.isObstacle or tile.isNotPathable:
+                return None
             (
                 prio,
                 dist,
@@ -1945,19 +1945,8 @@ def _reconnect_iterative_heuristic(
         # path = SearchUtils.breadth_first_dynamic_max(map, usefulStartSet, valueFunc, maxTurns=excessTurnsLeft, negativeTiles=negativeTiles, skipTiles=skipTiles, priorityFunc=prioFunc, noLog=not GatherDebug.USE_DEBUG_LOGGING)  # , prioFunc=lambda t: (ourGen.x - t.x)**2 + (ourGen.y - t.y)**2
         if path is None:
             if GatherDebug.USE_DEBUG_LOGGING and logEntries:
-                logEntries.append(f'  Path NONE! Performing altBanned set')
-            # altBanned = skipTiles.copy()
-            # altBanned.update([t for t in map.reachableTiles if t.isMountain])
-            path = SearchUtils.breadth_first_dynamic(map, usefulStartSet, findFunc, negativeTiles=negativeTiles, skipTiles=skipTiles, priorityFunc=prioFunc, noNeutralCities=False, noLog=not GatherDebug.USE_DEBUG_LOGGING, noVal=True)  # , prioFunc=lambda t: (ourGen.x - t.x)**2 + (ourGen.y - t.y)**2
-            # path = SearchUtils.breadth_first_dynamic_max(map, usefulStartSet, valueFunc, maxTurns=excessTurnsLeft, negativeTiles=negativeTiles, skipTiles=skipTiles, priorityFunc=prioFunc, noNeutralCities=False, noLog=not GatherDebug.USE_DEBUG_LOGGING)  # , prioFunc=lambda t: (ourGen.x - t.x)**2 + (ourGen.y - t.y)**2
-            if path is None:
-                if GatherDebug.USE_DEBUG_LOGGING and logEntries:
-                    logEntries.append(f'  No AltPath, breaking early with {len(partiallyDisconnectedSetToModify) - forest.subset_size(someRoot)} left missing')
-                break
-                # raise AssertionError(f'No MST building path found...? \r\nFrom {includedSet} \r\nto {missingIncluded}')
-            # else:
-            #     if GatherDebug.USE_DEBUG_LOGGING and logEntries:
-            #         logEntries.append(f'  AltPath len {path.length}')
+                logEntries.append(f'  No reconnect path, breaking early with {len(partiallyDisconnectedSetToModify) - forest.subset_size(someRoot)} left missing')
+            break
         # else:
         #     if GatherDebug.USE_DEBUG_LOGGING and logEntries:
         #         logEntries.appendinfo(f'  Path len {path.length}')
@@ -2421,6 +2410,12 @@ def gather_max_set_iterative_plan(
     if shouldLog:
         for tile, (startPriorityObject, distance) in startTilesDict.items():
             logEntries.append(f"Including tile {tile.x},{tile.y} in startTiles at distance {distance}")
+
+    # UnitTests.test_GatherMaxSetDirection.GatherMaxSetDirectionTests.test_explicit_obstacle_root_is_retained_without_crossing_other_city
+    # covers intentional obstacle destinations remaining legal seeds even when the broader negative/skip input
+    # also contains them; skipTiles constrains candidate expansion, never the explicitly requested roots.
+    if skipTiles and any(t in skipTiles for t in startTilesDict):
+        skipTiles = set(skipTiles).difference(startTilesDict)
 
     itr = SearchUtils.Counter(0)
 

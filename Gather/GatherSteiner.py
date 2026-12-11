@@ -856,6 +856,7 @@ def _pcst_iteration_internal(
     """ verbosity_level: an integer indicating how much debug output the function should produce."""
     tPrizeRaw = tilePrizeMatrix.raw
     tCostRaw = None if tileExtraCostMatrix is None else tileExtraCostMatrix.raw
+    obstacleRoots = {tile for tile in (rootTiles or ()) if tile.isObstacle and tile.isPathable}
 
     for tileIndex, tile in enumerate(map.tiles_by_index):
         prize = tPrizeRaw[tileIndex]
@@ -869,23 +870,26 @@ def _pcst_iteration_internal(
         if prize < scaleNegativesBelow:
             prize = scaleNegativesBelow / ((scaleNegativesBelow + 1) - prize)
         prizes.append(prize)
-        if tile.isObstacle:
+        if tile.isObstacle and tile not in obstacleRoots:
             continue
 
-        if skipTiles is not None and tile in skipTiles:
+        if skipTiles is not None and tile in skipTiles and tile not in obstacleRoots:
             continue
 
         right = map.GetTileModifierSafe(tile.x + 1, tile.y)
         down = map.GetTileModifierSafe(tile.x, tile.y + 1)
-        if right and not right.isObstacle:
-            if skipTiles is None or right not in skipTiles:
+        # UnitTests.test_GatherMaxSetDirection.GatherMaxSetDirectionTests.test_explicit_obstacle_root_is_retained_without_crossing_other_city
+        # covers explicit costly-neutral destinations: admit only those obstacle roots as terminal nodes,
+        # never connect two obstacles to each other, and do not let skipTiles remove an explicitly seeded root.
+        if right and (not right.isObstacle or right in obstacleRoots) and (not tile.isObstacle or not right.isObstacle):
+            if skipTiles is None or right not in skipTiles or right in obstacleRoots:
                 edges.append([tileIndex, right.tile_index])
                 cost = costBasis + extraCost
                 costs.append(max(0.0, cost))
             # logbook.info(f'prize {prize:.3f} for {tile}<->{right}  cost {cost:.3f}')
 
-        if down and not down.isObstacle:
-            if skipTiles is None or down not in skipTiles:
+        if down and (not down.isObstacle or down in obstacleRoots) and (not tile.isObstacle or not down.isObstacle):
+            if skipTiles is None or down not in skipTiles or down in obstacleRoots:
                 edges.append([tileIndex, down.tile_index])
                 cost = costBasis + extraCost
                 costs.append(max(0.0, cost))
@@ -893,7 +897,7 @@ def _pcst_iteration_internal(
 
     # all rootnodes are implicitly connected by a 0 cost edge so that we can gather to all of them without them ACTUALLY being connected
     last = None
-    for t in rootTiles:
+    for t in rootTiles or ():
         if last is not None:
             edges.append([t.tile_index, last.tile_index])
             cost = 0

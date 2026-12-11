@@ -1,0 +1,63 @@
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+M    M    M    b1   M    M                   M                                  C41                 M
+b1   b1   M    b1   b1   b1   M    M                                            M         M
+b1   b1        b1   M    b1   M    b1   b1                            M                   C50       C44
+b1   b1   b11  b6   bG30 b1   M    b1                  M                   M              M
+b1   C48  b2   M    b1   b1   b1   b1                                                     M
+M         b2   b2   b2   b2   M    b1   b1   b1             M                   M
+          b2                  M    b1   b1   b1   b1   b1                  M                        M
+M         b2   M    M    M    M    b1   b1   b1                                           M    M
+          b2                            M                        M
+          b2                  M                                       a1        M         M
+          b2   M              M                                       a1                       M
+          b2   b2   M         C46                                a1   a1   M    a1   M         M
+     M    b2   b2   b2   M    M    M                   M         a1   a1   a1   a1                  M
+M    b1   b2   M    b2   b2   M         M         a2   a1             M    a1   M    M         C50
+     b1             C46  a2   M         M    M    a20  a1   M         a1   a1   M         C41  M
+                         a2   M    M    a2   a2   a1   a1   a1   a1   a1   a1        M    C44  M
+M                        a2   a2   M    a2   M    a1   a1   a1   a1   M    a1   a1   M    M
+     M         M    M    a2   a2   a2   a2   a1   a1   a1   a1   a1   a1   a1   a1
+M    M              a2   a2        a2   M    a1   M    M    a2   a1   a1   a1   a1             M    M
+          M                   C48  a2   a2   a1   aG8  a1   a2   a1   M              M    M
+M                             M    M         a2   M    a1   M    a1                  M
+               M                        a2   a2   M              a1        M              M
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+turn=129
+player_index=1
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=0
+mode=1v1
+aUsername=EklipZ
+aStars=72
+aScore=117
+aTiles=69
+aStandingArmy=48
+aCityCount=1
+aGeneral=10,19
+aDead=False
+aLeftGame=False
+aLeftGameTurn=-1
+aAggressionFactor=70.0
+aDelta25Tiles=25
+aDelta25Score=52
+aCityGainedTurn=0
+aCityLostTurn=0
+aLastSeenMoveTurn=93
+aKnowsKingLocation=False
+bUsername=Human.exe
+bStars=73
+bScore=117
+bTiles=55
+bStandingArmy=62
+bCityCount=1
+bGeneral=4,3
+bDead=False
+bLeftGame=True
+bLeftGameTurn=251
+bAggressionFactor=0
+bDelta25Tiles=17
+bDelta25Score=51
+bCityGainedTurn=0
+bCityLostTurn=0
+bLastSeenMoveTurn=129
+bKnowsKingLocation=False

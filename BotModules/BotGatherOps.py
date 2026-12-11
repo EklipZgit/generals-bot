@@ -1401,8 +1401,10 @@ class BotGatherOps:
                 targetArmy = targetArmy + additionalIncrement * gatherTurns // 2
             if bot.gather_use_max_set and not isinstance(targets, dict):
                 with bot.perf_timer.begin_move_event(f'gath_max_set {gatherTurns}t'):
-                    gatherMatrix = BotGatherOps.get_gather_tiebreak_matrix(bot)
-                    # gatherMatrix = BotGatherOps.get_gather_tiebreak_matrix(bot) if priorityMatrix is None else priorityMatrix
+                    # Tests/test_CityGather.py::CityGatherTests.test_should_take_neutral_city_immediately_when_behind_on_cities:
+                    # max-set gather must honor the same caller-supplied priority matrix as the older gather
+                    # paths; neutral-city capture uses it to deprioritize forward attack/expansion tiles.
+                    gatherMatrix = BotGatherOps.get_gather_tiebreak_matrix(bot) if priorityMatrix is None else priorityMatrix
                     captureMatrix = BM.BotExpansionOps.BotExpansionOps.get_expansion_weight_matrix(bot)
                     valueMatrix = Gather.build_gather_capture_pure_value_matrix(
                         bot._map,
@@ -1412,14 +1414,13 @@ class BotGatherOps:
                         captureMatrix=captureMatrix,
                         useTrueValueGathered=useTrueValueGathered,
                         prioritizeCaptureHighArmyTiles=False)
+                    # UnitTests/test_GatherArmyAccounting.py::GatherArmyAccountingTests.test_weighted_gather_scores_rank_but_do_not_supply_army:
+                    # Use strategic weights to rank gathers, never to satisfy an army requirement.
                     armyCostMatrix = Gather.build_gather_capture_pure_value_matrix(
                         bot._map,
                         bot.general.player,
                         negativeTiles=negativeSet,
-                        gatherMatrix=gatherMatrix,
-                        captureMatrix=captureMatrix,
-                        useTrueValueGathered=True,
-                        prioritizeCaptureHighArmyTiles=False)
+                        useTrueValueGathered=True)
                     if bot.info_render_gather_values:
                         for t in bot._map.reachable_tiles:
                             val = valueMatrix.raw[t.tile_index]

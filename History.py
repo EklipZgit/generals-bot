@@ -21,7 +21,7 @@ class History(object):
         self.aggressive_enemy_moves = []
         self.player_captures = []
         self.attempted_threat_kills = set()
-        self.move_history: typing.Dict[int, typing.List[Move]] = {}
+        self.move_history: typing.Dict[int, typing.List[Move | None]] = {}
         self.droppedHistory = {}
 
     def add_city_contestation(self, city, turn, player, army):

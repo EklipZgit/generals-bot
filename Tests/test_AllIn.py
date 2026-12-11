@@ -2150,9 +2150,11 @@ class AllInTests(TestBase):
         #    defense vs the visible 49-stack incursion. No strip-mining the
         #    general for fresh cross-map dives while the probe is in play.
         # 3. Rallying west/southwest gains vision and would reveal the true
-        #    enemy spawn below; en route the probe captures enemy cities it
-        #    can reach while behind/even on cities, then continues the WRP
-        #    general hunt once ahead.
+        #    enemy spawn below; the probe sweeps enemy fog along committed
+        #    fog waypoints and never captures cities at all - not even on the
+        #    way through (city quick-kill, contestation, and split recapture
+        #    own city captures; an executable WCA contest plan may take
+        #    individual turns ahead of the probe while winning).
         # 4. The probe direction must not flip-flop with shifting general
         #    guesses - only eliminated candidate positions justify turning.
         # (Backwards 5s fueling / defense-tree floor tuning are follow-up
@@ -2193,32 +2195,63 @@ class AllInTests(TestBase):
         bot.curPath = None
 
         self.begin_capturing_logging()
-        # The probe IS the move every turn while it can reach enemy fog
-        # (ECONOMY_README.md probing-army rule): the 96 sweeps west along the
-        # row-17/18 fog corridor into enemy land and captures the discovered
-        # enemy city at (6,18). Every asserted turn is a probe move, which also
-        # proves the general-neighborhood army is NOT being strip-mined or
-        # re-gathered meanwhile.
-        simHost.set_move_assertions([
-            (map.At(11, 19), map.At(11, 18)),
-            map.At(10, 18),
-            map.At(10, 17),
-            map.At(9, 17),
-            map.At(8, 17),
-            map.At(7, 17),
-            map.At(6, 17),
-            map.At(6, 18),  # captures the enemy city discovered en route
-            # after the capture the probe becomes a contested-city hold / is
-            # spent - the post-probe all-in behavior is the no-96 variant
-            # test's domain, so the remaining turns are unasserted for now.
-            None, None, None, None, None, None, None,
-        ])
+        # The probe IS the move whenever it can route (ECONOMY_README.md
+        # probing-army rule): the 96 sweeps west along the row-17/18 fog
+        # corridor into enemy land on its committed fog waypoints. Since the
+        # no-probe-cities rule the sweep interleaves with other systems - a
+        # winning all-in yields individual turns to an executable WCA contest
+        # plan, and the contest gather can advance the SAME stack between
+        # probe turns (observed t359: contest step 9,17->8,17 inside the
+        # sweep). So per-system move chaining is not the contract; the
+        # contract is that the STACK keeps sweeping: reconstruct its path
+        # through every submitted move and require sustained westward
+        # progress, plus the no-probe-cities rule on actual probe moves.
+        turnMoves: list[Move | None] = []
+        probeMoves: list[Move] = []
+
+        def watch_turn() -> None:
+            move = simHost.sim.moves[general.player]
+            turnMoves.append(move)
+            probeLine = next((line for line in bot.viewInfo.infoLines if line.startswith('PROBE-HUNT move ')), None)
+            if probeLine is not None and move is not None:
+                probeMoves.append(move)
+                dest = move.dest
+                self.assertFalse(
+                    dest.isCity and not dest.isGeneral and not map.is_tile_on_team_with(dest, general.player),
+                    f't{simHost.sim.turn}: probe move {move} lands on non-team city {dest} - probes never capture cities')
+
+        simHost.run_between_turns(watch_turn)
         winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=15)
         self.assertNoFriendliesKilled(map, general)
-        # the sweep must convert: the enemy city at (6,18) is captured by the probe
-        probeCity = map.At(6, 18)
-        self.assertEqual(general.player, probeCity.player,
-                         f'probe should have captured the enemy city at 6,18, is player {probeCity.player}')
+        self.assertIsNone(winner)
+        # exact first-move evidence: the idle 96 at (11,19) is picked as the
+        # probe and takes its first two fog-sweep steps - the rally this test
+        # exists to pin.
+        self.assertIsNotNone(turnMoves[0], 't350: the probe must submit its first sweep step')
+        self.assertEqual(map.At(11, 19).tile_index, turnMoves[0].source.tile_index, f't350 move {turnMoves[0]}')
+        self.assertEqual(map.At(11, 18).tile_index, turnMoves[0].dest.tile_index, f't350 move {turnMoves[0]}')
+        self.assertIsNotNone(turnMoves[1], 't351: the probe must keep sweeping')
+        self.assertEqual(map.At(11, 18).tile_index, turnMoves[1].source.tile_index, f't351 move {turnMoves[1]}')
+        self.assertEqual(map.At(10, 18).tile_index, turnMoves[1].dest.tile_index, f't351 move {turnMoves[1]}')
+        # Reconstruct the probe stack's path through ALL submitted moves: each
+        # link departs the tile the previous link landed on, regardless of
+        # which system (probe vs contest gather) submitted that turn's step.
+        # Observed fixed-bot sweep t350-t361: 11,19->11,18->10,18->10,17->9,17
+        # ->8,17->8,16->7,16 - eight straight westward/southwest steps.
+        sweep: list[Move] = []
+        cursor = turnMoves[0]
+        sweep.append(cursor)
+        for move in turnMoves[1:]:
+            if move is not None and move.source.tile_index == cursor.dest.tile_index:
+                sweep.append(move)
+                cursor = move
+        self.assertGreaterEqual(len(sweep), 7,
+                                f'the rallied probe stack must keep sweeping deep into enemy fog, got {[str(m) for m in sweep]}')
+        lastTile = sweep[-1].dest
+        self.assertLessEqual(lastTile.x, 9,
+                             f'probe sweep must reach deep enemy fog (west of the start), ended at {lastTile.x},{lastTile.y}')
+        self.assertGreaterEqual(len(probeMoves), 4,
+                                f'expected the probe system itself to keep submitting sweep steps, got {[str(m) for m in probeMoves]}')
 
     def test_should_dive_promptly_when_winning_all_in_without_idle_probe_army(self):
         # Same repro as test_should_rally_idle_large_army_forward_when_winning_all_in
@@ -2497,6 +2530,105 @@ class AllInTests(TestBase):
         self.assertLessEqual(
             replacementArrivalTurn, 828,
             f'replacement reached the approach at t{replacementArrivalTurn}, expected by t828')
+
+    # Live game Human.exe-ffa-2026-12-08_16-26-23---6m_FEwuEN turn 811: the
+    # PROBE-HUNT picked the idle 120-stack at (9,12) and pathed it into the
+    # (10,14) enemy city (9,12 -> 9,13 -> 9,14 -> 10,14), then one turn later
+    # re-scanned and abandoned that stack mid-route to start a NEW probe from
+    # (14,5) at city (12,13) - the ~112-stack sitting on (9,13) was never
+    # expended. This fixture resumes the live losing all-in itself
+    # (bot_is_all_in_losing=True, counter=132 in the txtmap), so no artificial
+    # mode latch is needed: the committed 120-probe must keep walking its
+    # stack every turn instead of re-ranking and pulling a fresh army, which
+    # is the live t811->t812 abandonment (9,12 stack parked at ~112 while a
+    # new probe launched from the larger rear stack at (14,5)).
+    def test_should_keep_active_probe_when_rear_army_becomes_larger(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        previousRandomState = random.getstate()
+        self.addCleanup(random.setstate, previousRandomState)
+        random.seed(0)
+        previousMapRandomization = MapBase.DO_NOT_RANDOMIZE
+        self.addCleanup(_restore_map_randomization, previousMapRandomization)
+        MapBase.DO_NOT_RANDOMIZE = True
+        mapFile = 'GameContinuationEntries/should_fully_expend_probe_army_before_pulling_new___6m_FEwuEN---1--811.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_fully_expend_probe_army_before_pulling_new___6m_FEwuEN---1--811.truemap.txtmap'
+        map, general, _ = self.load_map_and_generals(trueMapFile, 811, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=811)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 4 turns after turn 811
+        # proof: the committed 120-probe keeps walking off (9,12) toward fog
+        # every turn while the larger rear stack at (14,5) is never pulled -
+        # the live bug switched to 14,5->14,6->13,6 at t812 and stranded the
+        # ~112-stack on (9,13). Route verified deterministic under the pinned
+        # seed; the t812->t813 step back is combat-forced rerouting on the
+        # SAME committed head, not a re-pick.
+        # simHost.queue_player_moves_str(general.player, '9,12->8,12  8,12->8,11  8,11->8,12  8,12->7,12  7,12->6,12  6,12->5,12')
+        # simHost.queue_player_moves_str(general.player, '9,12->9,13  14,5->14,6->13,6->13,9')  # replay line for Human.exe
+        simHost.queue_player_moves_str(self.get_player_index_by_name(map, 'hmmmk'), '6,13->6,11->5,11->5,8->8,8->8,7->9,7->9,8->8,8  none  none  none')  # replay moves: hmmmk
+        bot = self.get_debug_render_bot(simHost, general.player)
+        # The fixture itself resumes is_all_in_losing=True with counter=132,
+        # and losing all-ins keep WCA frozen (no ContestEnemyCity can appear),
+        # so PROBE-HUNT owns the move every turn of the window.
+
+        # Collect each turn's submitted move alongside the PROBE-HUNT lines so
+        # the assertions can require the SAME stack to keep moving - every
+        # turn's source must equal the previous turn's destination - without
+        # pinning any particular route (the t813 combat step back may differ;
+        # what must not differ is WHICH army is walking). viewInfo.infoLines is
+        # reset by clear_for_next_turn, so each callback sees only that turn's
+        # lines.
+        turnMoves: list[Move] = []
+        probeMoveLines: list[str] = []
+        def watch_turn() -> None:
+            move = simHost.sim.moves[general.player]
+            if move is not None:
+                turnMoves.append(move)
+            for line in bot.viewInfo.infoLines:
+                if 'PROBE-HUNT move' in line:
+                    probeMoveLines.append(line)
+        simHost.run_between_turns(watch_turn)
+
+        self.begin_capturing_logging()
+        # turns=5 advances game turns 811-816 (the loaded turn plus five more)
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=5)
+        self.assertNoFriendliesKilled(map, general)
+
+        # t811-t816 must keep executing moves off the SAME committed probe
+        # head: (9,12) is picked once, then every turn's source is the
+        # previous turn's destination - no fresh-stack re-rank may abandon it.
+        # Exact evidence under the fixed code: t811 9,12->8,12, t812 8,12->8,11,
+        # t813 8,11->8,12 (combat-forced step back on the same head),
+        # t814 8,12->7,12, t815 7,12->6,12, t816 6,12->5,12.
+        # Verified discriminating via diag_811_noreuse.py (out-of-repo patched
+        # copy of get_probe_move with only the committed-source reuse block
+        # removed): the same fixture submits 9,7->9,8 at t812 - breaking the
+        # chain at the second move - and pulls the rear 14,5 stack at t816.
+        self.assertEqual(6, len(turnMoves),
+                         f'expected a submitted move every asserted turn, got {[str(m) for m in turnMoves]}')
+        for i, move in enumerate(turnMoves):
+            self.assertFalse(move.move_half,
+                             f't{811 + i} probe step must be a full move to keep the same army, got {move}')
+        # exact first-move evidence: the probe picks the forward 120-stack at
+        # (9,12) - not the larger rear stack at (14,5)
+        self.assertEqual(map.At(9, 12).tile_index, turnMoves[0].source.tile_index,
+                         f't811 must start the probe on the forward stack at (9,12), got {turnMoves[0]}')
+        # chained same-army source every turn: each move departs from where the
+        # previous move landed (t812 exact evidence: source (8,12) == t811 dest)
+        for i in range(1, len(turnMoves)):
+            self.assertEqual(turnMoves[i - 1].dest.tile_index, turnMoves[i].source.tile_index,
+                             f't{811 + i} broke the committed probe chain: previous move ended at {turnMoves[i - 1].dest} '
+                             f'but this move departs {turnMoves[i].source} (full move: {turnMoves[i]})')
+        self.assertGreaterEqual(
+            len(probeMoveLines), 6,
+            f'expected a PROBE-HUNT move line every asserted turn, got {probeMoveLines}')
+        # the rear army was never pulled into the probe - it keeps its stack
+        rearStack = map.At(14, 5)
+        self.assertGreaterEqual(
+            rearStack.army, 100,
+            f'rear stack at 14,5 was stripped to {rearStack.army} - a fresh probe was pulled mid-route')
 
 
 # AllIn baseline history

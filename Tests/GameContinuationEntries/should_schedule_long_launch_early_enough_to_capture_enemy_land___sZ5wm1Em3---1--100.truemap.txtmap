@@ -1,0 +1,63 @@
+|   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   
+M   M   M   b2  M   M               M                           C41             M
+b2  b2  M   b2  b2  b2  M   M                                   M       M
+b2  b2      b2  M   b2  M   b2                          M               C50     C44
+b2  b2  b2  b2  bG7 b2  M   b2              M               M           M
+b4  C48 b2  M   b2  b2  b2  b2                                          M
+M       b2  b2  b2  b2  M   b2  b2              M               M
+        b2              M   b2  b2                          M                   M
+M       b2  M   M   M   M   b2  b2                                      M   M
+        b2                      M                   M
+        b2              M                                       M       M
+        b2  M           M                               a2                  M
+        b2  b2  M       C46                             a2  M       M       M
+    M   b2  b2  b2  M   M   M               M           a2  a2                  M
+M   b2  b2  M   b2  b2  M       M       a2              M   a2  M   M       C50
+                C46 a2  M       M   M   a2      M           a2  M       C41 M
+                    a2  M   M   a2  a2  a2  a3  a2          a2      M   C44 M
+M                   a2  a2  M   a2  M   a2  a2  a2      M   a2      M   M
+    M       M   M   a2  a2  a2  a2  a2  a2      a2          a2
+M   M           a2  a2      a2  M   a2  M   M   a2  a2  a2  a2              M   M
+        M               C48 a2  a2  a2  aG6 a2  a2  a2  M           M   M
+M                       M   M       a2  M       M                   M
+            M                   a2  a2  M                   M           M
+|   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   
+turn=100
+player_index=1
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=0
+mode=1v1
+aUsername=EklipZ
+aStars=72
+aScore=103
+aTiles=49
+aStandingArmy=54
+aCityCount=1
+aGeneral=10,19
+aDead=False
+aLeftGame=False
+aLeftGameTurn=-1
+aAggressionFactor=70.0
+aDelta25Tiles=24
+aDelta25Score=53
+aCityGainedTurn=0
+aCityLostTurn=0
+aLastSeenMoveTurn=93
+aKnowsKingLocation=False
+bUsername=Human.exe
+bStars=73
+bScore=103
+bTiles=48
+bStandingArmy=55
+bCityCount=1
+bGeneral=4,3
+bDead=False
+bLeftGame=True
+bLeftGameTurn=251
+bAggressionFactor=0
+bDelta25Tiles=22
+bDelta25Score=52
+bCityGainedTurn=0
+bCityLostTurn=0
+bLastSeenMoveTurn=100
+bKnowsKingLocation=False

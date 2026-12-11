@@ -2,13 +2,14 @@
 import queue
 import time
 import unittest
+from collections import deque
 from multiprocessing.process import BaseProcess
 from multiprocessing.queues import Queue
 from typing import Any, cast
 from unittest import mock
 
 from base.client.map import MapBase
-from base.viewer import GeneralsViewer
+from base.viewer import GeneralsViewer, MAX_RENDERED_BACKLOG_FRAMES
 from ViewInfo import ViewInfo
 from Viewer.ViewerProcessHost import ViewerHost
 
@@ -106,6 +107,7 @@ class ViewerUpdateLoopTests(unittest.TestCase):
         """Create a viewer with only the state run_main_viewer_loop reads initialized."""
         viewer = cast(GeneralsViewer, GeneralsViewer.__new__(GeneralsViewer))
         viewer._inbound_update_queue = cast(Queue[tuple[ViewInfo | None, MapBase | None, bool]], inbound)
+        viewer._pending_render_updates = deque()
         viewer._event_queue = cast(Queue[tuple[str, Any]], events)
         viewer._killed = False
         viewer.noLog = True
@@ -117,8 +119,48 @@ class ViewerUpdateLoopTests(unittest.TestCase):
         viewer.last_render_time = now
         return viewer
 
+    def test_short_backlog_preserves_every_frame_in_fifo_order(self) -> None:
+        """A transient small backlog must not drop screenshots the renderer can plausibly catch up."""
+        inbound: queue.Queue[tuple[Any, Any, bool]] = queue.Queue()
+        events: queue.Queue[tuple[str, Any]] = queue.Queue()
+        viewer = self.make_loop_viewer(inbound, events)
+        view_info = cast(ViewInfo, object())
+        first_map = cast(MapBase, FakeViewerMap())
+        second_map = cast(MapBase, FakeViewerMap())
+        third_map = cast(MapBase, FakeViewerMap())
+        inbound.put((view_info, first_map, False))
+        inbound.put((view_info, second_map, False))
+        inbound.put((view_info, third_map, False))
+
+        first_result = viewer._get_next_update_managing_backlog(block=True, timeout=0.01)
+        second_result = viewer._get_next_update_managing_backlog(block=True, timeout=0.01)
+        third_result = viewer._get_next_update_managing_backlog(block=True, timeout=0.01)
+
+        self.assertIs(first_map, first_result[1])
+        self.assertIs(second_map, second_result[1])
+        self.assertIs(third_map, third_result[1])
+        self.assertTrue(inbound.empty())
+
+    def test_large_backlog_collapses_to_newest_renderable_update(self) -> None:
+        """A sustained backlog still jumps forward instead of replaying hopeless stale frames."""
+        inbound: queue.Queue[tuple[Any, Any, bool]] = queue.Queue()
+        events: queue.Queue[tuple[str, Any]] = queue.Queue()
+        viewer = self.make_loop_viewer(inbound, events)
+        view_info = cast(ViewInfo, object())
+        maps = [cast(MapBase, FakeViewerMap()) for _ in range(MAX_RENDERED_BACKLOG_FRAMES + 1)]
+        for frame_map in maps:
+            inbound.put((view_info, frame_map, False))
+
+        result_view_info, result_map, is_complete = viewer._get_next_update_managing_backlog(block=True, timeout=0.01)
+
+        self.assertIs(result_view_info, view_info)
+        self.assertIs(result_map, maps[-1])
+        self.assertFalse(is_complete)
+        self.assertTrue(inbound.empty())
+        self.assertEqual(0, len(viewer._pending_render_updates))
+
     def test_backlog_drain_preserves_newest_renderable_update_before_complete(self) -> None:
-        """A backed-up viewer must jump to the newest frame instead of replaying every stale turn."""
+        """A completion must jump to the final frame even when the backlog is small."""
         inbound: queue.Queue[tuple[Any, Any, bool]] = queue.Queue()
         events: queue.Queue[tuple[str, Any]] = queue.Queue()
         viewer = self.make_loop_viewer(inbound, events)
@@ -131,12 +173,37 @@ class ViewerUpdateLoopTests(unittest.TestCase):
         inbound.put((view_info, newest_map, False))
         inbound.put((None, None, True))
 
-        result_view_info, result_map, is_complete = viewer._get_latest_update_collapsing_backlog(block=True, timeout=0.01)
+        result_view_info, result_map, is_complete = viewer._get_next_update_managing_backlog(block=True, timeout=0.01)
 
         self.assertIs(result_view_info, view_info)
         self.assertIs(result_map, newest_map)
         self.assertTrue(is_complete)
         self.assertTrue(inbound.empty())
+
+    def test_initial_frame_is_saved_before_waiting_for_next_update(self) -> None:
+        """The first consumed map must produce a PNG instead of skipping turn one forever."""
+        inbound: queue.Queue[tuple[Any, Any, bool]] = queue.Queue()
+        events: queue.Queue[tuple[str, Any]] = queue.Queue()
+        viewer = self.make_loop_viewer(inbound, events)
+        viewer.noLog = False
+        viewer._receivedUpdate = False
+        view_info = cast(ViewInfo, object())
+        first_map = cast(MapBase, FakeViewerMap())
+        inbound.put((view_info, first_map, False))
+        inbound.put((None, None, True))
+
+        with mock.patch.object(viewer, '_initViewier'), \
+                mock.patch.object(viewer, 'updateGrid'), \
+                mock.patch.object(viewer, '_drawGrid'), \
+                mock.patch.object(viewer, 'save_image') as save_image, \
+                mock.patch.object(viewer, 'send_closed_event'), \
+                mock.patch('base.viewer.logbook.info'), \
+                mock.patch('base.viewer.pygame.event.get', return_value=[]), \
+                mock.patch('base.viewer.pygame.quit'), \
+                mock.patch('base.viewer.time.sleep'):
+            viewer.run_main_viewer_loop()
+
+        save_image.assert_called_once_with()
 
     def test_viewer_loop_collapses_backlog_and_only_collects_generation_zero(self) -> None:
         """Three already-queued frames must cost at most one render/GC pass, never a full-gen GC."""

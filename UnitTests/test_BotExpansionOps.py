@@ -10,7 +10,11 @@ from BoardAnalyzer import BoardAnalyzer
 from Behavior.ArmyInterceptionModels import MIN_BLOCK_RESERVE_ARMY, ThreatBlockInfo
 from Behavior.OffenseAnalyzer import OffensiveThreatOptionInfo
 from BehaviorAlgorithms.FlowExpansion import ArmyFlowExpanderV2
-from BehaviorAlgorithms.ExpansionPlanPersistence import advance_and_prune_cached_flow_options
+from BehaviorAlgorithms.ExpansionPlanPersistence import (
+    PersistedExpansionPlanOption,
+    advance_and_prune_cached_flow_options,
+    deserialize_persisted_options,
+    serialize_persisted_options)
 from Models import Move
 from Path import Path
 from PerformanceTimer import PerformanceTimer
@@ -309,6 +313,7 @@ class BotExpansionOpsUnitTests(unittest.TestCase):
                 patch.object(BotExpansionOpsModule, "get_tile_army_mapmatrix", return_value=SimpleNamespace(raw=[])), \
                 patch.object(BotExpansionOpsModule.BotTimings, "get_remaining_move_time", return_value=1.0), \
                 patch.object(BotExpansionOpsModule.ExpandUtils, "get_round_plan_with_expansion", side_effect=get_round_plan_with_expansion), \
+                patch.object(BotExpansionOpsModule.BotExpansionOps, "build_first25_expansion_knapsack_option", return_value=None), \
                 patch.object(BotExpansionOpsModule.BotExpansionOps, "_should_use_iterative_negative_expand", return_value=False):
             plan = BotExpansionOpsModule.BotExpansionOps.build_expansion_plan(
                 bot,
@@ -447,6 +452,7 @@ class BotExpansionOpsUnitTests(unittest.TestCase):
                 patch.object(BotExpansionOpsModule, "get_tile_army_mapmatrix", return_value=SimpleNamespace(raw=[0] * 64)), \
                 patch.object(BotExpansionOpsModule.BotTimings, "get_remaining_move_time", return_value=1.0), \
                 patch.object(BotExpansionOpsModule.ExpandUtils, "get_round_plan_with_expansion", side_effect=get_round_plan_with_expansion), \
+                patch.object(BotExpansionOpsModule.BotExpansionOps, "build_first25_expansion_knapsack_option", return_value=None), \
                 patch.object(BotExpansionOpsModule.BotExpansionOps, "_should_use_iterative_negative_expand", return_value=False):
             plan = BotExpansionOpsModule.BotExpansionOps.build_expansion_plan(
                 bot,
@@ -584,6 +590,7 @@ class BotExpansionOpsUnitTests(unittest.TestCase):
                 patch.object(BotExpansionOpsModule, "get_tile_army_mapmatrix", return_value=SimpleNamespace(raw=[])), \
                 patch.object(BotExpansionOpsModule.BotTimings, "get_remaining_move_time", return_value=1.0), \
                 patch.object(BotExpansionOpsModule.ExpandUtils, "get_round_plan_with_expansion", side_effect=get_round_plan_with_expansion), \
+                patch.object(BotExpansionOpsModule.BotExpansionOps, "build_first25_expansion_knapsack_option", return_value=None), \
                 patch.object(BotExpansionOpsModule.BotExpansionOps, "_should_use_iterative_negative_expand", return_value=False):
             plan = BotExpansionOpsModule.BotExpansionOps.build_expansion_plan(
                 bot,
@@ -1219,6 +1226,90 @@ player_index=1
 
 
 class ExpansionPlanPersistenceUnitTests(unittest.TestCase):
+    def test_persisted_option_codec_round_trips_all_fields(self):
+        """serialize -> deserialize preserves moves, rough tiles, value, length, turn, halves, segments."""
+        opt = PersistedExpansionPlanOption(
+            [(7, 12, 8, 12), (8, 12, 9, 12), (9, 12, 10, 12), (10, 12, 11, 12)],
+            [(12, 9), (13, 9)],
+            35.284, 19, 177,
+            frozenset({2}), (0, 3))
+        raw = serialize_persisted_options([opt])
+        back = deserialize_persisted_options(raw)
+
+        self.assertEqual(1, len(back))
+        restored = back[0]
+        self.assertEqual([(7, 12, 8, 12), (8, 12, 9, 12), (9, 12, 10, 12), (10, 12, 11, 12)], restored.ordered_moves)
+        self.assertEqual([(12, 9), (13, 9)], restored.rough_tiles)
+        self.assertAlmostEqual(35.284, restored.expected_value, places=3)
+        self.assertEqual(19, restored.length)
+        self.assertEqual(177, restored.selected_turn)
+        self.assertEqual(frozenset({2}), restored.half_move_indices)
+        self.assertEqual((0, 3), restored.segment_starts)
+
+    def test_persisted_option_codec_round_trips_multiple_records_one_selected_turn(self):
+        """Multiple plans share the leading selected_turn of the serialization."""
+        first = PersistedExpansionPlanOption([(1, 1, 2, 1)], [], 10.5, 5, 99)
+        second = PersistedExpansionPlanOption([(3, 3, 4, 3), (4, 3, 4, 4)], [(5, 5)], 20.25, 8, 99)
+        raw = serialize_persisted_options([first, second])
+
+        back = deserialize_persisted_options(raw)
+        self.assertEqual(2, len(back))
+        self.assertEqual(99, back[0].selected_turn)
+        self.assertEqual(99, back[1].selected_turn)
+        self.assertEqual([(3, 3, 4, 3), (4, 3, 4, 4)], back[1].ordered_moves)
+        self.assertEqual([(5, 5)], back[1].rough_tiles)
+
+    def test_persisted_option_codec_empty_round_trip(self):
+        """Empty store serializes empty and empty input deserializes empty."""
+        self.assertEqual('', serialize_persisted_options([]))
+        self.assertEqual([], deserialize_persisted_options(''))
+
+    def test_persisted_option_codec_parses_legacy_three_section_record(self):
+        """Pre-half-move records (value,length:moves:rough) still parse."""
+        back = deserialize_persisted_options('150|12.500,7:1,2,2,2,2,2,3,2:4,4')
+        self.assertEqual(1, len(back))
+        restored = back[0]
+        self.assertEqual(150, restored.selected_turn)
+        self.assertEqual([(1, 2, 2, 2), (2, 2, 3, 2)], restored.ordered_moves)
+        self.assertEqual([(4, 4)], restored.rough_tiles)
+        self.assertEqual(frozenset(), restored.half_move_indices)
+        self.assertEqual((), restored.segment_starts)
+
+    def test_persisted_option_codec_drops_malformed_records_but_keeps_valid(self):
+        """Corrupt records are skipped; valid siblings survive."""
+        raw = ('177|'
+               'notanumber,19:7,12,8,12:|'
+               '35.284,19:7,12,8,12,8,12,9,12:|'
+               '1.0,2:1,1,2:|'
+               '5.0,3:1,1,2:')
+        back = deserialize_persisted_options(raw)
+        self.assertEqual(1, len(back))
+        self.assertAlmostEqual(35.284, back[0].expected_value, places=3)
+        self.assertEqual([(7, 12, 8, 12), (8, 12, 9, 12)], back[0].ordered_moves)
+
+    def test_persisted_option_codec_round_trips_live_fixture_record(self):
+        """The exact record serialized in the pN2DJQgkH turn-177 fixture round-trips.
+
+        Tests/test_Expansion.py::ExpansionTests.test_should_rally_general_army_for_main_launches:
+        the live game serialized this zombie and the resume must reproduce it faithfully.
+        """
+        raw = '177|35.284,19:7,12,8,12,8,12,9,12,9,12,10,12,10,12,11,12,11,12,11,11,11,11,11,10,11,10,11,9,11,9,11,8,11,8,11,7,11,7,11,6,11,6,10,6,10,6,10,5,10,5,11,5,11,5,12,5,12,5,12,4,12,4,12,3,12,4,11,4,11,4,11,3,12,3,12,2::15:0,10,16,18'
+        back = deserialize_persisted_options(raw)
+        # whatever parses must reserialize losslessly
+        for opt in back:
+            self.assertEqual(177, opt.selected_turn)
+            for quad in opt.ordered_moves:
+                self.assertEqual(4, len(quad))
+        reserialized = serialize_persisted_options(back)
+        reback = deserialize_persisted_options(reserialized)
+        self.assertEqual(len(back), len(reback))
+        for original, again in zip(back, reback):
+            self.assertEqual(original.ordered_moves, again.ordered_moves)
+            self.assertEqual(original.rough_tiles, again.rough_tiles)
+            self.assertEqual(original.length, again.length)
+            self.assertEqual(original.half_move_indices, again.half_move_indices)
+            self.assertEqual(original.segment_starts, again.segment_starts)
+
     def test_cached_flow_options_pop_matching_first_move_and_prune_updated_overlaps(self):
         """The executed option advances one hop; other options touching those updated tiles die."""
         source = Tile(0, 0, tileIndex=0)

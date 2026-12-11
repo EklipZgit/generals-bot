@@ -12,10 +12,37 @@ from base.client.map import MapBase
 from base.client.tile import Tile
 
 
+def _attach_obstacle_roots(
+        graph: nx.Graph,
+        obstacleRoots: typing.AbstractSet[Tile] | None,
+        validTiles: typing.Container[Tile],
+        bannedTiles: typing.Container[Tile] | None,
+        weight: float | None = None,
+) -> None:
+    """Attach explicitly seeded, capturable obstacles to their legal approaches."""
+    if not obstacleRoots:
+        return
+    for root in sorted(obstacleRoots, key=lambda tile: tile.tile_index):
+        if not root.isObstacle or not root.isPathable:
+            continue
+        # UnitTests.test_GatherMaxSetDirection.GatherMaxSetDirectionTests.test_explicit_obstacle_root_is_only_attached_to_legal_approaches
+        # covers intentionally requested costly-neutral destinations: the root itself becomes a graph node,
+        # but only non-obstacle legal approaches are connected; other obstacles are never exposed as neighbors.
+        graph.add_node(root.tile_index)
+        for approach in root.movable:
+            if (approach in validTiles and not approach.isObstacle and approach.isPathable
+                    and (bannedTiles is None or approach not in bannedTiles)):
+                if weight is None:
+                    graph.add_edge(root.tile_index, approach.tile_index)
+                else:
+                    graph.add_edge(root.tile_index, approach.tile_index, weight=weight)
+
+
 def build_networkX_graph_no_obstacles_no_weights(
         map: MapBase,
         bannedTiles: typing.Container[Tile] | None = None,
-        validTiles: typing.Set[Tile] | None = None
+        validTiles: typing.Set[Tile] | None = None,
+        obstacleRoots: typing.AbstractSet[Tile] | None = None,
 ) -> nx.Graph:
     """
     Uses a base weight and then subtracts the value from the 'weightModeMatrix' for creating the edge weights between tiles.
@@ -23,6 +50,7 @@ def build_networkX_graph_no_obstacles_no_weights(
     @param map:
     @param bannedTiles:
     @param validTiles:
+    @param obstacleRoots: explicitly required capturable obstacle destinations to materialize as terminal graph nodes.
     @return:
     """
     start = time.perf_counter()
@@ -46,6 +74,8 @@ def build_networkX_graph_no_obstacles_no_weights(
         if down and down in validTiles:
             if not down.isObstacle and (not bannedTiles or down not in bannedTiles):
                 g.add_edge(tileIndex, down.tile_index)
+
+    _attach_obstacle_roots(g, obstacleRoots, validTiles, bannedTiles)
 
     nextTime = time.perf_counter()
     logbook.info(f'networkX basic graph itself built in {1000.0 * (nextTime - start):.2f}ms')
@@ -348,7 +378,8 @@ def build_networkX_graph_flat_weight_mod_scale(
         bannedTiles: typing.Container[Tile] | None = None,
         validTiles: typing.Set[Tile] | None = None,
         negate: bool = True,
-        viewInfo: ViewInfo | None = None
+        viewInfo: ViewInfo | None = None,
+        obstacleRoots: typing.AbstractSet[Tile] | None = None,
 ) -> nx.Graph:
     """
     Divides 1 over the offset adjusted value of the two tiles crossed via edges, plus baseWeight.
@@ -369,6 +400,7 @@ def build_networkX_graph_flat_weight_mod_scale(
     @param bannedTiles:
     @param validTiles:
     @param negate: if True (the default) higher value matrix values will result in lower weight.
+    @param obstacleRoots: explicitly required capturable obstacle destinations to materialize as terminal graph nodes.
     @return:
     """
     start = time.perf_counter()
@@ -377,9 +409,14 @@ def build_networkX_graph_flat_weight_mod_scale(
     if not validTiles:
         validTiles = map.pathable_tiles
 
-    maxW = max(weightModMatrix.raw[t.tile_index] * 2 for t in validTiles)
-    minW = min(weightModMatrix.raw[t.tile_index] * 2 for t in validTiles)
-    width = maxW - minW
+    if validTiles:
+        maxW = max(weightModMatrix.raw[t.tile_index] * 2 for t in validTiles)
+        minW = min(weightModMatrix.raw[t.tile_index] * 2 for t in validTiles)
+        width = maxW - minW
+    else:
+        maxW = 0.0
+        minW = 0.0
+        width = 1.0
 
     if negate:
         (scaleToMin, scaleToMax) = (scaleToMax, scaleToMin)
@@ -422,6 +459,8 @@ def build_networkX_graph_flat_weight_mod_scale(
                 g.add_edge(tileIndex, down.tile_index, weight=scaledVal)
                 if viewInfo:
                     viewInfo.bottomLeftGridText.raw[tileIndex] = f'{scaledVal:.3f}'.lstrip('0')
+
+    _attach_obstacle_roots(g, obstacleRoots, validTiles, bannedTiles, weight=max(scaleToMin, scaleToMax))
 
     nextTime = time.perf_counter()
     if DebugHelper.IS_DEBUGGING:

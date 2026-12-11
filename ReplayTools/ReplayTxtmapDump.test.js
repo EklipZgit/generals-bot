@@ -18,6 +18,7 @@ const {
   verifyAgainstBotMap,
   dumpTxtmap,
   parseTxtmap,
+  compressMoveChain,
 } = require('./ReplayTxtmapDump');
 
 const DIMS = [
@@ -376,6 +377,80 @@ for (const [w, h] of [[5, 3], [4, 7], [26, 25], [1, 1]]) {
       checks += 2;
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// compressMoveChain: recorded replay moves should use the queue_player_moves_str
+// multi-tile shorthand whenever consecutive edges continue on the same axis.
+// The z half-move flag is part of each edge, so mixed half/full runs must not
+// collapse through the boundary where that flag changes.
+// ---------------------------------------------------------------------------
+
+function compressChainText(text) {
+  return compressMoveChain(text.split('->')).join('->');
+}
+
+assert.strictEqual(
+  compressChainText('11,0->11,1->12,1->13,1->14,1->14,2->14,3->15,3->16,3->17,3->17,4->17,5->17,6->17,7->18,7->18,8'),
+  '11,0->11,1->14,1->14,3->17,3->17,7->18,7->18,8');
+assert.strictEqual(compressChainText('18,8->18,7->18,6->18,5->18,4'), '18,8->18,4');
+assert.strictEqual(compressChainText('1,0->2,0->3,0->3,1'), '1,0->3,0->3,1');
+assert.strictEqual(compressChainText('1,0->2,0->3,0'), '1,0->3,0');
+assert.strictEqual(compressChainText('1,0->2,0z->3,0z'), '1,0->3,0z');
+assert.strictEqual(compressChainText('1,0->2,0->3,0z'), '1,0->2,0->3,0z');
+assert.strictEqual(compressChainText('1,0->2,0z->3,0'), '1,0->2,0z->3,0');
+assert.strictEqual(compressChainText('1,0->2,0->2,1->2,2'), '1,0->2,0->2,2');
+assert.strictEqual(compressChainText('1,0->2,0->1,0'), '1,0->2,0->1,0');
+checks += 9;
+
+function parseChainTokenForExpansionTest(token) {
+  const match = token.match(/^(\d+),(\d+)(z?)$/);
+  return { x: parseInt(match[1], 10), y: parseInt(match[2], 10), is50: match[3] === 'z' };
+}
+
+// Mirror GameSimulatorHost.queue_player_moves_str expansion: every interpolated
+// step uses the half-move flag carried by the endpoint token of that jump.
+function expandChainTextForTest(text) {
+  const parsed = text.split('->').map(parseChainTokenForExpansionTest);
+  const expanded = [];
+  for (let i = 1; i < parsed.length; i++) {
+    const end = parsed[i];
+    let x = parsed[i - 1].x;
+    let y = parsed[i - 1].y;
+    const xInc = Math.sign(end.x - x);
+    const yInc = Math.sign(end.y - y);
+    while (x !== end.x || y !== end.y) {
+      const nextX = x + xInc;
+      const nextY = y + yInc;
+      expanded.push(`${x},${y}->${nextX},${nextY}${end.is50 ? 'z' : ''}`);
+      x = nextX;
+      y = nextY;
+    }
+  }
+  return expanded;
+}
+
+function assertCompressionPreservesExpandedMoves(text) {
+  assert.deepStrictEqual(
+    expandChainTextForTest(compressChainText(text)),
+    expandChainTextForTest(text),
+    `compression changed expanded move semantics for ${text}`);
+  checks++;
+}
+
+assert.deepStrictEqual(
+  expandChainTextForTest('1,0->2,0z->4,0'),
+  ['1,0->2,0z', '2,0->3,0', '3,0->4,0']);
+checks++;
+for (const chain of [
+  '11,0->11,1->12,1->13,1->14,1->14,2->14,3->15,3->16,3->17,3->17,4->17,5->17,6->17,7->18,7->18,8',
+  '1,0->2,0z->3,0z->4,0z',
+  '1,0->2,0z->3,0->4,0',
+  '1,0->2,0->3,0z->4,0',
+  '5,8->5,9->6,9->6,10z->6,11->6,12',
+  '1,0->2,0->2,1->2,2->1,2',
+]) {
+  assertCompressionPreservesExpandedMoves(chain);
 }
 
 console.log(`ReplayTxtmapDump orientation tests: ${checks} checks passed`);

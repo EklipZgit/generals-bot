@@ -4,7 +4,8 @@ from typing import Any
 from unittest import TestCase
 
 from Gather.GatherCapturePlan import GatherCapturePlan
-from Gather.GatherMaxIterativeSet import gather_max_set_iterative_plan
+from Gather import NetworkXHelpers
+from Gather.GatherMaxIterativeSet import gather_max_set_iterative_plan, _reconnect_fast_pcst, _reconnect_steiner_subprune
 from MapMatrix import MapMatrix
 from Models import GatherTreeNode
 from base.client.map import MapBase
@@ -144,3 +145,65 @@ class GatherMaxSetDirectionTests(TestCase):
                     self.assertEqual([source, conduit, root], _route_to_root(plan, source))
                     self.assertEqual(2, plan.length)
                     self.assertEqual(sourceArmy - 1, plan.gathered_army)
+
+    def _build_explicit_obstacle_root_board(self) -> tuple[MapBase, Tile, Tile, Tile, Tile, MapMatrix[float], MapMatrix[float]]:
+        root = Tile(0, 0, tile=-1, army=40, isCity=True, tileIndex=0)
+        near = Tile(1, 0, tile=0, army=21, isGeneral=True, tileIndex=1)
+        wall = Tile(2, 0, tile=-1, army=40, isCity=True, tileIndex=2)
+        far = Tile(3, 0, tile=0, army=90, tileIndex=3)
+        for tile in (root, near, wall, far):
+            tile.discovered = True
+        board = MapBase(0, None, ['friendly', 'enemy'], 150, [[root, near, wall, far]], '')
+        value = MapMatrix[float](board, 0.0)
+        value.raw[:] = [-40.0, 20.0, -40.0, 89.0]
+        return board, root, near, wall, far, value, value.copy()
+
+    def test_explicit_obstacle_root_is_retained_without_crossing_other_city(self) -> None:
+        """A requested costly-neutral destination connects to its approach, not through another city."""
+        board, root, near, wall, far, value, cost = self._build_explicit_obstacle_root_board()
+        self.assertTrue(root.isObstacle and wall.isObstacle)
+        self.assertTrue(root.isPathable and wall.isPathable)
+        rootTiles = {root}
+        toReconnect = {root, near, far}
+        reconnectCount = MapMatrix[int](board, 0)
+
+        def base_case(tile: Tile, distance: int) -> tuple:
+            return ()
+
+        reconnects = (
+            ('pcst', lambda tileDict: _reconnect_fast_pcst(
+                board, root, rootTiles, toReconnect, value, cost, reconnectCount, None, 2, 0,
+                base_case, tileDict, 20.0, None)),
+            ('steiner', lambda tileDict: _reconnect_steiner_subprune(
+                board, root, rootTiles, toReconnect, value, cost, reconnectCount, None, 2, 0,
+                base_case, tileDict, None)),
+        )
+        for iteration, (name, reconnect) in enumerate(reconnects, 1):
+            with self.subTest(iteration=iteration, reconnect=name):
+                tileDict = {tile: ((), 0) for tile in toReconnect}
+                _, _, subset = reconnect(tileDict)
+                self.assertEqual({root, near}, subset)
+                self.assertNotIn(wall, subset)
+                self.assertNotIn(far, subset)
+                self.assertIn(root, tileDict)
+                self.assertIn(near, tileDict)
+
+    def test_explicit_obstacle_root_is_only_attached_to_legal_approaches(self) -> None:
+        """Graph construction exposes the requested city destination without exposing the other city."""
+        board, root, near, wall, far, value, _ = self._build_explicit_obstacle_root_board()
+        validTiles = {root, near, wall, far}
+        graph = NetworkXHelpers.build_networkX_graph_no_obstacles_no_weights(
+            board, validTiles=validTiles, obstacleRoots={root})
+        self.assertIn(root.tile_index, graph.nodes)
+        self.assertIn(near.tile_index, graph.nodes)
+        self.assertIn(far.tile_index, graph.nodes)
+        self.assertNotIn(wall.tile_index, graph.nodes)
+        self.assertTrue(graph.has_edge(root.tile_index, near.tile_index))
+        self.assertFalse(graph.has_edge(near.tile_index, wall.tile_index))
+        self.assertFalse(graph.has_edge(wall.tile_index, far.tile_index))
+
+        scaled = NetworkXHelpers.build_networkX_graph_flat_weight_mod_scale(
+            board, value, validTiles=validTiles, obstacleRoots={root})
+        self.assertTrue(scaled.has_edge(root.tile_index, near.tile_index))
+        self.assertAlmostEqual(1.0, scaled.edges[root.tile_index, near.tile_index]['weight'])
+        self.assertNotIn(wall.tile_index, scaled.nodes)

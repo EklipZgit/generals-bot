@@ -91,11 +91,17 @@ class TextMapLoader(object):
             kvpStr = rows[i].strip()
             if not kvpStr:
                 continue
-            split = kvpStr.split('=')
+            # UnitTests/test_PlayerNameLookup.py::PlayerNameLookupTests.test_unicode_txtmap_usernames_load_as_utf8 -
+            # replay usernames are raw player input and may themselves contain '=' or significant trailing whitespace,
+            # so only the first separator is syntax and username values must be read from the unstripped source line.
+            split = kvpStr.split('=', 1)
             if len(split) != 2:
                 raise AssertionError(f'kvp line {kvpStr} was invalid')
 
             key, value = split
+            is_username_key = len(key) == len('aUsername') and key.endswith('Username') and key[0] in 'abcdefghijklmnop'
+            if is_username_key:
+                value = rows[i].split('=', 1)[1]
             if key in mapData:
                 raise AssertionError(f'key {key} in file twice')
             mapData[key] = value
@@ -302,7 +308,10 @@ class TextMapLoader(object):
 
         filePath = pathlib.Path(__file__).parent / f'../Tests/{file_path_from_tests_folder}'
 
-        with open(filePath, 'r') as file:
+        # UnitTests/test_PlayerNameLookup.py::PlayerNameLookupTests.test_unicode_txtmap_usernames_load_as_utf8 -
+        # replay usernames may be arbitrary unicode, while Windows Python still defaults plain open() to cp1252.
+        # Replay truemaps are UTF-8 and existing bot txtmaps are ASCII-compatible, so decode them explicitly.
+        with open(filePath, 'r', encoding='utf-8') as file:
             data = file.read()
         return data
 

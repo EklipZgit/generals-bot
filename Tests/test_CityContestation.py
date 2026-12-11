@@ -1,8 +1,13 @@
+import random
+from unittest.mock import patch
+
 from BoardAnalyzer import BoardAnalyzer
 from BotModules.BotCombatOps import BotCombatOps
+from BotModules.BotProbeHunt import is_enemy_general_unknown
 from BotModules.BotRendering import BotRendering
 from BotModules.BotSerialization import BotSerialization
 from CityAnalyzer import CityAnalyzer
+from Models import Move
 from Sim.GameSimulator import GameSimulatorHost
 from Strategy.WinConditionAnalyzer import WinCondition
 from TestBase import TestBase
@@ -1840,3 +1845,243 @@ class CityContestationTests(TestBase):
         for city in (map.At(2, 13), map.At(3, 14)):
             with self.subTest(city=city):
                 self.assertOwned(general.player, city)
+
+    # Live game Human.exe-ffa-2026-12-08_16-26-23---6m_FEwuEN turn 824: with
+    # the enemy general still unknown and the losing all-in latched, the old
+    # probe explicitly targeted discovered enemy city (10,14) - the probe's
+    # city-target preference made it the committed objective, not incidental
+    # transit - and sent the 127-stack at (11,14) straight onto it. The
+    # corrected rule makes every non-general non-team city impassable to the
+    # probe: never a target and never a transit tile. WCA diagnostics on the
+    # real board produce KillAllIn (not ContestEnemyCity), so losing all-ins
+    # do not reopen city planning at all. City captures in a winning all-in
+    # belong to an executable WCA contest plan only.
+    def test_should_not_capture_cities_while_probe_hunting_in_losing_all_in(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        # Pin adjacency ordering / island ids and the RNG seed so probe path
+        # tie-breaks are stable regardless of which tests ran before this
+        # continuation (same convention as the imported AllIn repros).
+        previousRandomState = random.getstate()
+        self.addCleanup(random.setstate, previousRandomState)
+        random.seed(0)
+        previousMapRandomization = MapBase.DO_NOT_RANDOMIZE
+        self.addCleanup(setattr, MapBase, 'DO_NOT_RANDOMIZE', previousMapRandomization)
+        MapBase.DO_NOT_RANDOMIZE = True
+        mapFile = 'GameContinuationEntries/should_leave_enemy_city_capture_to_city_planning___6m_FEwuEN---1--824.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_leave_enemy_city_capture_to_city_planning___6m_FEwuEN---1--824.truemap.txtmap'
+        map, general, _ = self.load_map_and_generals(trueMapFile, 824, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=824)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 4 turns after turn 824
+        # proof: the losing-all-in probe keeps hunting non-city fog every turn
+        # while enemy city (10,14) stays theirs - no probe route may touch it.
+        # simHost.queue_player_moves_str(general.player, '11,14->11,13  11,13->11,12->10,12->9,12')
+        # simHost.queue_player_moves_str(general.player, '11,14->10,14  9,13->9,12->7,12')  # replay line for Human.exe
+        enemyPlayer = self.get_player_index_by_name(map, 'hmmmk')
+        simHost.queue_player_moves_str(enemyPlayer, 'none  none  none  11,11->11,12')  # replay moves: hmmmk
+        bot = self.get_debug_render_bot(simHost, general.player)
+
+        # Per-turn behavioral contract while losing: the losing all-in stays
+        # latched, WCA stays frozen without ContestEnemyCity (city planning
+        # does not reopen), the enemy keeps city (10,14), and the probe keeps
+        # producing real non-city moves whose destinations skip every
+        # non-general enemy/neutral city.
+        probeTurns: list[tuple[int, Move]] = []
+        nonCityProbeMoves = 0
+
+        def watch_losing_hunt() -> None:
+            nonlocal nonCityProbeMoves
+            self.assertTrue(bot.is_all_in_losing,
+                            f't{simHost.sim.turn}: losing all-in must stay latched while the probe hunts')
+            self.assertNotIn(WinCondition.ContestEnemyCity, bot.win_condition_analyzer.viable_win_conditions,
+                             f't{simHost.sim.turn}: losing all-in must not reopen city contestation')
+            self.assertOwned(enemyPlayer, map.At(10, 14),
+                             f't{simHost.sim.turn}: enemy city (10,14) must not be captured while losing')
+            probeLine = next((line for line in bot.viewInfo.infoLines if line.startswith('PROBE-HUNT move ')), None)
+            if probeLine is None:
+                return
+            move = simHost.sim.moves[general.player]
+            if move is not None:
+                probeTurns.append((simHost.sim.turn, move))
+                dest = move.dest
+                self.assertFalse(
+                    dest.isCity and not dest.isGeneral and not map.is_tile_on_team_with(dest, general.player),
+                    f't{simHost.sim.turn}: probe move {move} lands on non-team city {dest} - probes never capture cities')
+                if not dest.isCity:
+                    nonCityProbeMoves += 1
+
+        simHost.run_between_turns(watch_losing_hunt)
+
+        self.begin_capturing_logging()
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=4)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertGreater(nonCityProbeMoves, 0,
+                           f'expected at least one real non-city probe move, got probe turns {probeTurns}')
+
+    # Live game Human.exe-ffa-2026-12-08_16-26-23---6m_FEwuEN turn 905: the
+    # bot had just captured enemy city (24,18) with a 633-stack while losing
+    # the all-in. Under the no-probe-cities rule the must-kill probe may take
+    # that stack and keep hunting - there is NO garrison guarantee in a
+    # must-kill all-in (the earlier city-recovery design is gone), but the
+    # probe must still never path through or capture hostile cities, and city
+    # planning stays frozen (no ContestEnemyCity while losing).
+    def test_should_keep_hunting_instead_of_garrisoning_city_in_losing_all_in(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        # Pin adjacency ordering / island ids and the RNG seed so probe path
+        # tie-breaks are stable regardless of which tests ran before this
+        # continuation (same convention as the imported AllIn repros).
+        previousRandomState = random.getstate()
+        self.addCleanup(random.setstate, previousRandomState)
+        random.seed(0)
+        previousMapRandomization = MapBase.DO_NOT_RANDOMIZE
+        self.addCleanup(setattr, MapBase, 'DO_NOT_RANDOMIZE', previousMapRandomization)
+        MapBase.DO_NOT_RANDOMIZE = True
+        mapFile = 'GameContinuationEntries/should_keep_newly_captured_city_while_contesting___6m_FEwuEN---1--905.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_keep_newly_captured_city_while_contesting___6m_FEwuEN---1--905.truemap.txtmap'
+        map, general, _ = self.load_map_and_generals(trueMapFile, 905, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=905)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 12 turns after turn 905
+        # proof: the must-kill probe keeps hunting non-city fog every turn -
+        # it may leave the just-taken (24,18) stack probing (no garrison is
+        # owed in a must-kill) but no route may touch a hostile city.
+        # simHost.queue_player_moves_str(general.player, '24,18->23,18  23,18->23,19->23,20->24,20->24,21')
+        # simHost.queue_player_moves_str(general.player, '24,18->23,18->23,20->23,18->20,18->20,21->20,20')  # replay line for Human.exe
+        enemyPlayer = self.get_player_index_by_name(map, 'hmmmk')
+        simHost.queue_player_moves_str(enemyPlayer, '15,21->17,21->17,20->18,20->18,21->20,21  25,17->24,17->24,18  23,21->24,21->24,20->23,20')  # replay moves: hmmmk
+        bot = self.get_debug_render_bot(simHost, general.player)
+
+        # Same losing-hunt contract as the t824 repro on a much larger scale:
+        # losing stays latched, WCA stays frozen without ContestEnemyCity, and
+        # every probe move destination skips non-general non-team cities. The
+        # probe is expected to KEEP MOVING every turn (no parking as a
+        # garrison) - that is the must-kill behavior, not a bug.
+        probeTurns: list[tuple[int, Move]] = []
+        nonCityProbeMoves = 0
+
+        def watch_losing_hunt() -> None:
+            nonlocal nonCityProbeMoves
+            self.assertTrue(bot.is_all_in_losing,
+                            f't{simHost.sim.turn}: losing all-in must stay latched while the probe hunts')
+            self.assertNotIn(WinCondition.ContestEnemyCity, bot.win_condition_analyzer.viable_win_conditions,
+                             f't{simHost.sim.turn}: losing all-in must not reopen city contestation')
+            probeLine = next((line for line in bot.viewInfo.infoLines if line.startswith('PROBE-HUNT move ')), None)
+            if probeLine is None:
+                return
+            move = simHost.sim.moves[general.player]
+            if move is not None:
+                probeTurns.append((simHost.sim.turn, move))
+                dest = move.dest
+                self.assertFalse(
+                    dest.isCity and not dest.isGeneral and not map.is_tile_on_team_with(dest, general.player),
+                    f't{simHost.sim.turn}: probe move {move} lands on non-team city {dest} - probes never capture cities')
+                if not dest.isCity:
+                    nonCityProbeMoves += 1
+
+        simHost.run_between_turns(watch_losing_hunt)
+
+        self.begin_capturing_logging()
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=12)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertGreater(nonCityProbeMoves, 0,
+                           f'expected the must-kill probe to keep hunting non-city fog, got probe turns {probeTurns}')
+
+    # Live ffa 6MUtL8Xax t420 (same fixture as
+    # test_CityAnalyzer.py::test_loop_detector_should_not_throw_on_disconnected_fog):
+    # winning all-in - army advantage, not losing, enemy general still unknown so
+    # the general-hunt probe IS eligible - and WCA lists ContestEnemyCity with an
+    # executable plan against enemy city (13,7): econ 63.1, len 2,
+    # requiredDelay 0, gathered army 59. The contest plan must preempt the probe
+    # on the turn its first step is still executable. WCA is lag-throttled on
+    # this massive map, so the recorded plan can go stale the very next turn -
+    # the live t421 bug resubmitted 12,8->13,8 after the stack had already moved
+    # and the sim rejected it ("bad move from enemy / 1 tile"). Stale candidates
+    # are filtered by _is_executable_city_contest_plan before ranking, so the
+    # following turn falls through to whatever is actually executable - another
+    # contest plan or the probe - instead of submitting a dead move.
+    def test_should_yield_probe_to_winning_all_in_city_contest(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        # Pin adjacency ordering / island ids and the RNG seed so plan and probe
+        # tie-breaks are stable regardless of which tests ran before this
+        # continuation (same convention as the imported AllIn repros).
+        previousRandomState = random.getstate()
+        self.addCleanup(random.setstate, previousRandomState)
+        random.seed(0)
+        previousMapRandomization = MapBase.DO_NOT_RANDOMIZE
+        self.addCleanup(setattr, MapBase, 'DO_NOT_RANDOMIZE', previousMapRandomization)
+        MapBase.DO_NOT_RANDOMIZE = True
+        mapFile = 'GameContinuationEntries/loop_detector_should_not_throw_on_disconnected_fog___6MUtL8Xax---5--420.txtmap'
+        trueMapFile = 'GameContinuationEntries/loop_detector_should_not_throw_on_disconnected_fog___6MUtL8Xax---5--420.truemap.txtmap'
+        map, general, _ = self.load_map_and_generals(trueMapFile, 420, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=420)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        # Same >1000-tile FFA lag-map handling as the test_CityAnalyzer smoke on
+        # this fixture: a resumed game cannot serialize intergeneral_analysis, so
+        # force one initial rebuild, then restore the live throttle. WCA still
+        # analyzes on schedule ((turn + 5) % 5 == 0 covers t420 onward every 5).
+        originalInitialize = EklipZBot.initialize_from_map_for_first_time
+
+        def initializeWithIntergeneralRebuild(bot: EklipZBot, initMap: MapBase) -> None:
+            originalInitialize(bot, initMap)
+            bot.is_lag_massive_map = False
+
+        with patch.object(EklipZBot, 'initialize_from_map_for_first_time', initializeWithIntergeneralRebuild):
+            simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        simHost.get_bot(general.player).is_lag_massive_map = map.rows * map.cols > 1000
+        bot = self.get_debug_render_bot(simHost, general.player)
+
+        # Enemies stay AFK (static board): this test pins OUR contest-vs-probe
+        # priority and stale-plan rejection, not enemy play. turns=1 yields two
+        # submissions (t420, t421): the executable contest gather step, then
+        # whatever legitimately wins once that plan's first move is stale -
+        # the probe is a valid fallback and may well fire.
+        turnMoves: list[Move | None] = []
+        probeTurns: list[tuple[int, Move]] = []
+
+        def watch_contest_priority() -> None:
+            self.assertTrue(bot.is_all_in_army_advantage,
+                            f't{simHost.sim.turn}: expected winning all-in army advantage')
+            self.assertFalse(bot.is_all_in_losing,
+                             f't{simHost.sim.turn}: winning all-in must not be losing')
+            self.assertIn(WinCondition.ContestEnemyCity, bot.win_condition_analyzer.viable_win_conditions,
+                          f't{simHost.sim.turn}: WCA must keep ContestEnemyCity viable for the contest plan to preempt')
+            self.assertTrue(is_enemy_general_unknown(bot),
+                            f't{simHost.sim.turn}: enemy general must stay unknown so the probe is actually eligible')
+            probeLine = next((line for line in bot.viewInfo.infoLines if line.startswith('PROBE-HUNT move ')), None)
+            move = simHost.sim.moves[general.player]
+            turnMoves.append(move)
+            if probeLine is not None and move is not None:
+                probeTurns.append((simHost.sim.turn, move))
+                dest = move.dest
+                self.assertFalse(
+                    dest.isCity and not dest.isGeneral and not map.is_tile_on_team_with(dest, general.player),
+                    f't{simHost.sim.turn}: probe move {move} lands on non-team city {dest} - probes never capture cities')
+
+        simHost.run_between_turns(watch_contest_priority)
+
+        self.begin_capturing_logging()
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=1)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertEqual(len(turnMoves), 2, f'expected 2 submitted turns t420-t421, got {turnMoves}')
+        # t420: the executable contest plan's first gather step wins over the probe.
+        self.assertIsNotNone(turnMoves[0], 't420: contest plan must submit its gather step, not pass')
+        self.assertEqual(map.At(12, 8).tile_index, turnMoves[0].source.tile_index, f't420 source {turnMoves[0]}')
+        self.assertEqual(map.At(13, 8).tile_index, turnMoves[0].dest.tile_index, f't420 dest {turnMoves[0]}')
+        # t421: the lag-throttled WCA plan is stale (its recorded first move
+        # 12,8->13,8 is no longer executable - the stack already moved). The bot
+        # must NOT resubmit that dead step; whatever legitimately wins next -
+        # another executable contest plan or the probe - must be a real move.
+        self.assertIsNotNone(turnMoves[1],
+                             f't421: stale contest plan must not deadlock the turn, got {turnMoves}')
+        self.assertFalse(
+            turnMoves[1].source.tile_index == map.At(12, 8).tile_index
+            and turnMoves[1].dest.tile_index == map.At(13, 8).tile_index,
+            f't421: the stale plan first move must not be resubmitted, got {turnMoves[1]}')

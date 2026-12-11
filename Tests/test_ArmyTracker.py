@@ -4248,3 +4248,58 @@ a1   b1   b1   bG1
             f'17,7 vision army did not settle to truth residue after emergence: {settleSnaps}')
         self.assertLessEqual(maxHypothesisValue, 300,
             f'hypothesis value inflation beyond the real emergent army: {snapshots[-8:]}')
+
+    def test_should_not_route_fog_army_through_newly_visible_non_one(self) -> None:
+        self._assert_fog_source_respects_general_reserve(fogCityBudget=None)
+
+    def test_should_drain_general_when_fog_city_budget_cannot_cover_it(self) -> None:
+        self._assert_fog_source_respects_general_reserve(fogCityBudget=10)
+
+    def _assert_fog_source_respects_general_reserve(self, fogCityBudget: int | None) -> None:
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_route_fog_army_through_newly_visible_non_one___pN2DJQgkH---1--288.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_route_fog_army_through_newly_visible_non_one___pN2DJQgkH---1--288.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 288, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=288)
+        if fogCityBudget is not None:
+            enemyTeam = rawMap.players[enemyGeneral.player].team
+            rawMap.resume_data[f'ot_{enemyTeam}_stats_approximate_fog_city_army'] = str(fogCityBudget)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 1 turns after turn 288
+        simHost.queue_player_moves_str(enemyGeneral.player, '10,2->11,2')  # replay moves: EklipZ
+        # proof: move into position to reveal the 33 and the separate 3 together.
+        # simHost.queue_player_moves_str(general.player, '12,4->12,3')  # replay line for Human.exe
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+        enemyStats = bot.opponent_tracker.get_current_cycle_stats_by_player(enemyGeneral.player)
+        self.assertEqual(37 if fogCityBudget is None else fogCityBudget, enemyStats.approximate_fog_city_army)
+        initialGeneralArmy = playerMap.GetTile(13, 1).army
+        self.assertEqual(22, initialGeneralArmy)
+
+        self.begin_capturing_logging()
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=1)
+        self.assertNoFriendliesKilled(map, general)
+
+        emergedTile = playerMap.GetTile(11, 2)
+        corridorTile = playerMap.GetTile(12, 2)
+        self.assertEqual(289, playerMap.turn)
+        self.assertTrue(emergedTile.visible and emergedTile.delta.gainedSight)
+        self.assertEqual(33, emergedTile.army)
+        self.assertTrue(corridorTile.visible and corridorTile.delta.gainedSight)
+        self.assertEqual(3, corridorTile.army)
+        emergingArmy = bot.armyTracker.armies[emergedTile]
+        self.assertNotIn(corridorTile, emergingArmy.path.tileList)
+        fogGeneral = playerMap.GetTile(13, 1)
+        self.assertFalse(fogGeneral.visible)
+        self.assertTrue(fogGeneral.isGeneral)
+        self.assertEqual(enemyGeneral.player, fogGeneral.player)
+        remainingCityArmy = bot.opponent_tracker.get_current_cycle_stats_by_player(enemyGeneral.player).approximate_fog_city_army
+        if fogCityBudget is None:
+            self.assertGreaterEqual(remainingCityArmy, initialGeneralArmy)
+            self.assertGreater(fogGeneral.army, 1)
+        else:
+            self.assertLess(remainingCityArmy, initialGeneralArmy)
+            self.assertEqual(1, fogGeneral.army)  # no movable army remains

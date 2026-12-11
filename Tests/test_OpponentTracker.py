@@ -1169,3 +1169,77 @@ class OpponentTrackerTests(TestBase):
                 afterTeamScore.score,
                 accountedArmy,
                 'visible army + gather queue + fog city pool + fog army pool must equal the playerMap scoreboard')
+
+    def test_should_ignore_collision_residual_emergence_accounting(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_ignore_collision_residual_emergence_accounting___hXSsFBphG---0--140.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_ignore_collision_residual_emergence_accounting___hXSsFBphG---0--140.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 140, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=140)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 5 turns after turn 140
+        # simHost.queue_player_moves_str(general.player, '0,15->0,18->2,18')  # replay line for Human.exe
+        simHost.queue_player_moves_str(enemyGeneral.player, '6,10->3,10->3,12')  # replay moves: EklipZ
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        stats = bot.opponent_tracker.get_current_cycle_stats_by_player(enemyGeneral.player)
+        self.assertEqual(0, stats.approximate_fog_army_available_total)
+        self.assertEqual(9, stats.approximate_fog_city_army)
+
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=1)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertIsNone(winner)
+
+        stats = bot.opponent_tracker.get_current_cycle_stats_by_player(enemyGeneral.player)
+        self.assertEqual(0, stats.approximate_fog_army_available_total,
+                         'the visible stack moving 6,10->5,10 is collision bookkeeping, not a new hidden emergence')
+        self.assertEqual(9, stats.approximate_fog_city_army,
+                         'collision bookkeeping must not drain the hidden general/city pool')
+
+    def test_should_conserve_full_fog_army_through_general_reveal(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_ignore_collision_residual_emergence_accounting___hXSsFBphG---0--140.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_ignore_collision_residual_emergence_accounting___hXSsFBphG---0--140.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 140, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=140)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 8 turns after turn 140: the visible capture chain ends, then
+        # small enemy stacks reposition until the bG14 general becomes visible on turn 148.
+        simHost.queue_player_moves_str(enemyGeneral.player, '6,10->5,10->4,10->3,10->3,11->3,12  3,17->3,18->2,18  4,19->3,19->3,20')  # replay moves: EklipZ
+        bot = self.get_debug_render_bot(simHost, general.player)
+
+        poolByTurn: dict[int, tuple[int, int, int]] = {}
+
+        def capture_opponent_pool() -> None:
+            if simHost.sim.turn not in (147, 148):
+                return
+            stats = bot.opponent_tracker.get_current_cycle_stats_by_player(enemyGeneral.player)
+            fog = stats.approximate_fog_army_available_total
+            city = stats.approximate_fog_city_army
+            poolByTurn[simHost.sim.turn] = (fog, city, fog + city)
+
+        simHost.run_between_turns(capture_opponent_pool)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=8)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertIsNone(winner)
+        self.assertIn(147, poolByTurn)
+        self.assertIn(148, poolByTurn)
+
+        fog147, city147, pool147 = poolByTurn[147]
+        with self.subTest(turn=147):
+            self.assertGreaterEqual(pool147, 12,
+                                    f't147 should know the hidden general/city-attributed pool is about 13-14; got fog {fog147}, city {city147}')
+        fog148, city148, pool148 = poolByTurn[148]
+        with self.subTest(turn=148):
+            self.assertGreaterEqual(pool148, 0,
+                                    f't148 reveal of bG14 must not manufacture negative fog army; got fog {fog148}, city {city148}')

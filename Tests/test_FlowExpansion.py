@@ -1,3 +1,5 @@
+import random
+import unittest
 from Algorithms.TileIslandBuilder import TileIsland
 from BehaviorAlgorithms.Flow.FlowGraphModels import IslandFlowNode
 from BehaviorAlgorithms.FlowExpansion import (
@@ -11,6 +13,11 @@ from FlowExpansionProof import coord_pairs, plan_edges, replay_flow_proof
 from Sim.GameSimulator import GameSimulatorHost
 from TestBase import TestBase
 from base.client.map import MapBase
+
+
+# EklipZ opponent replay for the sZ5wm1Em3 turn-129 continuation, shared by the
+# live-bot deployment test and the scripted general-army proof below.
+SZ5WM1EM3_T129_OPPONENT_MOVES = '10,14->10,12->9,12->9,9->7,9->7,7->8,7->8,6->7,6->7,5->8,5  7,18->6,18  5,18->5,19  4,18->3,18  none  8,19->8,20  8,21->7,21'
 
 
 class FlowExpansionTests(TestBase):
@@ -262,3 +269,251 @@ class FlowExpansionTests(TestBase):
             len(captures), 4,
             f't296..t299 should capture >=4 enemy tiles before round end; '
             f'got {len(captures)} {captures}; submitted={submitted}')
+
+    def test_should_flow_across_neutrals_where_possible(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_flow_across_neutrals_where_possible___geg-Mo-2J---1--74.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_flow_across_neutrals_where_possible___geg-Mo-2J---1--74.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 74, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=74)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        opponent_moves = '9,10->10,10->10,15->8,15'
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the enemy (imp25) across the continuation turns
+        simHost.queue_player_moves_str(enemyGeneral.player, opponent_moves)  # replay moves: imp25
+        # proof target (diagnostic only - never queued on the live bot host):
+        # the correct route flows across the neutral corridor (4,9)->(5,9) and
+        # reaches (8,8); the live bot now takes this route after (5,8) became
+        # target-crossable.
+        # simHost.queue_player_moves_str(general.player, '3,10->3,9->5,9->5,8->8,8')  # proof target
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        # t74 snapshot: the neutral-crossing route needs (5,8)'s friendly island
+        # marked target-crossable by the flow expander so Phase2 can route
+        # through it toward the enemy corridor. Captured inside the
+        # between-turns hook while the expander is still configured on the t74
+        # board (same pattern as the t52 choke test above).
+        crossableSnapshotChecked = False
+
+        def capture_turn74_crossable() -> None:
+            nonlocal crossableSnapshotChecked
+            if simHost.sim.turn == 74 and not crossableSnapshotChecked:
+                expander = bot.last_flow_expander
+                if expander is not None and expander.island_builder is not None and expander.last_lookup_tables is not None:
+                    bridge = playerMap.At(5, 8)
+                    bridge_island = expander.island_builder.tile_island_lookup.raw[bridge.tile_index]
+                    self.assertIsNotNone(bridge_island,
+                                         '(5,8) must belong to a tile island in the t74 island builder')
+                    self.assertIn(bridge_island.unique_id, expander._target_crossable_cache,
+                                  '(5,8) island must be marked target-crossable at t74 so flow can cross it')
+                    corridor = {playerMap.At(5, 8), playerMap.At(5, 9), playerMap.At(6, 8)}
+                    qualifying_entry_tiles = []
+                    for table in expander.last_lookup_tables:
+                        for entry in table.capture_entries_by_turn:
+                            if entry is None:
+                                continue
+                            entry_tiles = set()
+                            for node in entry.included_target_flow_nodes:
+                                entry_tiles.update(node.island.tile_set)
+                            if bridge in entry_tiles:
+                                qualifying_entry_tiles.append(entry_tiles)
+                    self.assertTrue(qualifying_entry_tiles,
+                                    '(5,8) must appear in a capture entry\'s included target flow nodes')
+                    self.assertTrue(
+                        any(corridor <= entry_tiles for entry_tiles in qualifying_entry_tiles),
+                        'a qualifying capture entry should span the (5,8)/(5,9)/(6,8) crossing corridor')
+                    crossableSnapshotChecked = True
+
+        simHost.run_between_turns(capture_turn74_crossable)
+
+        # The fix lets Phase2 route through the now-crossable (5,8) island, so the
+        # live bot crosses the neutral corridor (4,9)->(5,9) instead of detouring
+        # through owned land. Pin that exact t74..t77 trajectory.
+        simHost.set_move_assertions([
+            (map.At(3, 10), map.At(3, 9)),
+            (map.At(3, 9), map.At(4, 9)),
+            (map.At(4, 9), map.At(5, 9)),
+            (map.At(5, 9), map.At(5, 8)),
+        ], player=general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=4)
+        self.assertTrue(crossableSnapshotChecked,
+                        't74 crossable-snapshot callback never fired with a populated expander')
+        self.assertNoFriendliesKilled(map, general)
+
+        postMap = simHost.sim.sim_map
+        # The neutral corridor tiles are captured by the crossing stack: (4,9)
+        # and (5,9) become friendly a1 pass-throughs and the b20 stack arrives
+        # on (5,8) at 19; the enemy-side corridor (6,8)/(7,8)/(8,8) is still
+        # neutral because the stack needs three more turns to reach (8,8).
+        self.assertEqual(postMap.At(4, 9).player, general.player,
+                         f'(4,9) should be captured friendly; got {(postMap.At(4, 9).player, postMap.At(4, 9).army)}')
+        self.assertEqual(postMap.At(5, 9).player, general.player,
+                         f'(5,9) should be captured friendly; got {(postMap.At(5, 9).player, postMap.At(5, 9).army)}')
+        self.assertEqual(postMap.At(5, 8).player, general.player,
+                         f'(5,8) should hold the crossing stack; got {(postMap.At(5, 8).player, postMap.At(5, 8).army)}')
+        self.assertEqual(postMap.At(5, 8).army, 19,
+                         f'(5,8) stack should be 19 after crossing; got {postMap.At(5, 8).army}')
+        self.assertEqual(postMap.At(8, 8).player, -1,
+                         f'(8,8) should remain neutral (stack still short of it); got {(postMap.At(8, 8).player, postMap.At(8, 8).army)}')
+        # Proof on fresh ground truth: replay the same neutral-crossing route the
+        # live bot now takes to confirm it is legal and reaches (8,8) with 16
+        # army. Independent of whatever moves the live bot submitted above.
+        proofMap, proofGeneral, proofEnemy = self.load_map_and_generals(
+            trueMapFile, 74, fill_out_tiles=True)
+        replay_flow_proof(
+            self, proofMap, proofGeneral.player,
+            coord_pairs([(3, 10), (3, 9), (4, 9), (5, 9), (5, 8), (6, 8), (7, 8), (8, 8)]),
+            {
+                (3, 10): (proofGeneral.player, 1),
+                (3, 9): (proofGeneral.player, 1),
+                (4, 9): (proofGeneral.player, 1),
+                (5, 9): (proofGeneral.player, 1),
+                (5, 8): (proofGeneral.player, 1),
+                (6, 8): (proofGeneral.player, 1),
+                (7, 8): (proofGeneral.player, 1),
+                (8, 8): (proofGeneral.player, 16),
+            },
+            opponent_moves=opponent_moves,
+            opponent_player=proofEnemy.player)
+
+
+    # The t129 ~30-army general at (4,3) must depart within t129-t131 so its
+    # round-end push can still reach the enemy (5,15)..(7,17) front; FlowExpansion
+    # currently defers it until ~t138. Direction and route are unconstrained - only
+    # the departure turn is asserted. The reachable route is validated by the
+    # companion proof test below.
+    def test_should_spend_general_army_on_round_expansion(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_spend_general_army_on_round_expansion___sZ5wm1Em3---1--129.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_spend_general_army_on_round_expansion___sZ5wm1Em3---1--129.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 129, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=129)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the turns after turn 129
+        simHost.queue_player_moves_str(enemyGeneral.player, SZ5WM1EM3_T129_OPPONENT_MOVES)  # replay moves: EklipZ
+        # recorded live replay for Human.exe (kept for reference; the bot under test
+        # chooses its own moves, so this friendly line stays commented out):
+        # simHost.queue_player_moves_str(general.player, '2,3->2,15->5,15->5,16->6,16->6,18->5,18  5,5->5,6')
+        # proof target route the general's stack should travel:
+        # simHost.queue_player_moves_str(general.player, '4,3->2,3->2,15->5,15->5,17->7,17')
+        self.get_debug_render_bot(simHost, general.player)
+
+        self.begin_capturing_logging()
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=3)
+        self.assertNoFriendliesKilled(map, general)
+        # Timely-deployment contract: the general must depart (4,3) within the first
+        # three sim turns (t129-t131) so the 21-hop southern push still lands before
+        # round end. Any direction/route is allowed; only the departure turn matters.
+        self.assertTrue(any((move := moves[general.player]) is not None and move.source == general for moves in simHost.sim.moves_history[:3]), 'the 30-army general at (4,3) must deploy by t131 while a round-end push still fits')
+
+
+    # The t129 ~30-army general at (4,3) must depart within t129-t131 so its
+    # round-end push can still reach the enemy (5,15)..(7,17) front; FlowExpansion
+    # currently defers it until ~t138. Direction and route are unconstrained - only
+    # the departure turn is asserted. The reachable route is validated by the
+    # companion proof test below.
+    def test_should_spend_general_army_on_round_expansion__full(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_spend_general_army_on_round_expansion___sZ5wm1Em3---1--129.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_spend_general_army_on_round_expansion___sZ5wm1Em3---1--129.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 129, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=129)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the turns after turn 129
+        simHost.queue_player_moves_str(enemyGeneral.player, SZ5WM1EM3_T129_OPPONENT_MOVES)  # replay moves: EklipZ
+
+        # proof options
+        # simHost.queue_player_moves_str(general.player, '4,3->5,3->5,4->10,4->10,9->9,9->9,12->10,12->10,17->8,17')  # go right.                   Yields 65-79
+        # simHost.queue_player_moves_str(general.player, '4,3->2,3->2,15->5,15->5,17->7,17')  # go left and straight in.                            Yields 58-83
+        # simHost.queue_player_moves_str(general.player, '4,3->2,3->2,5->1,5->1,11->2,11->2,15->5,15->5,17->7,17')  # go left and cap neuts.        Yields 63-85
+        simHost.queue_player_moves_str(general.player, '4,5->2,5->2,4  4,3->2,3->2,4->1,4')  # City.                                     Yields 60-86 but up a city, and up probably 14 army from the city too.
+        self.get_debug_render_bot(simHost, general.player)
+
+        self.begin_capturing_logging()
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=21)
+        self.assertNoFriendliesKilled(map, general)
+        # Timely-deployment contract: the general must depart (4,3) within the first
+        # three sim turns (t129-t131) so the 21-hop southern push still lands before
+        # round end. Any direction/route is allowed; only the departure turn matters.
+        self.assertTrue(any((move := moves[general.player]) is not None and move.source == general for moves in simHost.sim.moves_history[:3]), 'the 30-army general at (4,3) must deploy by t131 while a round-end push still fits')
+
+    def test_proof_general_army_reaches_enemy_territory_before_round_end(self):
+        # Permanent counterfactual proof, independent of the bot under test: on fresh
+        # ground truth, replay the verified west-corridor route against the real
+        # EklipZ replay and confirm the general's stack legally captures the enemy
+        # (5,15)..(7,17) front. Ends with (4,3) residual 13 and the (7,17) stack at
+        # 37. Runs its own all-AFK scripted sim so it cannot be swallowed by the
+        # behavioral deployment test above.
+        trueMapFile = 'GameContinuationEntries/should_spend_general_army_on_round_expansion___sZ5wm1Em3---1--129.truemap.txtmap'
+        proofMap, proofGeneral, proofEnemy = self.load_map_and_generals(
+            trueMapFile, 129, fill_out_tiles=True)
+        replay_flow_proof(
+            self, proofMap, proofGeneral.player,
+            coord_pairs([(4, 3), (3, 3), *((2, y) for y in range(3, 16)), (3, 15), (4, 15),
+                         (5, 15), (5, 16), (5, 17), (6, 17), (7, 17)]),
+            {
+                (4, 3): (proofGeneral.player, 13),
+                (5, 15): (proofGeneral.player, 2),
+                (5, 16): (proofGeneral.player, 2),
+                (5, 17): (proofGeneral.player, 2),
+                (6, 17): (proofGeneral.player, 2),
+                (7, 17): (proofGeneral.player, 37),
+            },
+            opponent_moves=SZ5WM1EM3_T129_OPPONENT_MOVES,
+            opponent_player=proofEnemy.player)
+        self.assertNoFriendliesKilled(proofMap, proofGeneral)
+
+
+    def test_should_bound_flow_expansion_work_at_round_start_in_large_ffa(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        previousRandomState = random.getstate()
+        self.addCleanup(random.setstate, previousRandomState)
+        random.seed(0)
+        self.addCleanup(setattr, MapBase, 'DO_NOT_RANDOMIZE', MapBase.DO_NOT_RANDOMIZE)
+        MapBase.DO_NOT_RANDOMIZE = True
+        mapFile = 'GameContinuationEntries/should_bound_flow_expansion_work_at_round_start_in_large_ffa___TLu_i8lo7---2--650.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_bound_flow_expansion_work_at_round_start_in_large_ffa___TLu_i8lo7---2--650.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 650, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=650)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 1 turns after turn 650
+        simHost.queue_player_moves_str(self.get_player_index_by_name(map, 'aawrail'), '9,20->9,19')  # replay moves: aawrail
+        bot = self.get_debug_render_bot(simHost, general.player)
+
+        def assert_round_start_expansion() -> None:
+            """Check the completed expansion pass before the simulator's final refresh."""
+            if simHost.sim.turn != 650:
+                return
+            moveTimer = bot.perf_timer.current_move
+            self.assertIsNotNone(moveTimer)
+            self.assertEqual(650, moveTimer.turn)
+            quickChecks = [event.get_duration() for event in moveTimer.event_list
+                           if event.event_name == 'Expansion quick check']
+            self.assertEqual(1, len(quickChecks), 'turn 650 must exercise the expansion quick check')
+            self.assertIsNotNone(simHost.sim.moves[general.player], 'the bot must still submit a useful move')
+            self.assertLess(quickChecks[0], 0.5,
+                            f'turn 650 expansion alone used {quickChecks[0]:.3f}s of a 0.5s live tick')
+
+        simHost.run_between_turns(assert_round_start_expansion)
+
+        self.begin_capturing_logging()
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=1)
+        self.assertNoFriendliesKilled(map, general)
+
+
+# FlowExpansion baseline history
+# 0f 3p 0ig 26-12-08 post flow expand route optimization

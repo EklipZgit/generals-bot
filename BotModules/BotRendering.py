@@ -14,6 +14,7 @@ from ArmyTracker import (
     GENERAL_PREDICTION_GATE_FLOOR_FRACTION,
     spawn_fairness_prediction_value)
 from MapMatrix import MapMatrixSet, MapMatrixInterface
+from Models import Move
 from Path import Path
 from Sim.TextMapLoader import TextMapLoader
 from FfaGeneralPlacement import FfaGeneralPlacement
@@ -834,6 +835,15 @@ class BotRendering:
             data.append(f'bot_committed_quick_kill_cutoff={bot.committed_quick_kill_cutoff}')
         if bot.last_move is not None:
             data.append(f'bot_last_move={BotSerialization.convert_move_to_string(bot.last_move)}')
+        # Tests/test_AllIn.py::AllInTests.test_should_keep_active_probe_when_rear_army_becomes_larger:
+        # the committed probe head/waypoint is decision-relevant cross-turn
+        # state - without it a txtmap resume re-runs find_probe's fresh
+        # largest-army ranking and can strand the mid-route probe exactly like
+        # the live t811/t812 bug. Restored by
+        # BotProbeHunt.load_probe_hunt_from_resume_data.
+        if bot.probe_hunt is not None:
+            probeState = bot.probe_hunt
+            data.append(f'bot_probe_hunt={probeState.target_player},{probeState.probe_tile_index},{probeState.target_tile_index}')
         # UnitTests/test_GatherLeafMoveTracking.py::test_last_leaf_gather_move_survives_txtmap_round_trip:
         # branch continuation is behavior-affecting cross-turn state, so it must round-trip through txtmap.
         if bot.last_leaf_gather_move is not None:
@@ -999,13 +1009,18 @@ class BotRendering:
         # dumped.  BotSerialization.load_resume_data rehydrates the entry only when its
         # turn equals the loaded board's turn-1, so a mismatched/absent key is ignored.
         prior_turn = bot._map.turn - 1
+        # Tests/test_FlowExpansionSegmentPersistence.py::FlowExpansionSegmentPersistenceTests.test_live_bot_curpath_and_prior_move_round_trip:
+        # History deliberately records pass turns as None. Those entries are decision markers, not moves that can
+        # consume a serialized segment head, so omit them here; a pass-only turn correctly round-trips as no prior move.
+        prior_turn_moves: list[Move] = []
+        if prior_turn in bot.history.move_history:
+            prior_turn_moves = [mv for mv in bot.history.move_history[prior_turn] if mv is not None]
         if (any(opt.segment_starts for opt in bot.persisted_expansion_options)
-                and prior_turn in bot.history.move_history
-                and len(bot.history.move_history[prior_turn]) > 0):
+                and len(prior_turn_moves) > 0):
             data.append(
                 f'bot_flow_prior_move={prior_turn}:'
                 + ';'.join(BotSerialization.convert_move_to_string(mv)
-                           for mv in bot.history.move_history[prior_turn]))
+                           for mv in prior_turn_moves))
         data.extend(bot.win_condition_analyzer.dump_city_contestation_history())
         data.extend(bot.win_condition_analyzer.dump_recapture_lines())
         # Serialize lastMovedTurn as tile_index:turn pairs

@@ -11,6 +11,7 @@ import pathlib
 import queue
 import sys
 import traceback
+from collections import deque
 from multiprocessing import Queue
 
 import Utils
@@ -39,6 +40,9 @@ LEFT_ARROW = "<"
 RIGHT_ARROW = ">"
 
 CELL_MARGIN = 1
+
+MAX_RENDERED_BACKLOG_FRAMES = 4
+"""Short transient update bursts are rendered FIFO so debugging PNGs are not dropped; larger backlogs collapse."""
 
 """
 LEGEND
@@ -117,6 +121,7 @@ class GeneralsViewer(object):
     ):
         self._killed = False
         self._inbound_update_queue: "Queue[typing.Tuple[ViewInfo | None, MapBase | None, bool]]" = update_queue
+        self._pending_render_updates: deque[tuple[ViewInfo | None, MapBase | None, bool]] = deque()
         self._event_queue: "Queue[typing.Tuple[str, typing.Any]]" = pygame_event_queue
         self._scores: typing.List[Score] = []
         self._map: MapBase = None
@@ -352,38 +357,56 @@ class GeneralsViewer(object):
 
         return bottomPos, leftPos, rightPos, topPos, alignTop, alignLeft
 
-    def _get_latest_update_collapsing_backlog(self, block: bool, timeout: float) -> tuple[ViewInfo | None, MapBase | None, bool]:
+    def _get_next_update_managing_backlog(self, block: bool, timeout: float) -> tuple[ViewInfo | None, MapBase | None, bool]:
         """
-        Get the newest renderable viewer update, discarding stale queued frames when rendering has fallen behind.
+        Get the next viewer update, preserving short transient backlogs and collapsing sustained overloads.
 
-        Completion updates are terminal control messages rather than renderable frames. If a completion sentinel
-        sits behind queued map frames, the newest map frame is still returned so the viewer can render the final
-        board once before exiting.
+        Small bursts are rendered FIFO so debugging screenshots are not lost when the viewer can plausibly catch up.
+        Once the backlog exceeds MAX_RENDERED_BACKLOG_FRAMES, or any completion arrives, only the newest renderable
+        frame is retained. Completion updates are terminal control messages rather than renderable frames; if a
+        completion sentinel sits behind queued map frames, the newest map frame is still returned so the viewer can
+        render the final board once before exiting.
 
-        @param block: Whether the first queue read may block.
-        @param timeout: Timeout in seconds for the first queue read.
-        @return: The newest renderable viewInfo/map pair and whether any drained update completed the game.
+        @param block: Whether the first queue read may block when no locally pending frame exists.
+        @param timeout: Timeout in seconds for that first blocking queue read.
+        @return: The next viewInfo/map pair and whether any drained update completed the game.
         """
-        # UnitTests/test_ViewerHostFailFast.py::ViewerUpdateLoopTests.test_backlog_drain_preserves_newest_renderable_update_before_complete:
-        # Replaying every queued frame makes the live viewer fall permanently behind a 0.5s/tick game; only the
-        # newest board state is useful once a backlog exists, but a final map frame must survive a None completion sentinel.
-        viewInfo, map, isComplete = self._inbound_update_queue.get(block=block, timeout=timeout)
-        newestViewInfo = viewInfo
-        newestMap = map
-        sawComplete = isComplete
+        # UnitTests/test_ViewerHostFailFast.py::ViewerUpdateLoopTests.test_short_backlog_preserves_every_frame_in_fifo_order
+        # and ::test_backlog_drain_preserves_newest_renderable_update_before_complete:
+        # Replaying an unbounded queue makes the live viewer fall permanently behind a 0.5s/tick game, but collapsing
+        # every transient two-frame burst needlessly drops debugging PNGs. Bound the FIFO backlog instead.
+        firstUpdate: tuple[ViewInfo | None, MapBase | None, bool] | None = None
+        if len(self._pending_render_updates) == 0:
+            firstUpdate = self._inbound_update_queue.get(block=block, timeout=timeout)
+        else:
+            try:
+                firstUpdate = self._inbound_update_queue.get(block=False)
+            except queue.Empty:
+                firstUpdate = None
+
+        if firstUpdate is not None:
+            self._pending_render_updates.append(firstUpdate)
 
         while True:
             try:
-                nextViewInfo, nextMap, nextIsComplete = self._inbound_update_queue.get(block=False)
+                self._pending_render_updates.append(self._inbound_update_queue.get(block=False))
             except queue.Empty:
                 break
 
+        if len(self._pending_render_updates) == 0:
+            raise queue.Empty()
+
+        sawComplete = any(update[2] for update in self._pending_render_updates)
+        if len(self._pending_render_updates) <= MAX_RENDERED_BACKLOG_FRAMES and not sawComplete:
+            return self._pending_render_updates.popleft()
+
+        newestViewInfo: ViewInfo | None = None
+        newestMap: MapBase | None = None
+        while len(self._pending_render_updates) > 0:
+            nextViewInfo, nextMap, nextIsComplete = self._pending_render_updates.popleft()
             if nextMap is not None:
                 newestViewInfo = nextViewInfo
                 newestMap = nextMap
-            sawComplete = sawComplete or nextIsComplete
-            if nextIsComplete:
-                break
 
         return newestViewInfo, newestMap, sawComplete
 
@@ -416,6 +439,10 @@ class GeneralsViewer(object):
 
         self._initViewier(alignTop=alignTop, alignLeft=alignLeft)
         self._drawGrid()
+        # UnitTests/test_ViewerHostFailFast.py::ViewerUpdateLoopTests.test_initial_frame_is_saved_before_waiting_for_next_update:
+        # The first map is consumed before the main render loop starts, so without this one-time write its PNG is never produced.
+        if not self.noLog:
+            self.save_image()
         if not self.has_rendered_initial:
             self.has_rendered_initial = True
 
@@ -446,7 +473,7 @@ class GeneralsViewer(object):
             try:
                 if not self.noLog:
                     logbook.info("GeneralsViewer waiting for queue event:")
-                viewInfo, map, isComplete = self._get_latest_update_collapsing_backlog(block=True, timeout=1.0)
+                viewInfo, map, isComplete = self._get_next_update_managing_backlog(block=True, timeout=1.0)
                 if map is not None:
                     self._map = map
                 thisUpdateTime = time.perf_counter()

@@ -6,6 +6,7 @@ import DebugHelper
 import random
 import time
 import typing
+from dataclasses import dataclass
 
 import BotModules as BM
 import SearchUtils
@@ -33,6 +34,7 @@ from DangerAnalyzer import ThreatType
 from Behavior.ArmyInterceptor import InterceptionOptionInfo, ThreatBlockInfo
 from Behavior.OffenseAnalyzer import OffenseAnalyzer, OffensiveThreatOptionInfo
 from BehaviorAlgorithms.IterativeExpansion import ArmyFlowExpander, ITERATIVE_EXPANSION_EN_CAP_VAL
+from BehaviorAlgorithms.First25ExpansionPlanOption import First25ExpansionPlanOption
 from BehaviorAlgorithms.LaunchPlanOption import LaunchPlanOption
 from Gather import GatherCapturePlan
 from Interfaces import TilePlanInterface
@@ -44,6 +46,7 @@ from Strategy.WinConditionAnalyzer import WinCondition
 from Algorithms import WatchmanRouteUtils
 from ViewInfo import TargetStyle, PathColorer
 from Models.Move import Move
+from base import Colors
 from base.client.map import Tile
 
 if typing.TYPE_CHECKING:
@@ -53,6 +56,16 @@ if typing.TYPE_CHECKING:
 # stack in enemy territory next to a recently-seen enemy stack that could contest it.
 OFFENSIVE_MICRO_TURNS: int = 6
 OFFENSIVE_MICRO_FOG_AGE: int = 5
+
+
+@dataclass(slots=True)
+class First25ExpansionPlanEvaluation:
+    """Temporal whole-plan valuation for a flattened first-25 reuse candidate."""
+    econ_value: float
+    en_tiles_captured: int
+    neut_tiles_captured: int
+    first_segment_remaining_army: int
+
 
 class BotExpansionOps:
     @staticmethod
@@ -357,6 +370,281 @@ class BotExpansionOps:
         return None
 
     @staticmethod
+    def _evaluate_first25_plan_moves_temporally(
+            bot: EklipZBot,
+            moves: typing.List[Move | None],
+            firstSegmentLength: int,
+            firstSegmentFinalTile: Tile | None
+    ) -> First25ExpansionPlanEvaluation:
+        """
+        Values a flattened first-25 plan in execution order instead of pricing every
+        segment against the frozen current board. The segments are usually independent
+        launches from the same general/city: while the first segment is walking, that
+        source keeps producing; later segments therefore launch with much more army
+        than they have today. Ownership changes are temporal too - a tile captured by
+        an early segment is a friendly pass-through for a later segment, and a captured
+        city/general can contribute production before the rest of the round.
+
+        This deliberately models only the normal production/combat rules needed for
+        valuation; it does not mutate the live map. Invalid future moves waste their
+        turn rather than fabricating captures, matching what committed reuse would do
+        when enemy movement or an army shortfall breaks part of the scripted plan.
+        """
+        econMatrix = BotExpansionOps.get_expansion_weight_matrix(bot)
+        tilesByIndex: typing.Dict[int, Tile] = {}
+        tileOwners: typing.Dict[int, int] = {}
+        tileArmies: typing.Dict[int, int] = {}
+        for move in moves:
+            if move is None:
+                continue
+            for tile in (move.source, move.dest):
+                if tile.tile_index not in tilesByIndex:
+                    tilesByIndex[tile.tile_index] = tile
+                    tileOwners[tile.tile_index] = tile.player
+                    tileArmies[tile.tile_index] = tile.army
+
+        econValue = 0.0
+        enCaps = 0
+        neutCaps = 0
+        firstSegmentRemainingArmy = 0
+        recordedFirstSegmentArmy = firstSegmentLength == 0
+        searchingPlayer = bot.general.player
+
+        for turnOffset, move in enumerate(moves):
+            currentTurn = bot._map.turn + turnOffset
+            if turnOffset > 0:
+                isCityBonusTurn = currentTurn & 1 == 0
+                isArmyBonusTurn = currentTurn % 50 == 0
+                for tileIndex, tile in tilesByIndex.items():
+                    owner = tileOwners[tileIndex]
+                    if not bot._map.is_player_on_team_with(owner, searchingPlayer):
+                        continue
+                    army = tileArmies[tileIndex]
+                    if isArmyBonusTurn and not tile.isDesert:
+                        army += 1
+                    if isCityBonusTurn:
+                        if tile.isGeneral or tile.isCity:
+                            army += 1
+                        if tile.isSwamp:
+                            army -= 1
+                            if army <= 0:
+                                army = 0
+                                owner = -1
+                    tileArmies[tileIndex] = army
+                    tileOwners[tileIndex] = owner
+
+            if move is not None:
+                sourceIndex = move.source.tile_index
+                destIndex = move.dest.tile_index
+                sourceOwner = tileOwners[sourceIndex]
+                sourceArmy = tileArmies[sourceIndex]
+                if (bot._map.is_player_on_team_with(sourceOwner, searchingPlayer)
+                        and sourceArmy > 1
+                        and not move.dest.isMountain):
+                    movingArmy = sourceArmy - 1
+                    if move.move_half:
+                        movingArmy = sourceArmy // 2
+                    tileArmies[sourceIndex] = sourceArmy - movingArmy
+
+                    destOwner = tileOwners[destIndex]
+                    destArmy = tileArmies[destIndex]
+                    if bot._map.is_player_on_team_with(destOwner, searchingPlayer):
+                        tileArmies[destIndex] = destArmy + movingArmy
+                    else:
+                        remainingArmy = movingArmy - destArmy
+                        if remainingArmy > 0:
+                            # Capture values intentionally mirror calculate_path_capture_econ_values:
+                            # positional matrix value plus one per neutral capture, enemy captures at
+                            # the shared flow-solver value, and the same immediate swamp penalty.
+                            econValue += econMatrix.raw[destIndex]
+                            if bot._map.is_player_on_team_with(bot.targetPlayer, destOwner):
+                                econValue += ITERATIVE_EXPANSION_EN_CAP_VAL
+                                enCaps += 1
+                            else:
+                                econValue += 1.0
+                                neutCaps += 1
+                            if move.dest.isSwamp:
+                                econValue -= 1.0
+                                remainingArmy = max(0, remainingArmy - 1)
+                            tileOwners[destIndex] = searchingPlayer
+                            tileArmies[destIndex] = remainingArmy
+                        else:
+                            tileArmies[destIndex] = max(0, destArmy - movingArmy)
+
+            if (not recordedFirstSegmentArmy
+                    and turnOffset == firstSegmentLength - 1
+                    and firstSegmentFinalTile is not None):
+                finalIndex = firstSegmentFinalTile.tile_index
+                if bot._map.is_player_on_team_with(tileOwners[finalIndex], searchingPlayer):
+                    firstSegmentRemainingArmy = max(0, tileArmies[finalIndex] - 1)
+                recordedFirstSegmentArmy = True
+
+        if (not recordedFirstSegmentArmy and firstSegmentFinalTile is not None
+                and firstSegmentFinalTile.tile_index in tileArmies):
+            finalIndex = firstSegmentFinalTile.tile_index
+            if bot._map.is_player_on_team_with(tileOwners[finalIndex], searchingPlayer):
+                firstSegmentRemainingArmy = max(0, tileArmies[finalIndex] - 1)
+
+        return First25ExpansionPlanEvaluation(
+            econValue,
+            enCaps,
+            neutCaps,
+            firstSegmentRemainingArmy)
+
+    @staticmethod
+    def build_first25_expansion_knapsack_option(
+            bot: EklipZBot,
+            remainingCycleTurns: int,
+            negativeTiles: typing.Set[Tile],
+            timeLimit: float
+    ) -> First25ExpansionPlanOption | None:
+        """
+        Flattens the current first-25/city expansion plan into one indivisible
+        rest-of-round knapsack candidate, valued with the same capture econ as
+        other expansion plans. Unlike get_optimal_city_or_general_plan_move this
+        deliberately does not re-optimize an existing plan first: the candidate
+        must represent the piggyback plan that reuse would actually lock in,
+        while iterative flow supplies the current optimized alternative it has
+        to beat. When a continuation resume has no serialized city plan (the
+        normal uninterrupted game already has one here), build the same baseline
+        plan so the competition still occurs.
+        """
+        if bot._map.turn < 50 or remainingCycleTurns <= 0:
+            return None
+        if BotStateQueries.is_still_ffa_and_non_dominant(bot):
+            return None
+
+        if bot.city_expand_plan is None or len(bot.city_expand_plan.plan_paths) == 0:
+            if timeLimit < 0.05:
+                return None
+            source = bot.general
+            if len(bot.player.cities) > 0:
+                sources = [bot.general]
+                sources.extend(bot.player.cities)
+                source = random.choice(sources)
+            if bot._map.turn > 50:
+                distMap = BotExpansionOps.get_expansion_weight_matrix(bot, mult=10)
+                skipTiles = set()
+            else:
+                distMap, skipTiles = BotExpansionOps.get_first_25_expansion_distance_priority_map(bot)
+            # Tests/test_FFA.py::test_should_not_attack_unprovoked_enemies_in_early_ffa:
+            # the same unattackable-enemy exclusions used by normal F25 construction.
+            ffaUnattackableTiles = BotStateQueries.get_ffa_unattackable_tiles(bot)
+            if len(ffaUnattackableTiles) > 0:
+                skipTiles.update(ffaUnattackableTiles)
+            with bot.perf_timer.begin_move_event('optimize_first_25 for knapsack candidate'):
+                cutoff = time.perf_counter() + timeLimit
+                bot.city_expand_plan = EarlyExpandUtils.optimize_first_25(
+                    bot._map, source, distMap, skipTiles=skipTiles, cutoff_time=cutoff, cramped=bot._spawn_cramped)
+                totalTiles = bot.city_expand_plan.tile_captures + len(bot.player.tiles)
+                if len(skipTiles) > 0 and totalTiles < 17 and bot._map.turn < 50:
+                    bot.city_expand_plan = EarlyExpandUtils.optimize_first_25(
+                        bot._map, source, distMap, skipTiles=None, cutoff_time=cutoff, cramped=bot._spawn_cramped)
+                while bot.city_expand_plan.plan_paths and bot.city_expand_plan.plan_paths[0] is None:
+                    bot.city_expand_plan.plan_paths.pop(0)
+
+        cityPlan = bot.city_expand_plan
+        if cityPlan is None or len(cityPlan.plan_paths) == 0 or cityPlan.launch_turn > bot._map.turn:
+            return None
+
+        moves: typing.List[Move | None] = []
+        firstSegmentLength = 0
+        firstSegmentFinalTile: Tile | None = None
+        foundFirstSegment = False
+        for planPath in cityPlan.plan_paths:
+            if len(moves) >= remainingCycleTurns:
+                break
+            if planPath is None:
+                moves.append(None)
+                continue
+            if planPath.start is None or planPath.length == 0:
+                continue
+
+            availableTurns = remainingCycleTurns - len(moves)
+            segment = planPath
+            if segment.length > availableTurns:
+                segment = segment.get_subsegment(availableTurns)
+            if segment.start is None or segment.length == 0:
+                continue
+
+            if not foundFirstSegment:
+                firstSegmentLength = segment.length
+                firstSegmentFinalTile = segment.tileList[-1]
+                foundFirstSegment = True
+            moves.extend(segment.get_move_list())
+
+        if len(moves) == 0 or not foundFirstSegment:
+            return None
+
+        # UnitTests/test_Expansion.py::ExpansionLegacyUnitTests.test_first25_knapsack_option_values_all_city_plan_segments_temporally:
+        # first-25 plan paths are sequential independent launches, not isolated paths all starting
+        # with today's army. Evaluate the flattened plan temporally so production during the first
+        # segment funds later segments and early captures become friendly traversal for them.
+        evaluation = BotExpansionOps._evaluate_first25_plan_moves_temporally(
+            bot, moves, firstSegmentLength, firstSegmentFinalTile)
+        rawEconValue = evaluation.econ_value
+        firstSegmentRemainingArmy = evaluation.first_segment_remaining_army
+
+        # Tests/test_Expansion.py::ExpansionTests.test_should_use_flow_expansion_over_inefficient_f25_reuse:
+        # a stale first segment that stops with 4+ mobile army while cycle moves remain has
+        # demonstrably failed to spend its launch army. Price those unbought captures into the
+        # candidate instead of vetoing it after selection: efficient/no-alternative F25 plans
+        # can still win the knapsack, while this reuse loses to expansion that spends the army.
+        unusedTurnsAfterFirstSegment = max(0, remainingCycleTurns - firstSegmentLength)
+        isInefficient = firstSegmentRemainingArmy >= 4 and firstSegmentLength < remainingCycleTurns
+        inefficiencyPenalty = 0.0
+        if isInefficient:
+            inefficiencyPenalty = float(min(max(0, firstSegmentRemainingArmy - 1), unusedTurnsAfterFirstSegment))
+        econValue = rawEconValue - inefficiencyPenalty
+
+        option = First25ExpansionPlanOption(
+            moves,
+            firstSegmentLength,
+            firstSegmentRemainingArmy,
+            remainingCycleTurns,
+            inefficiencyPenalty)
+        option.econValue = econValue
+        if not option.tileSet.isdisjoint(negativeTiles):
+            return None
+
+        # UnitTests/test_Expansion.py::ExpansionLegacyUnitTests.test_first25_knapsack_option_values_all_city_plan_segments_temporally:
+        # the reuse candidate is calculated inside the flow knapsack now, so the legacy F25
+        # renderer no longer runs on most post-50 turns. Draw each original segment whenever
+        # the candidate is priced; if it wins, the normal selected-expansion renderer still
+        # draws the flattened winning plan in the selected-plan color on top.
+        for planPath in cityPlan.plan_paths:
+            if planPath is None or planPath.length == 0:
+                continue
+            bot.viewInfo.color_path(
+                PathColorer(planPath.clone(), *Colors.ORANGE, alpha=190, alphaDecreaseRate=5, alphaMinimum=110),
+                renderOnBottom=True)
+
+        # The user-facing knapsack-input row mirrors the FE/OM/intercept rows: value density,
+        # total value/turns, and the first-segment army-use evidence that priced the reuse.
+        bot.viewInfo.add_info_line(
+            f'opt f25 {econValue / max(option.length, 1):.2f} ({econValue:.1f}e/{option.length}t) '
+            f'raw{rawEconValue:.1f} pen{inefficiencyPenalty:.1f} endA{firstSegmentRemainingArmy} '
+            f'seg{firstSegmentLength}/{remainingCycleTurns}t')
+        return option
+
+    @staticmethod
+    def commit_first25_expansion_plan(bot: EklipZBot, path: First25ExpansionPlanOption, move: Move) -> Move:
+        """
+        Commits a knapsack-selected whole F25 plan exactly like the legacy reuse
+        branch did: play the first move now, store the remaining move list in
+        curPath, and clear city_expand_plan so later turns continue the selected
+        route instead of re-proposing the same plan as a parallel candidate.
+        """
+        remainder = path.clone()
+        if remainder.get_first_move() is not None:
+            remainder.pop_first_move()
+        bot.curPath = remainder if remainder.length > 0 else None
+        bot.city_expand_plan = None
+        bot.info(f'Optimal Expansion F25 piggyback {move}')
+        bot.info(f'F25PLAN {remainder}')
+        return move
+
+    @staticmethod
     def try_find_main_timing_expansion_move_if_applicable(bot: EklipZBot, defenseCriticalTileSet: typing.Set[Tile]) -> Move | None:
         if bot.is_all_in_losing:
             return None
@@ -478,6 +766,11 @@ class BotExpansionOps:
                         # or bot.expansion_plan is None
                     )
                 and not BotStateQueries.is_still_ffa_and_non_dominant(bot)
+                # Tests/test_Expansion.py::ExpansionTests.test_should_use_flow_expansion_over_inefficient_f25_reuse:
+                # with iterative flow the whole F25 reuse plan must compete as a valued knapsack
+                # candidate instead of pre-empting the already-solved expansion plan by call order.
+                # The legacy direct-reuse branch remains only for non-flow expansion configurations.
+                and not bot.expansion_use_iterative_flow
         ):
             remainingTime = BotTimings.get_remaining_move_time(bot)
             with bot.perf_timer.begin_move_event(f'EXP - first25 reuse - {remainingTime:.4f}'):
@@ -583,6 +876,10 @@ class BotExpansionOps:
                     )
                 bot.info(
                     f"EXP {path.econValue:.2f}/{path.length}t {move} neg ({expansionNegStr})")
+                if isinstance(path, First25ExpansionPlanOption):
+                    # A knapsack-selected F25 plan is an indivisible multi-turn commitment;
+                    # serialize the remainder into curPath exactly as legacy reuse did.
+                    return BotExpansionOps.commit_first25_expansion_plan(bot, path, move)
                 if isinstance(path, LaunchPlanOption):
                     # Launch options execute by committing the serialized curPath so the
                     # route progresses normally on later turns instead of restarting
@@ -970,22 +1267,34 @@ class BotExpansionOps:
                         # same solve while the route footprint still reserves the corridor.
                         additionalOptionsToInclude.extend(
                             BotExpansionOps.get_launch_plan_options(bot, expansionNegatives | omSources, remainingCycleTurns))
+                        # Tests/test_Expansion.py::ExpansionTests.test_should_use_flow_expansion_over_inefficient_f25_reuse:
+                        # the whole first-25 reuse plan is one indivisible external candidate in the
+                        # same knapsack as flow expansion, rather than a call-order override of it.
+                        first25Option = BotExpansionOps.build_first25_expansion_knapsack_option(
+                            bot, remainingCycleTurns, expansionNegatives | omSources, timeLimit)
+                        if first25Option is not None:
+                            additionalOptionsToInclude.append(first25Option)
                         # Tests/test_Expansion.py::ExpansionTests.test_should_not_expand_then_launch_with_same_army:
                         # re-inject last turn's selected flow-expansion knapsack plans with values
                         # recalculated on the current board, as raw additional options. A committed
                         # cohesive plan can then only be dropped on recalculated merit instead of
                         # vanishing from the candidate pool when the re-solve's flow lines shift.
-                        # Valid only contiguously (selected exactly last turn) and never across the
-                        # army-bonus boundary, where regen invalidates the army accounting.
+                        # Valid only contiguously and never across the army-bonus boundary, where
+                        # regen invalidates the army accounting. A txtmap continuation can carry a
+                        # plan selected on this same board turn but not yet executed (the live bot
+                        # may have serialized after solving but before submitting); that record is
+                        # still decision-relevant state and must re-enter the candidate pool intact.
                         if (len(bot.persisted_expansion_options) > 0
                                 and not bot._map.is_army_bonus_turn
-                                and bot.persisted_expansion_options[0].selected_turn == bot._map.turn - 1):
+                                and bot.persisted_expansion_options[0].selected_turn in (bot._map.turn - 1, bot._map.turn)):
+                            selectedOnCurrentTurn = bot.persisted_expansion_options[0].selected_turn == bot._map.turn
                             # Advancement must key off the move that actually EXECUTED
                             # (inferred by the client map's delta analysis), not the
                             # submission: a dropped/cancelled move leaves the persisted
                             # chain fully intact on the board, and popping its first
-                            # quad would discard a still-valid plan.
-                            lastExecutedMove = bot.get_last_executed_move()
+                            # quad would discard a still-valid plan. A same-turn record has not
+                            # executed any of its moves yet, so prior-turn movement must not pop it.
+                            lastExecutedMove = None if selectedOnCurrentTurn else bot.get_last_executed_move()
                             reinjectedOptions = advance_and_revalue_options(
                                 bot._map,
                                 bot.persisted_expansion_options,
@@ -997,6 +1306,15 @@ class BotExpansionOps:
                                 # A persisted plan whose footprint still covers an
                                 # offensive-micro source would spend the reserved stack.
                                 if not reinjected.tileSet.isdisjoint(omSources):
+                                    continue
+                                # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_not_fallback_to_expansion_plan_that_moves_delayed_intercept_tile
+                                # (live Jaa3J8BMM t185): reinjected plans bypass the negative-aware
+                                # flow graph as externals. A plan cached before defense marked a tile
+                                # negative (the delayed 19,10 interception reserve) is stale whenever
+                                # its footprint still intersects the current expansion negatives; it
+                                # must lose the candidate pool slot rather than be reselected and then
+                                # consume the reserve through the fallback.
+                                if not reinjected.tileSet.isdisjoint(expansionNegatives):
                                     continue
                                 additionalOptionsToInclude.append(reinjected)
                                 bot.info(f'opt persisted {reinjected.econValue / max(reinjected.length, 1):.2f} ({reinjected.econValue:.1f}e/{reinjected.length}t) {reinjected}')
@@ -2168,22 +2486,9 @@ class BotExpansionOps:
         enemyCityGoal = (route.tail.tile.isCity
                          and bot._map.is_tile_on_team_with(route.tail.tile, bot.targetPlayer))
 
-        mainEnemyTiles: typing.AbstractSet[Tile] = frozenset()
-        if not enemyCityGoal:
-            # Tests/test_Expansion.py::ExpansionTests.test_should_offer_full_launch_route_to_expansion_before_launch_timing:
-            # Traverse detached enemy pockets before projecting captures off their main island.
-            islandBuilder = bot.tileIslandBuilder
-            if islandBuilder is not None:
-                targetTeam = bot._map.team_ids_by_player_index[bot.targetPlayer]
-                expectedGeneral = bot.targetPlayerExpectedGeneralLocation
-                mainIsland = (islandBuilder.tile_island_lookup.raw[expectedGeneral.tile_index]
-                              if expectedGeneral is not None else None)
-                if mainIsland is None or mainIsland.team != targetTeam:
-                    mainIsland = max(
-                        (leaf.full_island or leaf for leaf in islandBuilder.tile_islands_by_team_id[targetTeam]),
-                        key=lambda island: (island.tile_count, -island.tiles_by_army[0].tile_index), default=None)
-                if mainIsland is not None:
-                    mainEnemyTiles = (mainIsland.full_island or mainIsland).tile_set
+        # Tests/test_Expansion.py::ExpansionTests.test_should_offer_full_launch_route_to_expansion_before_launch_timing:
+        # Traverse detached enemy pockets before projecting captures off their main island.
+        mainEnemyTiles = frozenset() if enemyCityGoal else BotTimings.get_launch_enemy_main_tiles(bot)
 
         # Walk the route simulating a full-send from the general: friendly tiles are
         # gathered through, enemy/neutral tiles are captured when the arriving army

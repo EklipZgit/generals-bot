@@ -3243,3 +3243,49 @@ setting bestInterceptTable[dist 1]:
         self.assertEqual(sorted(moveIndexes), moveIndexes,
                          f'2,4->2,5->2,6 must consolidate onto 2,6 before 2,6->3,6 intercepts; played {playedMoves}')
 
+
+    def test_should_expand_instead_of_intercepting_for_no_damage_reduction(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_expand_instead_of_intercepting_for_no_damage_reduction___pN2DJQgkH---1--144.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_expand_instead_of_intercepting_for_no_damage_reduction___pN2DJQgkH---1--144.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 144, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=144)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 15 turns after turn 144
+        simHost.queue_player_moves_str(enemyGeneral.player, '12,5->11,5z  12,6->12,7  12,5->12,8->16,8->16,10  17,8->17,9  18,8->18,9  18,7->19,7  19,3->19,4')  # replay moves: EklipZ
+        # simHost.queue_player_moves_str(general.player, 'none  13,8->16,8  11,13->11,14  3,16->2,16  10,15->10,16  11,15->11,16  4,10->3,10  4,13->3,13  6,8->5,8  7,9->6,9->6,12')  # replay line for Human.exe
+        # proof: spend the turn capturing enemy tiles with the forward stacks instead of
+        # suiciding the 15 into the 43 for zero damage reduction before round end.
+        # simHost.queue_player_moves_str(general.player, '13,8->16,8  12,7->13,7->12,7')  # proof
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        turn144Move = []
+        turn144DestWasEnemyOrNeutral = []
+
+        def record_turn_144_move() -> None:
+            if simHost.sim.turn == 144:
+                move = simHost.sim.moves[general.player]
+                turn144Move.append(move)
+                if move is not None:
+                    turn144DestWasEnemyOrNeutral.append(move.dest.player != general.player)
+
+        simHost.run_between_turns(record_turn_144_move)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=5)
+        self.assertNoFriendliesKilled(map, general)
+
+        self.assertEqual(1, len(turn144Move), 'should have recorded exactly the turn 144 move')
+        move = turn144Move[0]
+        self.assertIsNotNone(move, 'turn 144 should be spent expanding, not passed')
+        self.assertFalse(
+            move.source.x == 11 and move.source.y == 5 and move.dest.x == 12 and move.dest.y == 5,
+            'turn 144 must not waste the move on the 11,5->12,5 intercept: with 6 turns left in '
+            'the round the enemy keeps enough army after the collision to complete every capture '
+            'it was going to make anyway, so the damage blocked is 0 and the move is a no-op')
+        self.assertEqual([True], turn144DestWasEnemyOrNeutral,
+            f'turn 144 should be spent capturing enemy/neutral tiles (e.g. with 12,7 or 13,8), got {move}')

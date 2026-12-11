@@ -1,0 +1,64 @@
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+M    M                             M              M         M                             M
+               M         M         M                                       M    M
+                                                                 M
+     M                   M              M    C41                           M    M
+                    M              M                   M    M
+                              M                                       M
+          M                             M         M
+     a1   M                   C43                 M    M                   M
+M    a1   a1   C45       C41                                          M    M
+a1   a1   a1   a1                            M         M                        M
+aG5  a1   a1   a1   a1   a1   b11                           C41            M    M
+a1   a1   a1   a1             b1
+a1   a1   a1   a1   a1   a1   b1             M         M
+a1   a1   M    a1   a1   b1   b1   M    M                        M              C47       M
+a1   a1   a1   a1   b1   b1        M    M    M                             C47
+a35  a1   a1   b1   b1             M    M                   M                        M
+b1   b1   b1   b1   a1   b1   C41                           C41            C41            M
+b1   M    b1   b2   M    b1   b1   b1        C43       M                             M
+b1   b2   b1   b2   b1   b1   b1   b1   M    M
+M    b1   b1   b2   b2   M    b1   b1                  M    M                   M
+     b1   b1   b1   b1   b1   b1   b1   b1        M         M                        M
+     b1   b1   b1   bG10 b1   b1   b1   b1   M                        M    M
+     C45       b1   b1                       M    M              M         M    M
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+turn=140
+player_index=0
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=1
+mode=1v1
+aUsername=Human.exe
+aStars=73
+aScore=73
+aTiles=35
+aStandingArmy=38
+aCityCount=1
+aGeneral=0,10
+aDead=False
+aLeftGame=True
+aLeftGameTurn=275
+aAggressionFactor=0
+aDelta25Tiles=6
+aDelta25Score=34
+aCityGainedTurn=0
+aCityLostTurn=0
+aLastSeenMoveTurn=140
+aKnowsKingLocation=False
+bUsername=EklipZ
+bStars=71
+bScore=76
+bTiles=52
+bStandingArmy=24
+bCityCount=1
+bGeneral=4,21
+bDead=False
+bLeftGame=False
+bLeftGameTurn=-1
+bAggressionFactor=493.0
+bDelta25Tiles=19
+bDelta25Score=37
+bCityGainedTurn=0
+bCityLostTurn=0
+bLastSeenMoveTurn=140
+bKnowsKingLocation=False

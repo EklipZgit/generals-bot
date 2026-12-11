@@ -1,0 +1,61 @@
+|   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   
+                    a1  M                                       M
+            M       a1  M       M           M           M   M
+            M   M   a1  a1  M           M               C43 M   C41
+            M   a1  a1  a1                      M       M
+        a1  a1  aG4 a1  a1  a1  a1  a1  a25 a2  M       M
+    M   M   a1  M   M       a1          M   b2  M
+        a1  a1          M   a1  C48 b1  b1  b2  a1  a1
+        a1  M               a1  a1  a1  b1  b1  b2  M   M   M   M
+                M               M   a1  b0  b17 b1  b1  C49
+        C49                         M   b1      b1  b1  M   M
+    M   M       M           M           b1  C48 b1  b1  b1  b1  b1  b1
+C41                 M           b1  b1  b1  b1  b1  b1  b1  bG4 b1  M
+            M       M                       b1  b1  b1  b1
+                M                           M       b1  b1  M
+M                                                       M       M
+M                       C43                         M
+        C41         M       M   M           M           M   M
+M                   C41     M               M   M   M
+                M   M   M                               M
+            M                                   M       M
+|   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   
+turn=75
+player_index=1
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=0
+mode=1v1
+aUsername=EklipZ
+aStars=68
+aScore=57
+aTiles=29
+aStandingArmy=28
+aCityCount=1
+aGeneral=4,4
+aDead=False
+aLeftGame=False
+aLeftGameTurn=-1
+aAggressionFactor=15.0
+aDelta25Tiles=22
+aDelta25Score=43
+aCityGainedTurn=0
+aCityLostTurn=0
+aLastSeenMoveTurn=68
+aKnowsKingLocation=False
+bUsername=Human.exe
+bStars=74
+bScore=57
+bTiles=36
+bStandingArmy=21
+bCityCount=1
+bGeneral=15,11
+bDead=False
+bLeftGame=True
+bLeftGameTurn=452
+bAggressionFactor=0
+bDelta25Tiles=35
+bDelta25Score=43
+bCityGainedTurn=0
+bCityLostTurn=0
+bLastSeenMoveTurn=75
+bKnowsKingLocation=False

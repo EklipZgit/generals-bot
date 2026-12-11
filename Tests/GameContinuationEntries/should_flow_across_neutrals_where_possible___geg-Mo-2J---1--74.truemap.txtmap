@@ -1,0 +1,60 @@
+|   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   
+    M   M               M           a1  a1  a1  a1  M               M       M
+                        a1  a1  a1  a1  a1  a1  a1      a1  a1  a1
+    M           M               a1  M       a1  a1  a1  aG9 M
+            M                   M   C42 a1  a1  M       a2  a2
+                M           C47 M       a1  M       M   M   a2      M
+M           M           M           M   a1  a1              a2          M
+    M                                   M   a1      C41             M       M
+M       M   C47 b2          M       a1  a1  a1  a1          M       M       M
+        b1  b1  b1  b1              a1  C47 a2  a1                          M
+            b2          M   M       a1  M           M
+        M   b20             M   M   a13             M           M
+M           b1          C49 M       M                               C49
+            b1                  M               M   M   M   M   M
+        M   b1          M       M   C47         M                   M
+        b1  b1  C42 b1  b1          M           M   M       M
+    M   b1  b1  b1  M   b1  b1                          M       M       M   M
+b1  b1  b1  b1  b1  b1  b1  M                       M   M           M
+    b1  bG6 b1  b1  b1  b1  b1  M                               M
+        M   M   b1  b1  b1  b1          C41     M
+|   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   
+turn=74
+player_index=1
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=0
+mode=1v1
+aUsername=imp25
+aStars=63
+aScore=63
+aTiles=38
+aStandingArmy=25
+aCityCount=1
+aGeneral=14,2
+aDead=False
+aLeftGame=False
+aLeftGameTurn=-1
+aAggressionFactor=0
+aDelta25Tiles=36
+aDelta25Score=50
+aCityGainedTurn=0
+aCityLostTurn=0
+aLastSeenMoveTurn=0
+aKnowsKingLocation=False
+bUsername=Human.exe
+bStars=74
+bScore=63
+bTiles=37
+bStandingArmy=26
+bCityCount=1
+bGeneral=2,17
+bDead=False
+bLeftGame=True
+bLeftGameTurn=304
+bAggressionFactor=0
+bDelta25Tiles=35
+bDelta25Score=50
+bCityGainedTurn=0
+bCityLostTurn=0
+bLastSeenMoveTurn=74
+bKnowsKingLocation=False

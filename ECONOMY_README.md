@@ -29,6 +29,37 @@ the bot's sims, txtmap turn numbers, and logs count movement turns) - ask for
 clarification when unsure, because the difference is a factor of two in every
 race calculation.
 
+## Econ value per turn
+
+Spending the rest of the round capturing enemy tiles is the baseline: about
+**2.2 econ value per turn (v/t)**. Count all moves in the plan, including the
+moves to reach enemy land. These bands are approximate and can overlap.
+
+| Econ v/t | Value | Typical plan |
+| --- | --- | --- |
+| >2.5 | Extreme | A few moves with a huge impact: an intercept that blocks heavy damage or prevents a city capture, or contesting an enemy city we expect to hold for many turns. Usually take these greedily, then knapsack the rest. |
+| 1.7-2.5 | Very high | Capture lines or recapture lines: roughly 20% of moves to reach enemy land, then the rest capturing it. |
+| 1.4-1.8 | High | Naive launches that spend much of the route crossing our own land. The main purpose of a launch is to set up intercepts on enemy captures and prevent heavy forcing damage, not just to reach enemy land. |
+| 1.1-1.4 | Above average | Important neutral captures or leaf moves. |
+| 0.9-1.1 | Normal | Filler while waiting for an intercept or delaying enemy captures near their general when we expect an intercept. |
+| 0.6-0.9 | Low | Usually an earlier mistake, e.g. gathering 2s that should have expanded at 1.0 v/t. |
+| <0.6 | Terrible | Almost never worth playing; usually means we put ourselves in a terrible position. |
+
+The exception for low or terrible v/t is round 2 or 3 after spending all the
+army on our land: inefficiently rallying the last general army may be the only
+option left.
+
+### Move-planning glossary
+
+- **Capture line:** a route that spends most of its moves capturing enemy land.
+- **Recapture line:** a route to take back land the enemy captured.
+  `RecaptureLine` tracks connected enemy-believed tiles closer to our general
+  than theirs, away from the predicted enemy attack path.
+- **Launch:** sending out army to intercept enemy captures and limit forcing damage.
+- **Leaf move:** use the local code meaning. In expansion, `bot.leafMoves` and
+  `captureLeafMoves` are frontier candidates; in gather, leaf ordering chooses
+  which move to play from an already-built gather forest.
+
 ## Gather vs expand efficiency ladder
 
 When deciding whether a friendly tile should be **gathered** (moved onto a
@@ -97,6 +128,17 @@ efficiency this round. It drifts upward through a game as the board fills in.
 Persisted in txtmaps as `bot_flow_gather_efficiency_cutoff` so continuation
 tests restore the same bar. Default floor is 3 when no history is available
 (gathering through tiles that will be < 3 next round is treated as inefficient).
+
+## Forward tiles are attack assets, not gather fuel
+
+Tiles in front of our general should not be treated as ordinary neutral-city
+gather fuel. Gathering them backwards spends tiles that should instead remain
+available for expansion, contested-city pressure, or an attack line. That
+positional loss is small near our general's enemy-distance contour and grows
+steadily toward the enemy general. Neutral-city capture gathers must therefore
+prefer backward and flank-safe tiles even when forward tiles offer slightly
+more immediate army; forward tiles remain usable when economically necessary,
+but only after paying their positional opportunity cost.
 
 ## Playing safely when winning
 
@@ -254,9 +296,10 @@ all-in, the correct sequencing is **probe first, gather second**:
   core failure this rule exists to prevent: it hands the enemy time to plan
   a flank all-in, and the over-consolidated stack is positionally exploitable
   - many small attacks keep them on the back foot; one giant blob does not.
-- While behind or even on cities, the probe captures enemy cities it can
-  reach (each is the 50-econ swing). Once ahead on cities, city capture
-  defers to the WRP general hunt.
+- A probe hunts the general. It never captures cities, including on the way
+  through. In a winning all-in, an executable city-contestation plan takes
+  priority only while WinConditionAnalyzer lists ContestEnemyCity; otherwise
+  the probe keeps hunting. Losing all-ins do not reopen city planning.
 - Probe direction stability: attack toward and along the cached WRP path.
   The attack does NOT flip-flop as the predicted general position shifts -
   only the elimination of general-position candidates (dead ends of their
@@ -268,15 +311,7 @@ all-in, the correct sequencing is **probe first, gather second**:
   fine, obviously - they are how the probe paths through fog. When we are
   all-in and MUST kill, cracking neutral defenses is worthless at any price
   (the 641 in ix2m9mPc9 t490 bled 41 onto neutral city (24,8) en route to an
-  enemy city while already losing the army count) - route around them. And the probe
-  does not stop to garrison anything, including cities it just captured:
-  keep probing with the full army. Outside must-kill all-ins the probe DOES
-  stop when it can no longer both hold what it took and usefully continue -
-  e.g. a 37-army probe that captures a contested city cannot split off a
-  minimum ~25 hold without dropping below usefulness, so it becomes the hold
-  and probing ends. (Splitting off the minimum hold and continuing with the
-  remainder is the correct behavior when the numbers allow it - not yet
-  implemented.)
+  enemy city while already losing the army count) - route around them.
 
 ### Recognition keys: the contested-city all-in read
 

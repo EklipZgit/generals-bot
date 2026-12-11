@@ -444,6 +444,43 @@ function displayToCanonIndex(index, displayWidth, width, height, orientation) {
   return index;
 }
 
+// Collapse straight runs in a queue_player_moves_str path. The Python queue
+// parser expands axial jumps tile-by-tile, so omitting intermediate collinear
+// waypoints is exact shorthand. A z suffix belongs to the move ENTERING that
+// waypoint; mixed half/full runs cannot collapse across the z boundary because
+// the parser would otherwise assign the surviving endpoint's half-ness to
+// every expanded step.
+function parseMoveChainToken(token) {
+  const match = token.match(/^(\d+),(\d+)(z?)$/);
+  if (!match) {
+    throw new Error(`malformed move chain token ${token}`);
+  }
+  return { x: parseInt(match[1], 10), y: parseInt(match[2], 10), is50: match[3] === 'z' };
+}
+
+function compressMoveChain(chain) {
+  if (chain.length <= 2) {
+    return chain.slice();
+  }
+  const parsed = chain.map(parseMoveChainToken);
+  const compressed = [chain[0]];
+  for (let i = 1; i < chain.length - 1; i++) {
+    const prev = parsed[i - 1];
+    const cur = parsed[i];
+    const next = parsed[i + 1];
+    const xIn = Math.sign(cur.x - prev.x);
+    const yIn = Math.sign(cur.y - prev.y);
+    const xOut = Math.sign(next.x - cur.x);
+    const yOut = Math.sign(next.y - cur.y);
+    if (xIn === xOut && yIn === yOut && cur.is50 === next.is50) {
+      continue;
+    }
+    compressed.push(chain[i]);
+  }
+  compressed.push(chain[chain.length - 1]);
+  return compressed;
+}
+
 function cellForCanon(game, Map, index) {
   const owner = game.map._map[index];
   const army = game.map._armies[index];
@@ -782,7 +819,8 @@ async function main() {
   // move that actually applied (handleAttack success or a mutual general
   // swap), so the test importer can queue each player's real continuation.
   // Emitted as MOVES|<playerIndex>|<moves_str>|<username> marker lines where
-  // moves_str is already in simHost.queue_player_moves_str format.
+  // moves_str is already in simHost.queue_player_moves_str format, with
+  // straight runs collapsed into the parser's multi-tile axial shorthand.
   const movesTurns = parseInt(args.movesTurns || '0', 10);
   const dumpedTurn = game.turn;
   const dumpedScoreSummary = game.scores.map(
@@ -845,7 +883,7 @@ async function main() {
       let lastY = null;
       const flush = () => {
         if (chain.length) {
-          parts.push(chain.join('->'));
+          parts.push(compressMoveChain(chain).join('->'));
           chain = [];
         }
       };
@@ -898,4 +936,5 @@ module.exports = {
   verifyAgainstBotMap,
   dumpTxtmap,
   parseTxtmap,
+  compressMoveChain,
 };

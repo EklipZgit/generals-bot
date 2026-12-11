@@ -1,0 +1,61 @@
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+     C47       a3   a3   a4   a1   a1   a1   a1   a1   a3   a3   M    a1   a1   M
+                         a3   a3   a1   M    a3   a1   M    a3   aG17 a1   aC18 a1   M    a3
+                    a3   a3   a3   a1   a1   a1   a30  a4   a3   M    a1   a4   a1   a2   a3   M
+               M         M    a3   a3   a1   a1   M         a2   a2   a1   a2   a2   a2   a2   a3
+                                   M    a3   M         b1   b61  a2   a1   a2   M    a2   a2   a3
+C48                      M                        a3   b1   a2   a2   a1   C40  a2   a2   M
+     M                             M         M    a3   b1   a2   a2   a6   a1   a1   a2   M
+     C48       M    M    M    b2        M         M    b1   a2   a2   a2   a2   a1   a1   a1   a3
+                    b2   b2   b2                  M    b1   a2   a3   a3   a3   a3   a3   a1
+M              M    M    b3   b3   b3        M    M    b1   a3   M    M         a3   a3   a1
+C47       C45  b3   b3   b3   b3   M    M         M    b1   M         M    M    a3   C45  a1   M
+M                   M    b1   b1   M    b3   b1   b1   b1   M                   M    M    a1   M
+                         b1   b1   b1   b1   b1   a3   a2   a2   a2   a1   a1   a1   a1   a1
+     M    M    b1   b1   b1   b2   b1   b1   M    M    b2   M    b3   b3   M              M
+M                   b1   M    b2   b1   b1   M    b2   b2   M                        M
+     M         b3   b1   b1   b1   b2   b2   b2   b2   b3   C40       M    M
+M    M    b2   b2   b2   b2   b1   b2   b2   M    b3   b2        M                   M
+               M    M    M    b1   bG13 M         M    b2        M
+M    M    b2   b2   b2   b2   b2   bC14                M         M
+          b3   b2   b2   b2   b2   b2   M    M                                       M    M
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+turn=288
+player_index=1
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=0
+mode=1v1
+aUsername=EklipZ
+aStars=73
+aScore=266
+aTiles=100
+aStandingArmy=166
+aCityCount=2
+aGeneral=13,1
+aDead=False
+aLeftGame=False
+aLeftGameTurn=-1
+aAggressionFactor=554.0
+aDelta25Tiles=1
+aDelta25Score=41
+aCityGainedTurn=218
+aCityLostTurn=0
+aLastSeenMoveTurn=284
+aKnowsKingLocation=False
+bUsername=Human.exe
+bStars=73
+bScore=222
+bTiles=78
+bStandingArmy=144
+bCityCount=2
+bGeneral=7,17
+bDead=False
+bLeftGame=True
+bLeftGameTurn=501
+bAggressionFactor=0
+bDelta25Tiles=4
+bDelta25Score=26
+bCityGainedTurn=0
+bCityLostTurn=0
+bLastSeenMoveTurn=288
+bKnowsKingLocation=False

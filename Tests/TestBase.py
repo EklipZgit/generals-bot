@@ -1,6 +1,7 @@
 import itertools
 import os
 import pathlib
+import re
 import sys
 from collections import deque
 
@@ -119,6 +120,50 @@ class TestBase(unittest.TestCase):
             self._initialized = True
             # self._set_up_log_stream()
             self.disable_search_time_limits_and_enable_debug_asserts()
+
+    def get_player_index_by_name(self, map: MapBase, player_name_pattern: str) -> int:
+        """
+        Resolve a replay username to its player index, for generated replay-test move lines.
+
+        Exact matches are preferred. If no exact match exists, `*` matches any run of characters
+        and `?` matches exactly one character, which lets tests avoid embedding hard-to-type
+        unicode username characters when necessary. Lookups that match zero or multiple players
+        fail loudly because queueing replay moves for the wrong player makes the imported repro
+        meaningless.
+
+        @param map: Ground-truth test map whose usernames were loaded from the txtmap footer.
+        @param player_name_pattern: Exact username, or a username pattern containing */? wildcards.
+        @return: The uniquely matching player index.
+        """
+        exact_matches = [index for index, username in enumerate(map.usernames) if username == player_name_pattern]
+        if len(exact_matches) == 1:
+            return exact_matches[0]
+        if len(exact_matches) > 1:
+            raise AssertionError(
+                f'player name {player_name_pattern!r} is duplicated at indexes {exact_matches}; '
+                f'name-based replay move lookup is ambiguous')
+
+        regex_parts: list[str] = []
+        for char in player_name_pattern:
+            if char == '*':
+                regex_parts.append('.*')
+            elif char == '?':
+                regex_parts.append('.')
+            else:
+                regex_parts.append(re.escape(char))
+        username_regex = re.compile('^' + ''.join(regex_parts) + '$', re.DOTALL)
+        wildcard_matches = [index for index, username in enumerate(map.usernames) if username_regex.match(username)]
+
+        if len(wildcard_matches) == 1:
+            return wildcard_matches[0]
+        if len(wildcard_matches) > 1:
+            matched_names = [map.usernames[index] for index in wildcard_matches]
+            raise AssertionError(
+                f'player name pattern {player_name_pattern!r} matched multiple players '
+                f'{wildcard_matches}: {matched_names!r}')
+        raise AssertionError(
+            f'player name pattern {player_name_pattern!r} matched no players; '
+            f'available usernames: {map.usernames!r}')
 
     def load_turn_1_map_and_general(self, mapFileName: str) -> typing.Tuple[MapBase, Tile]:
         turn = 1

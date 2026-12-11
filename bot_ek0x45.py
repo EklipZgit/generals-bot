@@ -271,9 +271,10 @@ class EklipZBot(object):
         self.enable_stealth_all_in: bool = True
         self.stealth_all_in: StealthAllInState | None = None
         self.stealth_all_in_generation: int = 0
-        # ProbeHuntState | None - committed fog-probe target state for the
-        # probing-army rule (ECONOMY_README.md), see BotModules/BotProbeHunt.py.
-        # In-memory only; detection re-derives from board state after resumes.
+        # ProbeHuntState | None - committed fog-probe head/waypoint state for
+        # the probing-army rule (ECONOMY_README.md), see
+        # BotModules/BotProbeHunt.py. Serialized via bot_probe_hunt so a
+        # txtmap resume keeps the mid-route commitment.
         self.probe_hunt = None
         # cached WRP hunt route (ECONOMY_README.md probing direction-stability
         # rule), see BotModules/BotWrpHuntRoute.py. Cache only, no serialization
@@ -994,6 +995,14 @@ class EklipZBot(object):
 
         for tile, emergenceTuple in self._map.army_emergences.items():
             emergedAmount, emergingPlayer = emergenceTuple
+            # Tests/test_OpponentTracker.py::OpponentTrackerTests.test_should_ignore_collision_residual_emergence_accounting
+            # ArmyTracker already rejects negative residuals on tiles with an attributed
+            # arrival as mutual-collision bookkeeping. OpponentTracker consumes the same
+            # raw emergence map, so apply that filter here too; otherwise a visible stack's
+            # ordinary move is abs()'d into a phantom hidden emergence and drains the fog
+            # city pool (live hXSsFBphG t141: -20 became a fake 20-army emergence).
+            if emergedAmount < 0 and tile.delta.fromTile is not None:
+                continue
             if emergedAmount > 0 or not self._map.is_player_on_team_with(tile.delta.oldOwner, tile.player):  # otherwise, this is just the player moving into fog generally.
                 self.opponent_tracker.notify_emerged_army(tile, emergingPlayer, emergedAmount)
 
@@ -1155,7 +1164,13 @@ class EklipZBot(object):
                     self, set(), BotGatherOps.get_gather_tiebreak_matrix(self), use_cities_in_play_only=False
                 )
 
-        if not BotStateQueries.is_all_in(self) and (not self.is_lag_massive_map or self._map.turn < 3 or (self._map.turn + 5) % 5 == 0):
+        # Tests/test_CityContestation.py::CityContestationTests.test_should_not_capture_cities_while_probe_hunting_in_losing_all_in:
+        # Keep the existing WCA throttle, but continue analyzing during
+        # winning all-ins so an executable city contest can precede probing.
+        # Losing all-ins do not reopen city planning.
+        canAnalyzeWinConditions = (not BotStateQueries.is_all_in(self)
+                                   or (self.is_all_in_army_advantage and not self.is_all_in_losing))
+        if canAnalyzeWinConditions and (not self.is_lag_massive_map or self._map.turn < 3 or (self._map.turn + 5) % 5 == 0):
             with self.perf_timer.begin_move_event('WinConditionAnalyzer Analyze'):
                 self.win_condition_analyzer.analyze(self.targetPlayer, self.targetPlayerExpectedGeneralLocation, self.perf_timer, enemyAttackPath=self.enemy_attack_path)
 
@@ -1998,16 +2013,39 @@ class EklipZBot(object):
         # must be fully utilized probing that fog BEFORE any further all-in
         # gathering across the map continues. Placed below lethal defense /
         # king-kills / FFA-kill-gather (all already returned above) and above
-        # every expansion / all-in-gather return in the cascade below: while a
-        # probe exists, the probe IS the move.
+        # expansion / all-in gathering, except for viable city contestation
+        # in a winning all-in.
         if (not ffaKillGatherCommitted
                 and not generalSafetyReserving
                 and BotStateQueries.is_all_in(self)):
+            # Tests/test_CityContestation.py::CityContestationTests.test_should_not_capture_cities_while_probe_hunting_in_losing_all_in
+            # + test_should_yield_probe_to_winning_all_in_city_contest:
+            # a WINNING all-in yields the probe to an executable WCA-valued city
+            # contest plan only while WinCondition.ContestEnemyCity is viable -
+            # city_only keeps this to real enemy-city captures with no required
+            # delay, and negative_tiles keeps defense-critical reserves out of
+            # the plan's tileSet. Losing all-ins skip this entirely (the probe
+            # keeps hunting; city planning does not reopen). WCA respects the
+            # massive-map analyze throttle: plans are fresh when analyzed but
+            # can go stale until the next analyze, so
+            # get_city_contestation_plan_option re-validates each candidate's
+            # first move against the live board before it can win - a stale
+            # offer falls through to the probe like any other failed branch.
+            if not self.is_all_in_losing and self.win_condition_analyzer.target_player == self.targetPlayer:
+                contestPlan = BotCityOps.get_city_contestation_plan_option(self, city_only=True, negative_tiles=defenseCriticalTileSet)
+                if contestPlan is not None:
+                    contestMove = contestPlan.get_first_move()
+                    if contestMove is not None:
+                        return contestMove
             probeMove = BotProbeHunt.get_probe_move(self, defenseCriticalTileSet)
             if probeMove is not None:
                 return probeMove
         elif BotStateQueries.is_all_in(self):
             logbook.info(f'PROBE-HUNT gate: skipped (ffaKill={ffaKillGatherCommitted} safetyRes={generalSafetyReserving})')
+        else:
+            # leaving all-in retires the committed probe head - it is
+            # re-derived from scratch if all-in resumes.
+            self.probe_hunt = None
 
         if self._map.turn < 100 and not ffaKillGatherCommitted and not generalSafetyReserving:
             isNoExpansionGame = ((len(self._map.swamps) > 0 or len(self._map.deserts) > 0) and BotExpansionOps.get_unexpandable_ratio(self, ) > 0.7)
@@ -2695,8 +2733,25 @@ class EklipZBot(object):
             if self.expansion_plan.turns_used < self._map.remainingCycleTurns - 1:
                 deferring = True
 
+            # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_not_fallback_to_expansion_plan_that_moves_delayed_intercept_tile
+            # (live Jaa3J8BMM t185): the fallback is a candidate picker, not an exemption
+            # from the constraints the expansion/gather pipeline already used. Delayed
+            # intercepts and defense-negative tiles are temporarily illegal plan inputs;
+            # filter every fallback candidate before selection so a different legal option
+            # (or the downstream leaf/gather fallback) can still win the turn.
+            def get_currently_legal_fallback_move(option: TilePlanInterface) -> Move | None:
+                """Return the option's first move only when it is legal to start this turn."""
+                optionMove = option.get_first_move()
+                if optionMove is None:
+                    return None
+                if option.requiredDelay > 0:
+                    return None
+                if not option.tileSet.isdisjoint(offenseNegativeTileSet):
+                    return None
+                return optionMove
+
             selectedOption = self.expansion_plan.selected_option
-            move = selectedOption.get_first_move()
+            move = get_currently_legal_fallback_move(selectedOption)
             if move is not None:
                 # A selected LaunchPlanOption is only a ready fallback candidate once its
                 # launch_turn has arrived AND live timing is inside the launch split; an
@@ -2723,7 +2778,7 @@ class EklipZBot(object):
                 # selected_option above may commit via commit_launch.
                 if isinstance(opt, LaunchPlanOption):
                     continue
-                move = opt.get_first_move()
+                move = get_currently_legal_fallback_move(opt)
                 if move is not None and move.source.player == self._map.player_index and move.source.army > 1:
                     if deferring and SearchUtils.any_where(opt.tileList, lambda t: t.player == self._map.player_index and (t.isGeneral or t.isCity)):
                         self.info(f'Deferred exp opt {opt} due to gen/city movement')

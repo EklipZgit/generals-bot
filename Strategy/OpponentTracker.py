@@ -134,6 +134,24 @@ class FogGatherQueue(object):
         """Not adjusted for the 1 army that would be left behind if gathered."""
         return self._gather_amt_max
 
+    def pop_next_lowest(self) -> int:
+        """
+        Pop and return the smallest queued tile amount without leaving anything behind.
+
+        @return: The removed tile size, or -1 when the queue has no entries.
+        """
+        if self.length == 0:
+            return -1
+
+        for tileSize, amount in enumerate(self._gather_amts):
+            if amount <= 0:
+                continue
+
+            self.remove_queued_gather_for_exact_unchecked(tileSize)
+            return tileSize
+
+        return -1
+
     def remove_queued_gather_closest_to_amount(self, tileAmount: int, leaveOne: bool) -> int:
         """Returns the amount that was actually removed."""
         if self.length == 0:
@@ -193,6 +211,33 @@ class FogGatherQueue(object):
             self.append(1)
 
         return True
+
+    def reduce_excess_by_lowering_largest_tiles(self, amount: int) -> int:
+        """
+        Lower the largest queued tiles toward their baseline 1s and return the raw amount removed.
+
+        Queued entries include each hidden tile's baseline army, so validation may only use this
+        method to remove excess-over-one. It must never shrink the queue below one baseline army
+        per represented hidden tile.
+
+        @param amount: Maximum raw queue excess to remove.
+        @return: Amount of raw queue excess actually removed.
+        """
+        if amount <= 0:
+            return 0
+
+        reduced = 0
+        while reduced < amount:
+            tileSize = self._gather_amt_max
+            if tileSize <= 1 or self.get_count(tileSize) <= 0:
+                break
+
+            reduction = min(tileSize - 1, amount - reduced)
+            self.remove_queued_gather_for_exact_unchecked(tileSize)
+            self.append(tileSize - reduction)
+            reduced += reduction
+
+        return reduced
 
     def as_tile_list(self, includeOnesAndZeros: bool = False) -> typing.List[int]:
         """Returns a list of gatherable tile amounts in order from largest to smallest."""
@@ -2164,6 +2209,34 @@ class OpponentTracker(object):
             stats.approximate_fog_army_available_total_true += army.value
             used.add(army.name)
 
+    def _infer_and_remove_revealed_ungathered_amount(self, player: int, armyToUse: int) -> int:
+        """
+        Infer the ungathered queue component of a newly revealed enemy tile and remove it.
+
+        If the queue contains a tile of exactly the revealed size, the revealed tile may have
+        been completely ungathered. Otherwise the largest queued tile is the best available
+        estimate for the unmoved tile that the revealed army was sitting on. The returned
+        amount is capped at armyToUse even when the removed queue entry was larger.
+
+        @param player: Player whose gather queue should be updated.
+        @param armyToUse: Revealed raw army amount to reconcile.
+        @return: The portion of armyToUse attributed to the ungathered queue.
+        """
+        gatherQueue = self.get_player_gather_queue(player)
+        if gatherQueue.length == 0 or armyToUse <= 0:
+            return 0
+
+        if gatherQueue.get_count(armyToUse) > 0:
+            if gatherQueue.try_remove_queued_gather_for_exact_amount(armyToUse, leaveOne=False):
+                return armyToUse
+
+        largestQueuedTile = gatherQueue.peek_next_highest()
+        if largestQueuedTile <= 0:
+            return 0
+
+        removedAmount = gatherQueue.pop_next_highest(leaveOne=False)
+        return min(removedAmount, armyToUse)
+
     def _handle_reveals(self, currentCycleStats: CycleStatsData):
         for tile in self._revealed:
             if tile.player not in currentCycleStats.players:
@@ -2181,18 +2254,28 @@ class OpponentTracker(object):
                 # eg we gained vision of what we thought was a 5, and its actually a 1, this is triggered with a 3
 
             gathQueue = self.get_player_gather_queue(tile.player)
-            armyThresh = max(1, gathQueue.peek_next_highest())
 
+            ungatheredQueueAmount = 0
             if tile.isCity or tile.isGeneral:
-                logbook.info(f'HV+: {repr(tile)} - team[{currentCycleStats.team}] city/gen revealed, reducing fog city amt by that.')
-                currentCycleStats.approximate_fog_city_army -= armyToUse
-            elif gathQueue.length > fogTileCount - fogCityCount:
-                logbook.info(f'HV+: {repr(tile)} - removing p{tile.player} queued gather closest to army {armyToUse}, gathQueue.length {gathQueue.length} > fogTileCount {fogTileCount} - fogCityCount {fogCityCount}')
-                self._remove_queued_gather_closest_to_amount(tile.player, armyToUse, leaveOne=False)
+                # Tests/test_OpponentTracker.py::OpponentTrackerTests.test_should_conserve_full_fog_army_through_general_reveal:
+                # a revealed city/general's raw army must leave the hidden pools exactly once.
+                # Treat the reveal itself as the emergence deduction instead of first subtracting
+                # the full amount from the city pool and then subtracting army - 1 again as a
+                # large-tile emergence.
+                logbook.info(f'HV+: {repr(tile)} - team[{currentCycleStats.team}] city/gen revealed, deducting {armyToUse} once from fog pools.')
+                emergenceArmy = armyToUse
+            else:
+                # Tests/test_OpponentTracker.py::OpponentTrackerTests.test_should_conserve_full_fog_army_through_general_reveal:
+                # a revealed non-city can contain both gathered army and an unmoved ungathered
+                # tile. Reconcile the inferred ungathered portion with the queue first, then only
+                # deduct the remainder as gathered/emergent army (for example a revealed 4 built
+                # on an unmoved queued 2 deducts 2 gathered army, not all 3 movable army).
+                ungatheredQueueAmount = self._infer_and_remove_revealed_ungathered_amount(tile.player, armyToUse)
+                logbook.info(f'HV+: {repr(tile)} - removing inferred ungathered queue amount {ungatheredQueueAmount} of revealed army {armyToUse}, queueLen {gathQueue.length}, fogTileCount {fogTileCount} - fogCityCount {fogCityCount}')
+                emergenceArmy = max(0, armyToUse - ungatheredQueueAmount)
 
-            if armyToUse > armyThresh:
-                emergenceArmy = max(delta, armyToUse - 1)
-                logbook.info(f'HV+: {repr(tile)} - team[{currentCycleStats.team}] large tile revealed {armyToUse} > {armyThresh}, reducing fog army by {emergenceArmy} emergenceArmy.')
+            if emergenceArmy > 0:
+                logbook.info(f'HV+: {repr(tile)} - team[{currentCycleStats.team}] tile revealed {armyToUse}, reducing fog army by {emergenceArmy} emergenceArmy after queue/city reconciliation.')
                 self.notify_emerged_army(tile, tile.player, emergenceArmy)
 
     def _handle_vision_losses(self, currentCycleStats: CycleStatsData):
@@ -2436,7 +2519,7 @@ class OpponentTracker(object):
         for playerIdx in currentCycleStats.players:
             playerFogTileCount, playerFogArmyAmount, playerFogCityCount = self.calculate_player_fog_tile_data(playerIdx)
             # we dont include their cities in the gatherable tile list
-            playerFogGathTileCount = playerFogTileCount - playerFogCityCount
+            playerFogGathTileCount = max(0, playerFogTileCount - playerFogCityCount)
             queue = self.get_player_gather_queue(playerIdx)
             while queue.length < playerFogGathTileCount:
                 logbook.error(f'CheckMissingFogGath: p{playerIdx} team[{currentCycleStats.team}] is missing fog tiles (q {queue.length} vs actual {playerFogGathTileCount})...? Adding a 1')
@@ -2448,6 +2531,21 @@ class OpponentTracker(object):
                 # real halved queue entries arrive with the snapshot instead).
                 if len(self._unresolved_player_captures) > 0:
                     self._capture_placeholder_counts[playerIdx] += 1
+
+            # Tests/test_OpponentTracker.py::OpponentTrackerTests.test_should_conserve_full_fog_army_through_general_reveal:
+            # the queue has one baseline entry per hidden non-city tile by invariant. Reveal and
+            # capture inference can leave phantom entries behind; keeping them makes even the
+            # minimum possible hidden raw army exceed the scoreboard, which validation then
+            # converts into impossible negative gathered fog army. Enforce the same count
+            # invariant in the existing missing-tile reconciliation pass instead of only adding
+            # missing entries. Remove the smallest entries first because a count-only excess is
+            # most commonly duplicated baseline land, and this destroys the least plausible
+            # ungathered excess information.
+            while queue.length > playerFogGathTileCount:
+                removedTileSize = queue.pop_next_lowest()
+                if removedTileSize < 0:
+                    raise AssertionError(f'CheckMissingFogGath: p{playerIdx} team[{currentCycleStats.team}] queue length {queue.length} exceeded actual {playerFogGathTileCount}, but no queue entry could be removed')
+                logbook.error(f'CheckMissingFogGath: p{playerIdx} team[{currentCycleStats.team}] had extra fog tiles (q {queue.length + 1} vs actual {playerFogGathTileCount})...? Removing a {removedTileSize}')
 
     def get_current_cycle_stats_by_player(self, player: int) -> CycleStatsData:
         return self.current_team_cycle_stats[self._team_lookup_by_player[player]]
@@ -3032,8 +3130,36 @@ class OpponentTracker(object):
                 sumWithFog -= curTurnScores.cityCount
                 currentCycleStats.approximate_fog_city_army = curTurnScores.cityCount
             else:
-                currentCycleStats.approximate_fog_army_available_total -= badDiff
-                sumWithFog -= badDiff
+                # Tests/test_OpponentTracker.py::OpponentTrackerTests.test_should_conserve_full_fog_army_through_general_reveal:
+                # when raw conservation says the hidden estimate is too high, do not blindly
+                # manufacture negative gathered fog army. Consume any positive gathered estimate
+                # first, then correct demonstrably over-attributed gather-queue excess (large
+                # queued tiles can be lowered toward, but not below, their baseline 1s). Only
+                # the residual after both corrections may still make the gathered pool negative.
+                remainingBadDiff = badDiff
+
+                positiveFogUsed = min(max(0, currentCycleStats.approximate_fog_army_available_total), remainingBadDiff)
+                if positiveFogUsed > 0:
+                    currentCycleStats.approximate_fog_army_available_total -= positiveFogUsed
+                    sumWithFog -= positiveFogUsed
+                    remainingBadDiff -= positiveFogUsed
+
+                for player in currentCycleStats.players:
+                    if remainingBadDiff <= 0:
+                        break
+
+                    gatherQueue = self.get_player_gather_queue(player)
+                    queueReduction = gatherQueue.reduce_excess_by_lowering_largest_tiles(remainingBadDiff)
+                    if queueReduction <= 0:
+                        continue
+
+                    sumArmy -= queueReduction
+                    sumWithFog -= queueReduction
+                    remainingBadDiff -= queueReduction
+
+                if remainingBadDiff > 0:
+                    currentCycleStats.approximate_fog_army_available_total -= remainingBadDiff
+                    sumWithFog -= remainingBadDiff
 
             if isSerious and self.view_info:
                 self.view_info.add_info_line(f'----FIXED sumWithFog {sumWithFog} score {curTurnScores.score} - fog {currentCycleStats.approximate_fog_army_available_total}, city {currentCycleStats.approximate_fog_city_army}')

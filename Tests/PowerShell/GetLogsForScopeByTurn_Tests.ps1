@@ -2,7 +2,7 @@ Set-StrictMode -Version Latest
 
 Describe "GetLogsForScopeByTurn" {
     BeforeAll {
-        $script:scriptPath = Join-Path $PSScriptRoot "GetLogsForScopeByTurn.ps1"
+        $script:scriptPath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\..\GetLogsForScopeByTurn.ps1"))
         $groupedLogsRoot = "C:\GeneralsLogs\GroupedLogs"
 
         if (-not (Test-Path $groupedLogsRoot)) {

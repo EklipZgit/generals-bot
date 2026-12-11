@@ -13,6 +13,7 @@ from BotModules.BotComms import BotComms
 from BotModules.BotStateQueries import BotStateQueries
 from BotModules.BotPathingUtils import BotPathingUtils
 from BotModules.BotTargeting import BotTargeting
+from base.client.tile import Tile
 import typing
 
 
@@ -342,6 +343,51 @@ class BotTimings:
         return timings
 
     @staticmethod
+    def get_launch_enemy_main_tiles(bot: EklipZBot) -> typing.AbstractSet[Tile]:
+        """Return the target general's territory, or the largest target island when unknown."""
+        islandBuilder = bot.tileIslandBuilder
+        if islandBuilder is None or bot.targetPlayer < 0:
+            return frozenset()
+        targetTeam = bot._map.team_ids_by_player_index[bot.targetPlayer]
+        expectedGeneral = bot.targetPlayerExpectedGeneralLocation
+        mainIsland = (islandBuilder.tile_island_lookup.raw[expectedGeneral.tile_index]
+                      if expectedGeneral is not None else None)
+        if mainIsland is None or mainIsland.team != targetTeam:
+            mainIsland = max(
+                (leaf.full_island or leaf for leaf in islandBuilder.tile_islands_by_team_id[targetTeam]),
+                key=lambda island: (island.tile_count, -island.tiles_by_army[0].tile_index), default=None)
+        return (mainIsland.full_island or mainIsland).tile_set if mainIsland is not None else frozenset()
+
+    @staticmethod
+    def _get_round_launch_window(bot: EklipZBot, cycle: int) -> tuple[int, int] | None:
+        """Estimate the approach and follow-up moves for a normal mainland launch."""
+        gatherPath = bot.target_player_gather_path
+        generalPath = bot.shortest_path_to_target_player
+        if (bot._map.turn < 50 or bot._map.remainingPlayers != 2 or bot.flanking or bot.targetPlayer < 0
+                or gatherPath is None or generalPath is None or gatherPath.start is None
+                or gatherPath.tail is None or generalPath.tail is None):
+            return None
+        if gatherPath.start.tile is bot.general:
+            route = gatherPath
+        elif gatherPath.tail.tile is generalPath.tail.tile:
+            route = generalPath
+        else:
+            return None  # Launch injection would path to a different target.
+        if route.tail.tile.isCity and bot._map.is_tile_on_team_with(route.tail.tile, bot.targetPlayer):
+            return None  # A dedicated city launch has its own target, not a mainland sweep.
+        mainEnemyTiles = BotTimings.get_launch_enemy_main_tiles(bot)
+        if not mainEnemyTiles:
+            return None
+        for step, tile in enumerate(route.tileList[1:], 1):
+            if step >= cycle or tile.isMountain or (tile.isObstacle and not tile.isCity):
+                return None
+            if tile in mainEnemyTiles and bot._map.is_tile_on_team_with(tile, bot.targetPlayer):
+                # Leave room for more than the entry capture, including hops between captures.
+                followUpTurns = min(9, len(mainEnemyTiles) - 1, cycle - step)
+                return step, followUpTurns
+        return None
+
+    @staticmethod
     def get_timings(bot: EklipZBot) -> Timings:
         with bot.perf_timer.begin_move_event('GatherAnalyzer scan'):
             bot.gatherAnalyzer.scan()
@@ -482,6 +528,17 @@ class BotTimings:
         correction = bot._map.turn % 50
         if launchTiming % 2 == 1:
             launchTiming += 1
+        # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_schedule_long_launch_early_enough_to_capture_enemy_land:
+        # Reserve useful time on the front after the march, regardless of launch offsets.
+        launchWindow = BotTimings._get_round_launch_window(bot, cycle)
+        if launchWindow is not None:
+            approachTurns, followUpTurns = launchWindow
+            latestLaunch = (cycle - approachTurns - followUpTurns) // 2 * 2
+            if launchTiming > latestLaunch:
+                bot.viewInfo.add_info_line(
+                    f'Launch {launchTiming}->{latestLaunch}: {cycle}-{approachTurns}-{followUpTurns} (front+push)')
+                launchTiming = latestLaunch
+                gatherSplit = min(gatherSplit, launchTiming)
         timings = Timings(cycle, quickExpandSplit, gatherSplit, launchTiming, 0, bot._map.turn + cycle - correction, disallowEnemyGather)
         timings.is_early_flank_launch = isOurPathAMostlyFogAltPath
 

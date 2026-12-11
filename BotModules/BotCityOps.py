@@ -20,11 +20,12 @@ from BotModules.BotStateQueries import BotStateQueries
 from BotModules.BotTargeting import BotTargeting
 
 from BotModules.BotComms import BotComms
-from BotModules.BotGatherOps import BotGatherOps
+from BotModules.BotGatherOps import BotGatherOps, TreeMoveValueFunc
 from BotModules.BotTimings import BotTimings
 from DangerAnalyzer import ThreatType, ThreatObj
 from Gather import GatherTreeNode, GatherCapturePlan
 from Interfaces.TilePlanInterface import PathMove
+from MapMatrix import MapMatrixInterface
 from Path import Path, MoveListPath
 from Strategy.CityContestationSafety import get_predicted_city_army_reserve, get_safe_predicted_city_approaches
 from Strategy.WinConditionAnalyzer import WinCondition
@@ -55,6 +56,37 @@ class BotCityOps:
             f"generalInNeg={bot.general in negativeTiles} negCount={len(negativeTiles)} "
             f"negatives={'|'.join(str(t) for t in sorted(negativeTiles, key=lambda t: bot.board_analysis.intergeneral_analysis.aMap.raw[t.tile_index]))}"
         )
+
+    @staticmethod
+    def build_neutral_city_capture_gather_priority_matrix(bot: EklipZBot) -> MapMatrixInterface[float]:
+        """
+        Build the gather-priority matrix for a neutral-city capture, penalizing friendly tiles
+        increasingly as they approach the enemy general.
+
+        @param bot: Bot whose intergeneral distance maps and default gather tiebreaks are used.
+        @return: Default gather tiebreak matrix plus city-capture-specific forwardness penalties.
+        """
+        matrix = BotGatherOps.get_gather_tiebreak_matrix(bot)
+        intergeneral = bot.board_analysis.intergeneral_analysis
+        intergeneralDistance = bot.board_analysis.inter_general_distance
+        if intergeneral is None or intergeneralDistance <= 0:
+            return matrix
+
+        # Tests/test_CityGather.py::CityGatherTests.test_should_take_neutral_city_immediately_when_behind_on_cities:
+        # forward tiles such as 7,12/8,12/9,12/9,11 are attack/expansion assets, not safe fuel for a
+        # backwards neutral-city gather. Start the penalty at zero on our general's enemy-distance contour
+        # and scale linearly toward the enemy general: 0.5 at 3/4 of the intergeneral distance, 1.0 at
+        # half, and 2.0 at the enemy general.
+        enemyDistances = intergeneral.bMap.raw
+        for tile in bot._map.reachable_tiles:
+            if not bot._map.is_tile_on_team_with(tile, bot.general.player):
+                continue
+            enemyDist = enemyDistances[tile.tile_index]
+            if enemyDist >= intergeneralDistance:
+                continue
+            matrix.raw[tile.tile_index] -= min(2.0, 2.0 * (intergeneralDistance - enemyDist) / intergeneralDistance)
+
+        return matrix
 
     @staticmethod
     def _get_city_defense_tile_contribution(
@@ -571,7 +603,40 @@ class BotCityOps:
         return options
 
     @staticmethod
-    def get_city_contestation_plan_option(bot: EklipZBot) -> TilePlanInterface | None:
+    def _is_executable_city_contest_plan(bot: EklipZBot, plan: TilePlanInterface) -> bool:
+        """True when the plan's first move is still executable on the live board.
+
+        WCA plans are generated once per analyze() and can go stale between
+        analyzes on massive maps (the analyze itself is lag-throttled), so the
+        recorded first step must be re-validated against current tile state
+        before the plan may preempt the probe - a stale plan must lose to the
+        next executable candidate or to normal probing rather than submit a
+        dead move (6MUtL8Xax t421 continuation: the lag-throttled plan resubmitted
+        12,8->13,8 after the stack had already moved and the sim rejected it).
+        Tests/test_CityContestation.py::CityContestationTests.test_should_yield_probe_to_winning_all_in_city_contest
+        """
+        move = plan.get_first_move()
+        return (move is not None
+                and move.source.player == bot.general.player
+                and move.source.army > 1
+                and move.dest in move.source.movable
+                and not move.dest.isNotPathable)
+
+    @staticmethod
+    def get_city_contestation_plan_option(bot: EklipZBot, *, city_only: bool = False, negative_tiles: set[Tile] | None = None) -> TilePlanInterface | None:
+        """Best WCA-valued enemy-city contest plan, or None.
+
+        Tests/test_CityContestation.py::CityContestationTests.test_should_not_capture_cities_while_probe_hunting_in_losing_all_in:
+        city_only=True restricts candidates to real enemy cities (never the
+        general tile, never neutrals) with no required delay and skips the
+        legacy general all-in alternative - the winning-all-in probe priority
+        only yields to a city contest plan that can start now. negative_tiles
+        additionally rejects plans whose tileSet crosses those reserve tiles;
+        the target city itself may be flagged without disqualifying the plan.
+        city_only candidates must also pass _is_executable_city_contest_plan
+        so a stale WCA plan cannot win ranking and submit a dead first move
+        (test_should_yield_probe_to_winning_all_in_city_contest).
+        """
         if WinCondition.ContestEnemyCity not in bot.win_condition_analyzer.viable_win_conditions:
             return None
 
@@ -579,9 +644,14 @@ class BotCityOps:
             plan
             for tile, plan in bot.win_condition_analyzer.contestable_city_offense_plans.items()
             if tile in bot.win_condition_analyzer.contestable_cities and plan is not None
+            and (negative_tiles is None or plan.tileSet.isdisjoint(negative_tiles - {tile}))
+            and (not city_only
+                 or (tile.isCity and not tile.isGeneral and bot._map.is_tile_enemy(tile)
+                     and plan.requiredDelay == 0
+                     and BotCityOps._is_executable_city_contest_plan(bot, plan)))
         ]
         targetPlayerLocation = bot.win_condition_analyzer.target_player_location
-        if targetPlayerLocation is not None and targetPlayerLocation.isGeneral and targetPlayerLocation in bot.win_condition_analyzer.contestable_cities:
+        if not city_only and targetPlayerLocation is not None and targetPlayerLocation.isGeneral and targetPlayerLocation in bot.win_condition_analyzer.contestable_cities:
             allInPlan = bot.win_condition_analyzer.our_best_attack_plan
             if allInPlan is not None:
                 allInPlan.gather_target = targetPlayerLocation
@@ -646,6 +716,15 @@ class BotCityOps:
 
         planOption.econValue = max(0.0, float(cityValue) + pathCaptureValue)
         planOption.gather_target = targetCity
+
+    @staticmethod
+    def _neutral_city_gather_leaf_order(searchingPlayer: int, valueFunc: TreeMoveValueFunc) -> TreeMoveValueFunc:
+        """Keep our general producing while other leaves of the city gather can move."""
+        def value(tile: Tile, parent: tuple[bool, tuple | None] | None) -> tuple[bool, tuple | None]:
+            isOurGeneral = tile.isGeneral and tile.player == searchingPlayer
+            return not isOurGeneral, valueFunc(tile, parent[1] if parent is not None else None)
+
+        return value
 
     @staticmethod
     def should_proactively_take_cities(bot: EklipZBot):
@@ -1549,6 +1628,7 @@ class BotCityOps:
 
                 SearchUtils.breadth_first_foreach_dist_fast_no_default_skip(bot._map, targets, maxDepth=8, foreachFunc=foreach)
             move, gatherValue, gatherTurns, gatherNodes = None, None, None, None
+            gatherPriorityMatrix = BotCityOps.build_neutral_city_capture_gather_priority_matrix(bot)
             while True:
                 move, gatherValue, gatherTurns, gatherNodes = BotGatherOps.get_gather_to_target_tiles(
                     bot,
@@ -1560,6 +1640,7 @@ class BotCityOps:
                     useTrueValueGathered=True,
                     additionalIncrement=addlIncrementing,
                     skipTiles=toSkip,
+                    priorityMatrix=gatherPriorityMatrix,
                 )
                 logbook.info(
                     f"CITY_CAPTURE_ARMY_ACCOUNT skips={len(toSkip)} context=after_gather_call target={targetCity} "
@@ -1589,6 +1670,8 @@ class BotCityOps:
                 )
 
                 if targetCity.isNeutral:
+                    # Tests/test_CityGather.py::CityGatherTests.test_should_take_neutral_city_immediately_when_behind_on_cities:
+                    # Drop an inefficient feeder and its approach together when local army can capture.
                     prunedTurns, prunedValue, prunedGatherNodes = Gather.prune_mst_to_army_with_values(
                         gatherNodes,
                         targetGatherArmy,
@@ -1597,6 +1680,7 @@ class BotCityOps:
                         turn=bot._map.turn,
                         additionalIncrement=addlIncrementing,
                         preferPrune=preferPrune,
+                        allowBranchPrune=True,
                         viewInfo=bot.viewInfo if bot.info_render_gather_values else None)
                 else:
                     prunedTurns, prunedValue, prunedGatherNodes = Gather.prune_mst_to_max_army_per_turn_with_values(
@@ -1644,28 +1728,6 @@ class BotCityOps:
                         BotCityOps._apply_city_capture_plan_value(bot, sameLengthKillPath, targetCity)
                         return sameLengthKillPath, None, sameLengthKillPath
 
-                move = BotGatherOps.get_tree_move_default(bot, prunedGatherNodes, pop=False)
-                path = None
-                bot.gatherNodes = prunedGatherNodes
-                if move and move.dest == targetCity:
-                    moveList = []
-                    prunedNodes = GatherTreeNode.clone_nodes(prunedGatherNodes)
-
-                    _ = BotGatherOps.get_tree_move_default(bot, prunedNodes, pop=True)
-                    nextMove = move
-                    while nextMove is not None:
-                        moveList.append(nextMove)
-                        nextMove = BotGatherOps.get_tree_move_default(bot, prunedNodes, pop=True)
-                    if len(moveList) > 0:
-                        if cityGatherPath is not None:
-                            moveList.extend(cityGatherPath.convert_to_move_list())
-                        moveListPath = MoveListPath(moveList)
-                        path = moveListPath
-                        bot.curPath = path
-
-                bot.info(
-                    f"GC {str(targetCity)} {move} t{prunedTurns}/{gatherTurns}/{gatherDist}  prun{prunedValue + armyAlreadyPrepped}/pre{gatherValue + armyAlreadyPrepped}/req{targetGatherArmy + armyAlreadyPrepped} -proact {BotCityOps.should_proactively_take_cities(bot, )}")
-                bot.viewInfo.evaluatedGrid[targetCity.x][targetCity.y] = 300
                 captures = {targetCity}
                 for target in targets:
                     if not bot._map.is_player_on_team_with(target.player, bot.general.player):
@@ -1679,6 +1741,38 @@ class BotCityOps:
                     captures=captures,
                     cloneNodes=True,
                 )
+                # Tests/test_CityGather.py::CityGatherTests.test_should_take_neutral_city_immediately_when_behind_on_cities:
+                # Use the same order for the preview and the submitted plan. A ready partial hit
+                # can go before the general, which keeps producing until its branch has to move.
+                if targetCity.isNeutral:
+                    planOption.value_func = BotCityOps._neutral_city_gather_leaf_order(bot.general.player, planOption.value_func)
+                    move = BotGatherOps.get_tree_move_default(bot, planOption.root_nodes, valueFunc=planOption.value_func)
+                else:
+                    move = BotGatherOps.get_tree_move_default(bot, prunedGatherNodes, pop=False)
+                path = None
+                bot.gatherNodes = prunedGatherNodes
+                if move and move.dest == targetCity:
+                    if targetCity.isNeutral:
+                        moveList = planOption.get_move_list().copy()
+                    else:
+                        moveList = []
+                        prunedNodes = GatherTreeNode.clone_nodes(prunedGatherNodes)
+
+                        _ = BotGatherOps.get_tree_move_default(bot, prunedNodes, pop=True)
+                        nextMove = move
+                        while nextMove is not None:
+                            moveList.append(nextMove)
+                            nextMove = BotGatherOps.get_tree_move_default(bot, prunedNodes, pop=True)
+                    if len(moveList) > 0:
+                        if cityGatherPath is not None:
+                            moveList.extend(cityGatherPath.convert_to_move_list())
+                        moveListPath = MoveListPath(moveList)
+                        path = moveListPath
+                        bot.curPath = path
+
+                bot.info(
+                    f"GC {str(targetCity)} {move} t{prunedTurns}/{gatherTurns}/{gatherDist}  prun{prunedValue + armyAlreadyPrepped}/pre{gatherValue + armyAlreadyPrepped}/req{targetGatherArmy + armyAlreadyPrepped} -proact {BotCityOps.should_proactively_take_cities(bot, )}")
+                bot.viewInfo.evaluatedGrid[targetCity.x][targetCity.y] = 300
                 BotCityOps._apply_city_capture_plan_value(bot, planOption, targetCity)
                 return path, move, planOption
 
@@ -1815,7 +1909,16 @@ class BotCityOps:
         if targetCity is not None:
             cityCost = targetCity.army + 1
 
-        if bot.player.standingArmy - 15 < cityCost and not bot._map.is_walled_city_game:
+        # Tests/test_FlowExpansion.py::FlowExpansionTests.test_should_spend_general_army_on_round_expansion:
+        # the reserve scales with intergeneral distance - a distant enemy cannot punish the
+        # post-capture army dip before regen covers it, so a flat 15 vetoed correct captures
+        # (t129: 62 - 15 = 47 < 49 cityCost blocked the 1,4 capture with the enemy 21 hops out).
+        # Never drops below 5: even a remote enemy walk-in must meet some garrison.
+        armyReserve = max(5, 30 - bot.board_analysis.inter_general_distance)
+        if bot.player.standingArmy - armyReserve < cityCost and not bot._map.is_walled_city_game:
+            bot.viewInfo.add_stats_line(
+                f'BYPASS neut city {targetCity.x},{targetCity.y} unaffordable: standingArmy {bot.player.standingArmy} - reserve {armyReserve} < cityCost {cityCost}' if targetCity is not None
+                else f'BYPASS neut cities unaffordable: standingArmy {bot.player.standingArmy} - reserve {armyReserve} < cityCost {cityCost}')
             return False
 
         if bot.targetPlayer != -1:
@@ -1971,14 +2074,15 @@ class BotCityOps:
                 # 'can we hold the city post-capture' - the spend converts into its garrison
                 # (already credited via cityDefVal), so the bare-risk gate stays correct there.
                 chargedGateApplies = defTile is bot.general or (targetCity is not None and defTile is not targetCity)
+                cityBypassPrefix = f'BYPASS neut city {targetCity.x},{targetCity.y}' if targetCity is not None else 'BYPASS neut cities'
                 if chargedGateApplies and requiredDefenseArmy > defValue + armyBonusDefense + hackToEnsureCity and risk > 5:
                     bot.is_blocking_neutral_city_captures = True
-                    bot.viewInfo.add_stats_line(f'bypassing neut cities, danger {risk} in {threatTurns} + cityCost {cityCost} -> required {requiredDefenseArmy} > {defValue + armyBonusDefense} ({defValue} + armyBonus {armyBonusDefense}, cityDefVal {cityDefVal}) and risk > 5 (defTurns {defTurns}, cycleLeft {cycleLeft}, distPenalty {distPenalty}, enDistPenalty {enDistPenalty}, rtOffs {roundTimingOffset})')
+                    bot.viewInfo.add_stats_line(f'{cityBypassPrefix} danger {risk} in {threatTurns}t + cityCost {cityCost} -> required {requiredDefenseArmy} > {defValue + armyBonusDefense} ({defValue} + armyBonus {armyBonusDefense}, cityDefVal {cityDefVal}) and risk > 5 (defTurns {defTurns}, cycleLeft {cycleLeft}, distPenalty {distPenalty}, enDistPenalty {enDistPenalty}, rtOffs {roundTimingOffset})')
                     return False
 
                 if risk > defAfterCity + hackToEnsureCity and risk > 5:
                     bot.is_blocking_neutral_city_captures = True
-                    bot.viewInfo.add_stats_line(f'bypassing neut cities, danger {risk} in {threatTurns} > {defAfterCity} ({defValue} + cityDefVal {cityDefVal}) and risk > 5, armyBonusDef {armyBonusDefense} (defTurns {defTurns}, cycleLeft {cycleLeft}, distPenalty {distPenalty}, enDistPenalty {enDistPenalty}, rtOffs {roundTimingOffset})')
+                    bot.viewInfo.add_stats_line(f'{cityBypassPrefix} danger {risk} in {threatTurns}t > {defAfterCity} ({defValue} + cityDefVal {cityDefVal}) and risk > 5, armyBonusDef {armyBonusDefense} (defTurns {defTurns}, cycleLeft {cycleLeft}, distPenalty {distPenalty}, enDistPenalty {enDistPenalty}, rtOffs {roundTimingOffset})')
                     return False
 
                 if bot.is_blocking_neutral_city_captures:

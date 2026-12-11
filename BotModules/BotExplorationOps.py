@@ -491,12 +491,19 @@ class BotExplorationOps:
         if not allInAndKnowsGenPosition and stillHaveSomethingToSearchFor and not bot.defend_economy:
             undiscNeg = defenseCriticalTileSet.copy()
 
+            # Tests/test_CityContestation.py::CityContestationTests.test_should_not_capture_cities_while_probe_hunting_in_losing_all_in:
+            # a losing all-in never reopens city planning even when the army
+            # count still shows advantage (both flags can be set at once) -
+            # the probe keeps hunting instead of quick-killing a city.
             if (
-                    bot.all_in_city_behind
-                    or (
-                    bot.is_all_in_army_advantage
-                    and bot.opponent_tracker.winning_on_economy(byRatio=0.8, cityValue=50)
-            )
+                    not bot.is_all_in_losing
+                    and (
+                        bot.all_in_city_behind
+                        or (
+                            bot.is_all_in_army_advantage
+                            and bot.opponent_tracker.winning_on_economy(byRatio=0.8, cityValue=50)
+                        )
+                    )
             ):
                 path = BM.BotCityOps.BotCityOps.get_quick_kill_on_enemy_cities(bot, defenseCriticalTileSet)
                 if path is not None:

@@ -451,6 +451,7 @@ def prune_mst_to_army_with_values(
         pruneLargeTilesFirst: bool = False,
     additionalIncrementDelayTurns: int = 0,
     skipCityIncrementTiles: typing.Set[Tile] | None = None,
+    allowBranchPrune: bool = False,
 ) -> typing.Tuple[int, int, typing.List[GatherTreeNode]]:
     """
     Prunes bad nodes from an MST. Does NOT prune empty 'root' nodes (nodes where fromTile is none).
@@ -469,6 +470,7 @@ def prune_mst_to_army_with_values(
     @param pruneLargeTilesFirst: if True (emptyVal), then largest tiles will be pruned first allowing this prune to be used to maximize leaving tiles for offense if possible.
     @param additionalIncrementDelayTurns: turns before the additionalIncrement city/cities begin incrementing against the gather.
     @param skipCityIncrementTiles: city/general tiles whose normal increment must be ignored because ownership is expected to change before the gather completes.
+    @param allowBranchPrune: whether to consider dropping entire subtrees, not just leaves.
 
     @return: gatherTurns, gatherValue, rootNodes
     """
@@ -491,37 +493,16 @@ def prune_mst_to_army_with_values(
             if teams[n.tile.player] == [searchingPlayer]:
                 citySkipTiles.add(n.tile)
 
-    def cityCounterAddFunc(node: GatherTreeNode):
-        if (node.tile.isGeneral or node.tile.isCity) and not node.tile.isNeutral and node.tile not in citySkipTiles and node.tile not in skipCityIncrementTiles:
-            if teams[node.tile.player] == teams[searchingPlayer]:
-                cityCounter.add(1)
-                # each time we add one of these we must gather all the other cities in the tree first too so we lose that many increment turns + that
-                cityGatherDepthCounter.add(node.trunkDistance)
-                log_verbose(f'cityCounter adding {node.tile}, now {cityCounter.value}, cityGatherDepthCounter {cityGatherDepthCounter.value}')
-            else:
-                cityCounter.add(-1)
-                cityGatherDepthCounter.add(node.trunkDistance)
-                log_verbose(f'cityCounter adding neg {node.tile}, now {cityCounter.value}, cityGatherDepthCounter {cityGatherDepthCounter.value}')
+    def update_city_increment(node: GatherTreeNode, delta: int) -> None:
+        """Add or remove one node's contribution to the production estimate."""
+        tile = node.tile
+        if (tile.isGeneral or tile.isCity) and not tile.isNeutral and tile not in citySkipTiles and tile not in skipCityIncrementTiles:
+            direction = delta if teams[tile.player] == teams[searchingPlayer] else -delta
+            cityCounter.add(direction)
+            cityGatherDepthCounter.add(delta * node.trunkDistance)
 
-        for child in node.children:
-            cityCounterAddFunc(child)
-
-    for n in rootNodes:
-        cityCounterAddFunc(n)
-
-    def setCountersToPruneCitiesRecurse(node: GatherTreeNode):
-        for child in node.children:
-            setCountersToPruneCitiesRecurse(child)
-
-        if (node.tile.isCity or node.tile.isGeneral) and not node.tile.isNeutral and node.tile not in skipCityIncrementTiles:
-            if teams[node.tile.player] == teams[searchingPlayer]:
-                cityGatherDepthCounter.add(0 - node.trunkDistance)
-                cityCounter.add(-1)
-                log_verbose(f'cityCounter removing {node.tile}, now {cityCounter.value}, cityGatherDepthCounter {cityGatherDepthCounter.value}')
-            else:
-                cityGatherDepthCounter.add(node.trunkDistance)
-                cityCounter.add(1)
-                log_verbose(f'cityCounter removing neg {node.tile}, now {cityCounter.value}, cityGatherDepthCounter {cityGatherDepthCounter.value}')
+    for node in GatherTreeNode.iterate_tree_nodes(rootNodes):
+        update_city_increment(node, 1)
 
     if invalidMoveFunc is None:
         def invalid_move_func(node: GatherTreeNode):
@@ -557,20 +538,21 @@ def prune_mst_to_army_with_values(
     def untilFunc(node: GatherTreeNode, _, turnsLeft: int, curValue: int):
         turnsLeftIfPruned = turnsLeft - node.gatherTurns
 
-        # act as though we're pruning the city so we can calculate the gather value without it
-        setCountersToPruneCitiesRecurse(node)
-
+        # UnitTests/test_GatherArmyAccounting.py::GatherArmyAccountingTests.test_pruned_enemy_city_no_longer_charges_growth:
+        # This check is speculative; requeued or overridden candidates have not been removed.
+        for descendant in GatherTreeNode.iterate_tree_node(node):
+            update_city_increment(descendant, -1)
         cityIncrementAmount = getCurrentCityIncAmount(turnsLeftIfPruned)
+        for descendant in GatherTreeNode.iterate_tree_node(node):
+            update_city_increment(descendant, 1)
+
         armyLeftIfPruned = curValue - node.value + cityIncrementAmount
+        log_verbose(f'{node.tile}: value {node.value}, armyLeftIfPruned = {armyLeftIfPruned} (curValue {curValue}, cityIncrementAmount {cityIncrementAmount}, turnsLeftIfPruned {turnsLeftIfPruned})')
+        return armyLeftIfPruned < army
 
-        log_verbose(f'{node.tile}: value {node.value}, armyLeftIfPruned = {armyLeftIfPruned} (curValue {curValue}, cityIncrementAmount {cityIncrementAmount}, cityCounter {cityCounter.value}, turnsLeftIfPruned {turnsLeftIfPruned})')
-        if armyLeftIfPruned < army:
-            # not pruning here, put the city increments back
-            log_verbose(f'{node.tile} cant prune, calling cityCounterFunc() to add pruned back')
-            cityCounterAddFunc(node)
-            return True
-
-        return False
+    def on_pruned(node: GatherTreeNode, _turnsLeft: int, _value: int) -> None:
+        """Count only committed removals, including invalid leaves and branch descendants."""
+        update_city_increment(node, -1)
 
     def pruneLargeTilesFirstFunc(node: GatherTreeNode, curObj) -> typing.Tuple:
         trunkValuePerTurn = node.trunkValue / node.trunkDistance if node.trunkDistance > 0 else 0
@@ -598,7 +580,8 @@ def prune_mst_to_army_with_values(
         gatherTreeNodeLookupToPrune=gatherTreeNodeLookupToPrune,
         preferPrune=preferPrune,
         allowNegative=allowNegative,
-        pruneBranches=False  # if you turn this to true, test_should_not_miscount_gather_prune_at_neut_city will fail. Need to fix how mid-branch city prunes function apparently.
+        pruneBranches=allowBranchPrune,
+        pruneCallbackFunc=on_pruned,
     )
 
     finalIncValue = getCurrentCityIncAmount(prunedTurns)

@@ -24,6 +24,7 @@ from Behavior.ArmyInterceptionModels import (
     InterceptionOptionInfo,
     ThreatBlockInfo,
     ThreatValueInfo,
+    get_contiguous_target_recapture_capacity,
 )
 from Behavior.ArmyInterceptionPreselection import (
     PreselectionResult,
@@ -308,20 +309,6 @@ class V2NativeEvalContext:
     """team id of interception.threats[0].threatPlayer (econ target player)."""
     first_bmap_raw: list[int]
     """interception.threats[0].armyAnalysis.bMap.raw -> interceptPointDist."""
-    best_threat: ThreatObj
-    best_threat_team: int
-    best_threat_players: list[int]
-    """map.get_teammates(best_threat.threatPlayer) for _advance_enemy_physical_army."""
-    best_bmap_raw: list[int]
-    """best_enemy_threat.armyAnalysis.bMap.raw -> interceptDistFromTarget."""
-    best_tile_distances_lookup: dict[int, list[Tile]]
-    enemy_tiles: list[Tile]
-    """Best enemy threat path node tiles in forward order (index == node index)."""
-    enemy_prefix_army: list[int]
-    """enemy_prefix_army[k] = enPhysicalArmy after processing enemy node k."""
-    enemy_path_tile_set: set[Tile]
-    enemy_path_value: int
-    """int(best_enemy_threat.path.value), the backward-walk army seed."""
     target_is_city: bool
     sparse_bonus: float
     sparse_len_cutoff: float
@@ -346,6 +333,34 @@ class V2NativeEvalContext:
     """distance_mapper matrix to interception.threats[0].path.start.tile —
     V1's threatDistMap, used to index positions_by_turn for endpoint
     pop-order euclids."""
+    threat_eval_data: list['V2NativeThreatEvalData']
+    """Per-threat collision/damage inputs for every unique threat in
+    interception.threat_values, best threat first. The final evaluation
+    credits a candidate with the MAXIMUM blocked damage over the threats
+    it actually intercepts (the enemy picks one branch; blocking it
+    prevents at most that branch's damage), mirroring what the
+    preselection estimator already did — the old final eval only ever
+    priced best_threat, so threats fanning wider than the best branch
+    were systematically undervalued."""
+
+
+@dataclass(slots=True)
+class V2NativeThreatEvalData:
+    """Per-threat inputs to the collision sim and backward damage walk."""
+
+    threat: ThreatObj
+    threat_team: int
+    threat_players: list[int]
+    bmap_raw: list[int]
+    """threat.armyAnalysis.bMap.raw -> interceptDistFromTarget."""
+    tile_distances_lookup: dict[int, list[Tile]]
+    enemy_tiles: list[Tile]
+    """Threat path node tiles in forward order (index == node index)."""
+    enemy_prefix_army: list[int]
+    """enemy_prefix_army[k] = enPhysicalArmy after processing enemy node k."""
+    enemy_path_tile_set: set[Tile]
+    enemy_path_value: int
+    """int(threat.path.value), the backward-walk army seed."""
 
 
 @dataclass(slots=True)
@@ -1173,60 +1188,12 @@ class ArmyInterceptorV2:
                 frontier.append((next_index, new_dist))
         return dist_raw
 
-    def _threat_progress_gate_accepts(
-        self,
-        tile: Tile,
-        next_tile: Tile,
-        next_threat_dist: int,
-        cur_dist_tuple: tuple[float, float] | None,
-        positions_by_turn: list[tuple[float, float] | None],
-        num_positions: int,
-        grid: list[list[Tile]],
-        euclid_dist: Callable[[float, float, float, float], float],
-    ) -> bool:
-        """Return whether V1's euclid-progress escape allows this step.
-
-        This is the source/depth-independent half of the prioFunc
-        monotonicity gate: it depends only on the directed edge's two
-        tiles and their threat distances, so
-        build_friendly_multi_source_matrix caches the result per
-        directed edge for the duration of one call.
-        UnitTests/test_ArmyInterceptionV2Unit.py::
-        test_should_cache_directed_threat_gate_within_friendly_wave
-        covers the cache contract.
-        """
-        if cur_dist_tuple is None:
-            return False
-        next_dist_tuple = (
-            positions_by_turn[next_threat_dist]
-            if next_threat_dist < num_positions
-            else None)
-        if (
-            next_dist_tuple is None
-            or grid[round(cur_dist_tuple[1])][
-                round(cur_dist_tuple[0])].isObstacle
-        ):
-            return True
-        from_euclid_cur = euclid_dist(
-            cur_dist_tuple[0],
-            cur_dist_tuple[1],
-            tile.x,
-            tile.y)
-        to_last_euclid = euclid_dist(
-            next_dist_tuple[0],
-            next_dist_tuple[1],
-            next_tile.x,
-            next_tile.y)
-        return from_euclid_cur >= to_last_euclid + 0.5
-
     def build_friendly_multi_source_matrix(
         self,
         interception: ArmyInterception,
         threat_reach: ThreatReachMatrix,
         choke_search_depths: dict[Tile, int],
         positions_by_turn: list[tuple[float, float] | None],
-        *,
-        _cache_threat_gate: bool = True,
     ) -> FriendlyMultiSourceMatrix:
         """One parent-chained multi-source BFS from every source.
 
@@ -1270,21 +1237,13 @@ class ArmyInterceptorV2:
           budget matrix is only nonzero inside allowed_search_region,
           so the bound confines the wave to V1's funnel union for
           free.
-        - Every push carries V1's _get_intercept_paths prioFunc
-          monotonicity gate: a forward step may never increase
-          distance-to-threat, escaped only by V1's euclid-progress
-          check against the average enemy position. Without it the
-          wave emitted candidates (and therefore option rows) V1's
-          reverse per-choke search could never enumerate — e.g.
-          Tests/test_ArmyInterception.py::
-          test_should_not_loop_on_intercepting_army_and_then_blocking_threat_choke
-          and test_should_always_defend_general__can_split_from_this_position
-          regressed because V2 produced whole delay-variant option
-          families at chokes V1 never reached through.
-
-        _cache_threat_gate=False is a test-only seam that disables the
-        call-local directed-edge gate cache so UnitTests can compare
-        the cached wave against the uncached gate evaluation.
+        - The wave no longer carries V1's prioFunc monotonicity gate
+          (see the comment at the push site): distance-increasing steps
+          are admissible inside the budgeted region because the deadline
+          collapse they interacted with was worst-case-wrong and the
+          euclid escape was geometrically incoherent. Roundabout paths
+          are priced by depth/army at evaluation instead of hard-vetoed
+          here.
         """
         tiles_by_index = threat_reach.tiles_by_index
         tile_count = len(tiles_by_index)
@@ -1302,16 +1261,7 @@ class ArmyInterceptorV2:
         threat_dist_raw = game_map.distance_mapper.get_tile_dist_matrix(
             threat_tile).raw
         num_positions = len(positions_by_turn)
-        euclid_dist = game_map.euclidDist
         euclid_dist_exp = game_map.euclidDistExp
-        grid = game_map.grid
-        # Call-local cache for the source/depth-independent threat-gate
-        # acceptance of each directed tile edge (outer_index * tile_count +
-        # inner_index). It never persists across calls; UnitTests/
-        # test_ArmyInterceptionV2Unit.py::
-        # test_should_cache_directed_threat_gate_within_friendly_wave
-        # covers reuse, rejected-edge caching, and per-call refresh.
-        edge_gate_cache: dict[int, bool] = {}
         # Per-tile bitmask of the sources that have a KEPT state on it —
         # the wave's per-source visited set (V1 pops each tile at most
         # once per search; a source's chain here likewise claims each
@@ -1379,19 +1329,12 @@ class ArmyInterceptorV2:
                 else:
                     next_net = state.net_army - tile.army - 1
                     next_cap = state.cap_points + 2
-                cur_threat_dist = threat_dist_raw[tile_index]
-                cur_dist_tuple: tuple[float, float] | None = None
-                cur_dist_tuple_computed = False
                 for next_tile in tile.movable:
                     if next_tile.isObstacle or (
                         next_tile.isCity and next_tile.isNeutral
                     ):
                         continue
                     next_index = next_tile.tile_index
-                    # Budget/depth and the per-source claim are cheaper than
-                    # the threat-distance gate and are local to this push, so
-                    # they run before it. The gate itself is source/depth
-                    # independent and cached per directed edge for this call.
                     if (
                         next_depth > choke_budget[next_index]
                         or next_depth > max_depth
@@ -1402,61 +1345,26 @@ class ArmyInterceptorV2:
                         & source_bit
                     ):
                         continue
-                    # V1's prioFunc monotonicity gate (reverse search
-                    # expands choke-outward; there nextTile is the outer
-                    # tile and toTile the inner). In this forward wave
-                    # cur is the outer tile and next the inner, so V1's
-                    # toTileDistToThreat > nextTileDistToThreat becomes
-                    # next_threat_dist > cur_threat_dist: a forward step
-                    # may not increase distance-to-threat unless the
-                    # euclid-progress escape passes. See
-                    # evaluate_v1_search_paths_native for the same gate
-                    # in V1's own direction.
-                    next_threat_dist = threat_dist_raw[next_index]
-                    # Cheap distance check first: most neighbors do not
-                    # increase distance-to-threat, so the position-tuple
-                    # indexing and euclid probe below only run for the
-                    # minority of dist-increasing steps.
-                    if next_threat_dist > cur_threat_dist:
-                        gate_accepted: bool | None = None
-                        edge_key = -1
-                        if _cache_threat_gate:
-                            edge_key = (
-                                tile_index * tile_count + next_index)
-                            gate_accepted = edge_gate_cache.get(edge_key)
-                        if gate_accepted is None:
-                            if not cur_dist_tuple_computed:
-                                cur_dist_tuple = (
-                                    positions_by_turn[
-                                        cur_threat_dist - 1]
-                                    if 0 < cur_threat_dist <= num_positions
-                                    else None)
-                                cur_dist_tuple_computed = True
-                            gate_accepted = (
-                                self._threat_progress_gate_accepts(
-                                    tile,
-                                    next_tile,
-                                    next_threat_dist,
-                                    cur_dist_tuple,
-                                    positions_by_turn,
-                                    num_positions,
-                                    grid,
-                                    euclid_dist))
-                            if _cache_threat_gate:
-                                edge_gate_cache[edge_key] = gate_accepted
-                        if (
-                            tile.x in (4, 5, 6)
-                            and 1 <= tile.y <= 8
-                            and next_tile.x in (4, 5, 6)
-                            and 1 <= next_tile.y <= 8
-                        ):
-                            logbook.error(
-                                f'INTV2GATE {tile}->{next_tile} '
-                                f'td{cur_threat_dist}->{next_threat_dist} '
-                                f'curT={cur_dist_tuple} '
-                                f'acc={gate_accepted}')
-                        if not gate_accepted:
-                            continue
+                    # Tests/test_ArmyInterception.py::ArmyInterceptionTests.test_should_intercept_enemy_24_instead_of_moving_down_away
+                    # (live Nlre3Gi9F t72): V1's prioFunc monotonicity gate previously rejected
+                    # forward steps that increase distance-to-threat unless an incoherent
+                    # euclid-progress escape passed - it compared each side of the edge against
+                    # DIFFERENT depth-indexed average positions with an off-by-one indexing
+                    # asymmetry, and auto-accepted whenever the rounded average landed on an
+                    # obstacle, which is exactly where divergent-branch fans average out (at t72
+                    # the fan around the 14,11 mountain averaged into the 12,12 mountain, so the
+                    # backwards step 14,12->14,13 was accepted while the engaged sideways step
+                    # 13,12->13,13 was rejected - the backwards variant of the down-route was the
+                    # only one that could exist). Distance-increasing steps are sometimes the
+                    # only way around obstacles, and roundabout paths are already priced honestly
+                    # downstream: they arrive deeper with equal-or-less army and lose candidate
+                    # competition on timing and army-at-arrival. The wave is still bounded by the
+                    # choke budget frontier, max depth, the per-source claim bits, and the
+                    # funnel-union allowed search region, so the gate's removal cannot fan out
+                    # beyond the same region V1 searched - it only stops hard-eliminating engaged
+                    # paths inside that region. Proximity to the depth-indexed average threat
+                    # positions orders candidates at evaluation time instead of hard-vetoing
+                    # edges here.
                     new_state = V2WaveState(
                         tile_index=next_index,
                         depth=next_depth,
@@ -1927,23 +1835,30 @@ class ArmyInterceptorV2:
                 and enemy_army < 0
                 and enemy_length > intercept_distance
             ):
+                tile = enemy_node.tile
+                tile_army = tile.army
+                # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_capture_en_tiles_and_or_all_in_enemy_gen_position:
+                # threat.path.value already includes owned city/general production, so the
+                # backward walk must undo production-effective army rather than visible army.
+                if (tile.isCity or tile.isGeneral) and tile.player != -1 and enemy_length > 0:
+                    tile_army += ((self.v1.map.turn + enemy_length - 1) // 2) - (self.v1.map.turn // 2)
                 if self.v1.map.is_tile_on_team_with(
-                    enemy_node.tile,
+                    tile,
                     threat.threatPlayer):
-                    enemy_army -= enemy_node.tile.army
+                    enemy_army -= tile_army
                 else:
-                    enemy_army += enemy_node.tile.army
+                    enemy_army += tile_army
                 enemy_army += 1
                 enemy_node = enemy_node.prev
                 enemy_length -= 1
 
             enemy_army -= friendly_army
             blocked_damage = 0.0
-            main_damage_complete = False
-            turns_left = turns_left_in_cycle
+            # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_capture_en_tiles_and_or_all_in_enemy_gen_position:
+            # walking backward visits post-round-end tail captures first, so round-end credit
+            # must be gated by the forward path index instead of counting down from the tail.
             while enemy_node is not None:
-                if turns_left <= 0:
-                    main_damage_complete = True
+                main_damage_complete = enemy_length > turns_left_in_cycle
                 if (
                     enemy_army > 0
                     or enemy_length <= intercept_distance
@@ -1951,12 +1866,15 @@ class ArmyInterceptorV2:
                     break
 
                 tile = enemy_node.tile
+                tile_army = tile.army
+                if (tile.isCity or tile.isGeneral) and tile.player != -1 and enemy_length > 0:
+                    tile_army += ((self.v1.map.turn + enemy_length - 1) // 2) - (self.v1.map.turn // 2)
                 if self.v1.map.is_tile_on_team_with(
                     tile,
                     threat.threatPlayer):
-                    enemy_army -= tile.army
+                    enemy_army -= tile_army
                 else:
-                    enemy_army += tile.army
+                    enemy_army += tile_army
                     if self.v1.map.is_tile_friendly(tile):
                         if tile.isGeneral and enemy_army < 0:
                             blocked_damage += GENERAL_CAP_VALUE
@@ -1977,7 +1895,6 @@ class ArmyInterceptorV2:
                 enemy_army += 1
                 enemy_node = enemy_node.prev
                 enemy_length -= 1
-                turns_left -= 1
 
             self.damage_estimate_cache[cache_key] = blocked_damage
             max_blocked_damage = max(max_blocked_damage, blocked_damage)
@@ -2789,9 +2706,10 @@ class ArmyInterceptorV2:
                 else:
                     running = source_bounds[depth]
         enemy_min = 0
-        for value in context.enemy_prefix_army:
-            if value < enemy_min:
-                enemy_min = value
+        for threat_data in context.threat_eval_data:
+            for value in threat_data.enemy_prefix_army:
+                if value < enemy_min:
+                    enemy_min = value
         first_threat_player_count = sum(
             1
             for team_id in context.team_ids
@@ -3216,24 +3134,42 @@ class ArmyInterceptorV2:
     ) -> V2NativeEvalContext:
         """Precompute every V1-eval input that is constant per plan call."""
         game_map = self.v1.map
-        best_threat_info = interception.best_enemy_threat
-        best_threat = best_threat_info.threat
-        best_threat_players = game_map.get_teammates(
-            best_threat.threatPlayer)
-        enemy_tiles = [node.tile for node in best_threat.path]
-        # enemy physical-army prefix: index k mirrors enPhysicalArmy after V1's
-        # main loop advances at enemy path node index k, so any post-loop enemy
-        # walk can be resumed by index instead of re-walking PathMove links.
-        enemy_prefix_army = [0] * len(enemy_tiles)
-        accumulated = 0
-        for index, tile in enumerate(enemy_tiles):
-            if tile.player in best_threat_players:
-                accumulated += tile.army - 1
-            else:
-                accumulated -= tile.army + 1
-            enemy_prefix_army[index] = accumulated
+        best_threat = interception.best_enemy_threat.threat
         first_threat = interception.threats[0]
         team_ids = game_map.team_ids_by_player_index
+
+        threat_eval_data: list[V2NativeThreatEvalData] = []
+        seen_threat_ids: set[int] = set()
+        ordered_threats: list[ThreatObj] = [best_threat]
+        for threat_value_info in interception.threat_values:
+            if threat_value_info.threat is not best_threat:
+                ordered_threats.append(threat_value_info.threat)
+        for threat in ordered_threats:
+            if id(threat) in seen_threat_ids:
+                continue
+            seen_threat_ids.add(id(threat))
+            threat_players = game_map.get_teammates(threat.threatPlayer)
+            threat_tiles = [node.tile for node in threat.path]
+            threat_prefix_army = [0] * len(threat_tiles)
+            threat_accumulated = 0
+            for index, tile in enumerate(threat_tiles):
+                if tile.player in threat_players:
+                    threat_accumulated += tile.army - 1
+                else:
+                    threat_accumulated -= tile.army + 1
+                threat_prefix_army[index] = threat_accumulated
+            threat_eval_data.append(V2NativeThreatEvalData(
+                threat=threat,
+                threat_team=team_ids[threat.threatPlayer],
+                threat_players=threat_players,
+                bmap_raw=threat.armyAnalysis.bMap.raw,
+                tile_distances_lookup=threat.armyAnalysis.tileDistancesLookup,
+                enemy_tiles=threat_tiles,
+                enemy_prefix_army=threat_prefix_army,
+                enemy_path_tile_set=threat.path.tileSet,
+                enemy_path_value=int(threat.path.value),
+            ))
+
         return V2NativeEvalContext(
             interception=interception,
             tiles_by_index=threat_reach.tiles_by_index,
@@ -3244,16 +3180,6 @@ class ArmyInterceptorV2:
             friendly_team=game_map.friendly_team,
             first_threat_team=team_ids[first_threat.threatPlayer],
             first_bmap_raw=first_threat.armyAnalysis.bMap.raw,
-            best_threat=best_threat,
-            best_threat_team=team_ids[best_threat.threatPlayer],
-            best_threat_players=best_threat_players,
-            best_bmap_raw=best_threat.armyAnalysis.bMap.raw,
-            best_tile_distances_lookup=(
-                best_threat.armyAnalysis.tileDistancesLookup),
-            enemy_tiles=enemy_tiles,
-            enemy_prefix_army=enemy_prefix_army,
-            enemy_path_tile_set=best_threat.path.tileSet,
-            enemy_path_value=int(best_threat.path.value),
             target_is_city=interception.target_tile.isCity,
             sparse_bonus=interception.sparse_recapture_bonus,
             sparse_len_cutoff=len(average_enemy_position_by_turn) / 2,
@@ -3273,6 +3199,7 @@ class ArmyInterceptorV2:
             threat_dist_raw=(
                 game_map.distance_mapper.get_tile_dist_matrix(
                     interception.threats[0].path.start.tile).raw),
+            threat_eval_data=threat_eval_data,
         )
 
     def _evaluate_candidate_native(
@@ -3348,8 +3275,40 @@ class ArmyInterceptorV2:
                 evaluation_continued=True,
                 skip_reason='debug_bypass_bad_interception')
 
-        collision = self._native_collision_sim(context, tiles)
-        if collision.best_case_intercept_turn == 1000:
+        # Max-over-intercepted-threats valuation: the threats are mutually
+        # exclusive hypotheses of what the SAME enemy army will do, so
+        # blocking it prevents at most one branch's damage - the enemy gets
+        # to pick the most damaging branch. A candidate only earns credit
+        # for threats its path actually collides with; branches walking the
+        # other way cannot be claimed no matter how much damage they do.
+        collision: V2NativeCollisionResult | None = None
+        blocked_damage = -1.0
+        enemy_army_left = 0
+        enemy_army_collided = 0
+        any_intercept = False
+        for threat_data in context.threat_eval_data:
+            threat_collision = self._native_collision_sim(
+                context, threat_data, tiles)
+            if threat_collision.best_case_intercept_turn == 1000:
+                continue
+            any_intercept = True
+            if probe_only:
+                break
+            threat_damage, threat_army_left, threat_army_collided = (
+                self._native_blocked_damage(
+                    context,
+                    threat_data,
+                    threat_collision.enemy_intercept_index,
+                    threat_collision.enemy_physical_army_at_intercept,
+                    threat_collision.friendly_army_at_intercept,
+                    threat_data.bmap_raw[tail_tile.tile_index]))
+            if threat_damage > blocked_damage:
+                blocked_damage = threat_damage
+                collision = threat_collision
+                enemy_army_left = threat_army_left
+                enemy_army_collided = threat_army_collided
+
+        if not any_intercept:
             return V2NativeCandidateEval(
                 candidate=candidate,
                 tile_indices=tile_indices,
@@ -3365,14 +3324,6 @@ class ArmyInterceptorV2:
                 entries=[],
                 evaluation_continued=True,
                 skip_reason='probe_continued')
-
-        blocked_damage, enemy_army_left, enemy_army_collided = (
-            self._native_blocked_damage(
-                context,
-                collision.enemy_intercept_index,
-                collision.enemy_physical_army_at_intercept,
-                collision.friendly_army_at_intercept,
-                context.best_bmap_raw[tail_tile.tile_index]))
 
         if context.other_blocking is not None:
             # Port of V1's otherThreatsBlockingTiles walk: any mid-path node
@@ -3613,6 +3564,7 @@ class ArmyInterceptorV2:
     def _native_collision_sim(
         self,
         context: V2NativeEvalContext,
+        threat_data: V2NativeThreatEvalData,
         tiles: list[Tile],
     ) -> V2NativeCollisionResult:
         """Port of V1's _get_result_of_executing_paths_to_intercept_point.
@@ -3630,12 +3582,12 @@ class ArmyInterceptorV2:
         and UnitTests/test_ArmyInterceptionV2Unit.py
         test_should_collect_city_army_after_round_end_before_general_intercept.
         """
-        enemy_tiles = context.enemy_tiles
-        enemy_prefix = context.enemy_prefix_army
+        enemy_tiles = threat_data.enemy_tiles
+        enemy_prefix = threat_data.enemy_prefix_army
         enemy_last_index = len(enemy_tiles) - 1
         path_last_index = len(tiles) - 1
         turns_left_in_cycle = context.turns_left_in_cycle
-        tile_distances_lookup = context.best_tile_distances_lookup
+        tile_distances_lookup = threat_data.tile_distances_lookup
 
         # friendly accumulated army prefix, matching V1's
         # _advance_friendly_intercept_army: friendly -> +army-1 else -army-1.
@@ -3649,12 +3601,12 @@ class ArmyInterceptorV2:
         # test_should_collect_city_army_after_round_end_before_general_intercept: lethal-general collision
         # physics must keep simulating past the economic cycle end so en-route city armies are collected;
         # only this local horizon extends -- context.turns_left_in_cycle and the econ budget are unchanged.
-        if (context.best_threat.threatType == ThreatType.Kill
-                and context.best_threat.threatValue > 0
-                and context.best_threat.path.tail.tile.isGeneral
-                and team_ids[context.best_threat.path.tail.tile.player] == friendly_team):
+        if (threat_data.threat.threatType == ThreatType.Kill
+                and threat_data.threat.threatValue > 0
+                and threat_data.threat.path.tail.tile.isGeneral
+                and team_ids[threat_data.threat.path.tail.tile.player] == friendly_team):
             turns_left_in_cycle = max(
-                turns_left_in_cycle, context.best_threat.turns + 1)
+                turns_left_in_cycle, threat_data.threat.turns + 1)
         friendly_prefix = [0] * len(tiles)
         accumulated = 0
         for index, tile in enumerate(tiles):
@@ -3775,9 +3727,9 @@ class ArmyInterceptorV2:
 
                 if (
                     not found_at_dist
-                    and tile in context.enemy_path_tile_set
+                    and tile in threat_data.enemy_path_tile_set
                 ):
-                    threat_dist = context.best_bmap_raw[tile.tile_index]
+                    threat_dist = threat_data.bmap_raw[tile.tile_index]
                     if threat_dist > 0:
                         best_case = min(best_case, threat_dist)
 
@@ -3896,7 +3848,7 @@ class ArmyInterceptorV2:
         # running enPhysicalArmy: scenario 1 can reset enemy_physical to a
         # pre-tile value while enemy_index keeps the synchronized position,
         # so prefix indexing would incorrectly re-add skipped enemy nodes.
-        threat_players = context.best_threat_players
+        threat_players = threat_data.threat_players
         turns_used = turns_left_in_cycle - turns_left
         while turns_used < worst_case and enemy_index <= enemy_last_index:
             turns_used += 1
@@ -3926,6 +3878,7 @@ class ArmyInterceptorV2:
     def _native_blocked_damage(
         self,
         context: V2NativeEvalContext,
+        threat_data: V2NativeThreatEvalData,
         enemy_intercept_index: int,
         enemy_physical_at_intercept: int,
         friendly_army_at_intercept: int,
@@ -3936,40 +3889,49 @@ class ArmyInterceptorV2:
         Returns (econValueBlocked, enemyArmyLeftAtIntercept,
         enemyArmyCollidedWithAtIntercept).
         """
-        enemy_tiles = context.enemy_tiles
-        enemy_team = context.best_threat_team
+        enemy_tiles = threat_data.enemy_tiles
+        enemy_team = threat_data.threat_team
         friendly_team = context.friendly_team
         team_ids = context.team_ids
         turns_left_in_cycle = context.turns_left_in_cycle
-        en_army = context.enemy_path_value
+        en_army = threat_data.enemy_path_value
         en_len = len(enemy_tiles) - 1
 
         # Skip backwards until the threat is actually capturing tiles.
         while en_len >= 0 and en_army < 0 and en_len > intercept_dist_from_target:
             tile = enemy_tiles[en_len]
+            tile_army = tile.army
+            # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_capture_en_tiles_and_or_all_in_enemy_gen_position:
+            # threat.path.value already includes owned city/general production, so the
+            # backward walk must undo production-effective army rather than visible army.
+            if (tile.isCity or tile.isGeneral) and tile.player != -1 and en_len > 0:
+                tile_army += ((context.map_turn + en_len - 1) // 2) - (context.map_turn // 2)
             if team_ids[tile.player] == enemy_team:
-                en_army -= tile.army
+                en_army -= tile_army
             else:
-                en_army += tile.army
+                en_army += tile_army
             en_army += 1
             en_len -= 1
 
         en_army -= friendly_army_at_intercept
         blocked_damage = 0.0
-        main_damage_complete = False
-        turns_left = turns_left_in_cycle
+        # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_capture_en_tiles_and_or_all_in_enemy_gen_position:
+        # walking backward visits post-round-end tail captures first, so round-end credit
+        # must be gated by the forward path index instead of counting down from the tail.
         while en_len >= 0:
-            if turns_left <= 0:
-                main_damage_complete = True
+            main_damage_complete = en_len > turns_left_in_cycle
             if en_army > 0:
                 break
             if en_len <= intercept_dist_from_target:
                 break
             tile = enemy_tiles[en_len]
+            tile_army = tile.army
+            if (tile.isCity or tile.isGeneral) and tile.player != -1 and en_len > 0:
+                tile_army += ((context.map_turn + en_len - 1) // 2) - (context.map_turn // 2)
             if team_ids[tile.player] == enemy_team:
-                en_army -= tile.army
+                en_army -= tile_army
             else:
-                en_army += tile.army
+                en_army += tile_army
                 if team_ids[tile.player] == friendly_team:
                     if tile.isGeneral and en_army < 0:
                         blocked_damage += GENERAL_CAP_VALUE
@@ -3988,7 +3950,6 @@ class ArmyInterceptorV2:
                         blocked_damage += OTHER_PARTY_CAP_VALUE
             en_army += 1
             en_len -= 1
-            turns_left -= 1
 
         enemy_army_left = (
             enemy_physical_at_intercept - friendly_army_at_intercept)
@@ -4078,7 +4039,13 @@ class ArmyInterceptorV2:
             if include_recapture_start_dist >= 0:
                 left -= include_recapture_start_dist
                 cur_turn += include_recapture_start_dist
-                recaps = max(0, min(left, army_left // 2))
+                army_limited_recaps = max(0, min(left, army_left // 2))
+                contiguous_recap_cap = get_contiguous_target_recapture_capacity(
+                    self.v1.map,
+                    tiles,
+                    context.threats[0].threatPlayer,
+                    army_limited_recaps)
+                recaps = min(army_limited_recaps, contiguous_recap_cap)
                 cur_turn += recaps
 
         turns_used_with_recap = cur_turn - map_turn

@@ -1,4 +1,5 @@
 import pathlib
+import sys
 
 import logbook
 import logbook.handlers
@@ -64,11 +65,13 @@ def set_up_logger(logLevel: int, mainProcess: bool = False, queue = None):
     if queue is not None:
         LOGGING_QUEUE = queue
     elif LOGGING_QUEUE is None:
-        import multiprocessing
-        LOGGING_QUEUE = multiprocessing.Queue(-1)
+        # UnitTests/test_ViewerHostFailFast.py::ViewerHostShutdownTests.test_standalone_viewer_exits_with_no_log_subscriber:
+        # Discard standalone viewer logs without creating an unread queue that blocks process exit.
+        logbook.NullHandler().push_application()
+        LOGGING_SET_UP = True
+        return
 
     if mainProcess:
-        import sys
         from logbook import StreamHandler
         my_handler = StreamHandler(sys.stderr, logLevel)
         my_handler.formatter = _CompactFormatter(logbook.handlers.DEFAULT_FORMAT_STRING)  # format_string unused but required by ctor

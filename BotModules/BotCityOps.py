@@ -27,7 +27,7 @@ from Gather import GatherTreeNode, GatherCapturePlan
 from Interfaces.TilePlanInterface import PathMove
 from MapMatrix import MapMatrixInterface
 from Path import Path, MoveListPath
-from Strategy.CityContestationSafety import get_predicted_city_army_reserve, get_safe_predicted_city_approaches
+from Strategy.CityContestationSafety import get_predicted_city_army_reserve, get_safe_predicted_city_approaches, is_undiscovered_predicted_city
 from Strategy.WinConditionAnalyzer import WinCondition
 from StrategyModels import ExpansionPotential
 from ViewInfo import TargetStyle, PathColorer
@@ -58,12 +58,17 @@ class BotCityOps:
         )
 
     @staticmethod
-    def build_neutral_city_capture_gather_priority_matrix(bot: EklipZBot) -> MapMatrixInterface[float]:
+    def build_neutral_city_capture_gather_priority_matrix(
+            bot: EklipZBot,
+            committedCityCapturePlanTiles: typing.Set[Tile] | None = None,
+    ) -> MapMatrixInterface[float]:
         """
         Build the gather-priority matrix for a neutral-city capture, penalizing friendly tiles
         increasingly as they approach the enemy general.
 
         @param bot: Bot whose intergeneral distance maps and default gather tiebreaks are used.
+        @param committedCityCapturePlanTiles: Previous-turn city commitment to bias for consistency.
+            Defaults to the live commitment set for callers that have not reset it for rebuilding.
         @return: Default gather tiebreak matrix plus city-capture-specific forwardness penalties.
         """
         matrix = BotGatherOps.get_gather_tiebreak_matrix(bot)
@@ -74,19 +79,74 @@ class BotCityOps:
 
         # Tests/test_CityGather.py::CityGatherTests.test_should_take_neutral_city_immediately_when_behind_on_cities:
         # forward tiles such as 7,12/8,12/9,12/9,11 are attack/expansion assets, not safe fuel for a
-        # backwards neutral-city gather. Start the penalty at zero on our general's enemy-distance contour
-        # and scale linearly toward the enemy general: 0.5 at 3/4 of the intergeneral distance, 1.0 at
-        # half, and 2.0 at the enemy general.
+        # backwards neutral-city gather. The penalty starts at zero outside the contested band and
+        # scales linearly toward enemy territory, proportionally to the movable army being redirected.
         enemyDistances = intergeneral.bMap.raw
+        # Tests/test_CityGather.py::CityGatherTests.test_should_capture_neutral_city_immediately_when_important_and_use_correct_tiles:
+        # penalize gather fuel by proximity to enemy TERRITORY, not by enemy-general distance:
+        # enemy-general distance cannot separate flank-creep tiles from backwards fuel (both sit
+        # at similar bMap distances), while territory distance separates them cleanly (flank tiles
+        # at 2-8, backwards fuel at 12+). Tiles close to enemy land are expansion/defense assets
+        # that should keep creeping toward the enemy, not fuel to pull backwards. Distance to
+        # enemy general is still used as the scale so larger maps scale the contested band.
+        territoryRaw = None
+        if bot.targetPlayer != -1:
+            territoryRaw = bot.territories.territoryDistances[bot.targetPlayer].raw
         for tile in bot._map.reachable_tiles:
             if not bot._map.is_tile_on_team_with(tile, bot.general.player):
                 continue
-            enemyDist = enemyDistances[tile.tile_index]
-            if enemyDist >= intergeneralDistance:
+            if tile.isCity or tile.isGeneral:
                 continue
-            matrix.raw[tile.tile_index] -= min(2.0, 2.0 * (intergeneralDistance - enemyDist) / intergeneralDistance)
+            if tile.army <= 1:
+                continue
+            movable = tile.army - 1
+            positionalPenalty = 0.0
+            if territoryRaw is not None:
+                terrDist = territoryRaw[tile.tile_index]
+                contestedBand = max(4.0, intergeneralDistance / 2)
+                if terrDist < contestedBand:
+                    # Tests/test_CityGather.py::CityGatherTests.test_should_capture_neutral_city_immediately_when_important_and_use_correct_tiles:
+                    # forward tiles are attack/expansion assets, not safe fuel for a backwards
+                    # neutral-city gather. Scale the opportunity cost by movable army, but keep it
+                    # below one movable army so every non-swamp gatherable tile remains connected.
+                    positionalPenalty = 0.85 * ((contestedBand - terrDist) / contestedBand) * movable
+                elif terrDist > contestedBand:
+                    backwardsBonus = 0.5 * (terrDist - contestedBand)
+                    # The same scaling magnifies the bonus of backwards 3s, which are the correct
+                    # high-yield gather fuel, but caps large non-city stacks so positional preference
+                    # cannot outscale the real army value of cities and generals.
+                    if tile.army > 2:
+                        backwardsBonus *= min(4, 2 * movable)
+                    positionalPenalty = -backwardsBonus
+            else:
+                enemyDist = enemyDistances[tile.tile_index]
+                if enemyDist < intergeneralDistance:
+                    positionalPenalty = 0.85 * ((intergeneralDistance - enemyDist) / intergeneralDistance) * movable
+            if positionalPenalty != 0.0:
+                matrix.raw[tile.tile_index] -= positionalPenalty
+            if not tile.isSwamp:
+                minMatrixVal = 0.1 - movable
+                if matrix.raw[tile.tile_index] < minMatrixVal:
+                    matrix.raw[tile.tile_index] = minMatrixVal
+
+        # Tests/test_CityGather.py::CityGatherTests.test_should_capture_neutral_city_immediately_when_important_and_use_correct_tiles:
+        # consistency hysteresis: tiles committed to the city capture plan on previous turns
+        # get a small gather-value bonus so one-turn value jitter cannot reshuffle the forest
+        # corridors without genuinely new information. city_capture_plan_tiles round-trips
+        # through txtmap serialization, so resumed games rebuild the same bias.
+        if committedCityCapturePlanTiles is None:
+            committedCityCapturePlanTiles = bot.city_capture_plan_tiles
+        for tile in committedCityCapturePlanTiles:
+            matrix.raw[tile.tile_index] += 2.0
 
         return matrix
+
+    @staticmethod
+    def _get_previous_turn_city_capture_plan_tiles(bot: EklipZBot) -> typing.Set[Tile]:
+        """Return the serialized city commitment only while it still represents a previous turn."""
+        if bot.city_capture_plan_last_updated < bot._map.turn:
+            return set(bot.city_capture_plan_tiles)
+        return set()
 
     @staticmethod
     def _get_city_defense_tile_contribution(
@@ -164,7 +224,15 @@ class BotCityOps:
             includeContestOption: bool = True,
             ignoreContestSuppressionForNeutral: bool = False,
             preferNeutralCapture: bool = False,
+            neutralCityFilter: typing.Callable[[Tile], bool] | None = None,
+            neutralOnly: bool = False,
     ) -> typing.Tuple[Path | None, Move | None, TilePlanInterface | None]:
+        """Builds the valued city-capture plan, applying neutral legality filters before selection.
+
+        `neutralCityFilter` rejects neutral candidates during candidate generation. `neutralOnly`
+        additionally makes enemy cities and enemy-city contest fallbacks illegal rather than
+        letting a failed neutral search turn into an attack.
+        """
         negativeTiles = negativeTiles.copy()
 
         if BotStateQueries.is_all_in(bot, ) and not bot.all_in_city_behind:
@@ -193,17 +261,20 @@ class BotCityOps:
                     bot.viewInfo.midLeftGridText[tile] = f'm{i}'
                     BotRendering.add_city_score_to_view_info(cityScore, bot.viewInfo)
 
-        rapidCityPath = BotCityOps.find_rapid_city_path(bot)
+        rapidCityPath = BotCityOps.find_rapid_city_path(bot, neutralCityFilter=neutralCityFilter, neutralOnly=neutralOnly)
         if rapidCityPath is not None:
             BotCityOps._apply_city_capture_plan_value(bot, rapidCityPath, rapidCityPath.tail.tile)
             return rapidCityPath, None, rapidCityPath
 
         with bot.perf_timer.begin_move_event('finding neutral city path'):
-            neutPath = BotCityOps.find_neutral_city_path(bot, ignoreContestSuppression=ignoreContestSuppressionForNeutral)
+            neutPath = BotCityOps.find_neutral_city_path(bot, ignoreContestSuppression=ignoreContestSuppressionForNeutral, neutralCityFilter=neutralCityFilter)
 
         desiredGatherTurns = -1
         with bot.perf_timer.begin_move_event('Find Enemy City Path'):
-            desiredGatherTurns, path = BotTargeting.find_enemy_city_path(bot, negativeTiles=set(bot.win_condition_analyzer.defend_cities), force=neutPath is None)
+            if neutralOnly:
+                path = None
+            else:
+                desiredGatherTurns, path = BotTargeting.find_enemy_city_path(bot, negativeTiles=set(bot.win_condition_analyzer.defend_cities), force=neutPath is None)
 
         if path:
             logbook.info(f"   find_enemy_city_path returned {str(path)}")
@@ -240,13 +311,24 @@ class BotCityOps:
         contestGatherVal = 0
         contestGatherTurns = 100
         contestGatherNodes = None
-        if includeContestOption and WinCondition.ContestEnemyCity in bot.win_condition_analyzer.viable_win_conditions and shouldAllowNeutralCapture:
+        if not neutralOnly and includeContestOption and WinCondition.ContestEnemyCity in bot.win_condition_analyzer.viable_win_conditions and shouldAllowNeutralCapture:
             with bot.perf_timer.begin_move_event(f'Contest Offensive all-in move'):
                 contestMove, contestGatherVal, contestGatherTurns, contestGatherNodes = BotCityOps.get_city_contestation_all_in_move(bot, defenseCriticalTileSet=negativeTiles)
             if contestMove is not None:
                 return None, contestMove, None
 
-        if not mustContestEnemy and shouldAllowNeutralCapture:
+        # Tests/test_FFA.py::FFATests.test_should_take_safe_cities_and_expand_twos_while_turtling:
+        # neutral-only callers (TURTLE) must never fall through into an enemy-city attack when
+        # their filtered neutral candidate set is empty or unsafe; absence of a legal neutral
+        # plan is simply no city option, not permission to attack.
+        if neutralOnly and (neutPath is None or not shouldAllowNeutralCapture):
+            return None, None, None
+
+        if neutralOnly:
+            logbook.info(f"Targeting neutral city {str(neutPath.tail.tile)}")
+            path = neutPath
+            isNeutCity = True
+        elif not mustContestEnemy and shouldAllowNeutralCapture:
             if neutPath and (preferNeutralCapture or bot.targetPlayer == -1 or path is None or neutPath.length < path.length / 4):
                 logbook.info(f"Targeting neutral city {str(neutPath.tail.tile)}")
                 path = neutPath
@@ -375,6 +457,11 @@ class BotCityOps:
                 or targetCityIsEn):
             allowGather = True
 
+        # Tests/test_CityGather.py::CityGatherTests.test_should_take_far_away_neutral_when_no_other_options:
+        # The reset below is for building a fresh current-turn candidate, but the previous turn's
+        # commitment must survive as an input to that rebuild. Otherwise the consistency hysteresis
+        # and committed-tile threat-negative handling are invisible exactly when the plan needs them.
+        previousCityCapturePlanTiles = BotCityOps._get_previous_turn_city_capture_plan_tiles(bot)
         bot.city_capture_plan_tiles = set()
         capturePath, move, planOption = BotCityOps.plan_city_capture_with_plan_option(
             bot,
@@ -386,7 +473,8 @@ class BotCityOps:
             killSearchDist=killSearchDist,
             gatherMaxDuration=gatherDuration,
             gatherMinDuration=max(0, desiredGatherTurns - 5),
-            negativeTiles=captureNegs)
+            negativeTiles=captureNegs,
+            previousCityCapturePlanTiles=previousCityCapturePlanTiles)
 
         if capturePath is None and move is None:
             logbook.info(
@@ -406,7 +494,10 @@ class BotCityOps:
             includeContestOption: bool = True,
             ignoreContestSuppressionForNeutral: bool = False,
             preferNeutralCapture: bool = False,
+            neutralCityFilter: typing.Callable[[Tile], bool] | None = None,
+            neutralOnly: bool = False,
     ) -> TilePlanInterface | None:
+        """Returns only the valued city-capture plan option from the city planner."""
         _, _, planOption = BotCityOps.capture_cities_with_plan_option(
             bot,
             negativeTiles,
@@ -414,6 +505,8 @@ class BotCityOps:
             includeContestOption=includeContestOption,
             ignoreContestSuppressionForNeutral=ignoreContestSuppressionForNeutral,
             preferNeutralCapture=preferNeutralCapture,
+            neutralCityFilter=neutralCityFilter,
+            neutralOnly=neutralOnly,
         )
         if planOption is not None:
             bot.info(f'city capture option {planOption.econValue / max(planOption.length, 1):.2f} ({planOption.econValue:.1f}e/{planOption.length}t) {planOption}')
@@ -719,10 +812,24 @@ class BotCityOps:
 
     @staticmethod
     def _neutral_city_gather_leaf_order(searchingPlayer: int, valueFunc: TreeMoveValueFunc) -> TreeMoveValueFunc:
-        """Keep our general producing while other leaves of the city gather can move."""
-        def value(tile: Tile, parent: tuple[bool, tuple | None] | None) -> tuple[bool, tuple | None]:
+        """Keep our general producing while other leaves of the city gather can move.
+
+        Tests/test_CityGather.py::CityGatherTests.test_should_capture_neutral_city_immediately_when_important_and_use_correct_tiles:
+        Deepest leaves move first. The long convoy chain is the capture's critical path, and the
+        plan is rebuilt from scratch every turn: if shallow city-adjacent chip branches fire before
+        the convoy drains, the chip damage lowers the remaining army requirement and the next turn's
+        prune cuts the convoy's outer (backwards) tiles as phantom excess - so chips-first ordering
+        actively destroys the convoy's membership. Neutral cities do not regrow, so chip timing has
+        no army value of its own; ordering the deep chain first is strictly safer. Depth-first also
+        keeps the same branch winning turn after turn as it drains inward, which makes execution
+        order stable instead of bouncing between branches."""
+        def value(tile: Tile, parent: tuple[bool, int, int, tuple | None] | None) -> tuple[bool, int, int, tuple | None]:
+            depth = 0
+            innerParent = None
+            if parent is not None:
+                (_, _, depth, innerParent) = parent
             isOurGeneral = tile.isGeneral and tile.player == searchingPlayer
-            return not isOurGeneral, valueFunc(tile, parent[1] if parent is not None else None)
+            return not isOurGeneral, tile.army, depth + 1, valueFunc(tile, innerParent)
 
         return value
 
@@ -766,7 +873,11 @@ class BotCityOps:
         return False
 
     @staticmethod
-    def find_neutral_city_path(bot: EklipZBot, ignoreContestSuppression: bool = False) -> Path | None:
+    def find_neutral_city_path(
+            bot: EklipZBot,
+            ignoreContestSuppression: bool = False,
+            neutralCityFilter: typing.Callable[[Tile], bool] | None = None) -> Path | None:
+        """Finds the best neutral city approach, rejecting filtered candidates before scoring/pathing."""
         is1v1 = bot._map.remainingPlayers == 2 or bot._map.is_2v2
         wayAheadOnEcon = bot.opponent_tracker.winning_on_economy(byRatio=1.15, cityValue=40, offset=-5)
         isNotLateGame = bot._map.turn < 500 and bot.player.standingArmy < 220
@@ -809,6 +920,12 @@ class BotCityOps:
         toCheckIncluded = set(toCheck)
         while i < len(toCheck):
             city = toCheck[i]
+            # Tests/test_FFA.py::FFATests.test_should_take_safe_cities_and_expand_twos_while_turtling:
+            # mode-specific legality constraints (TURTLE enemy-vision safety) are applied before
+            # pathing/scoring so the same picker can choose the next legal neutral city in one pass.
+            if neutralCityFilter is not None and not neutralCityFilter(city):
+                i += 1
+                continue
             score = bot.cityAnalyzer.city_scores.get(city, None)
             scoreVal = 0.0
             tryPath = False
@@ -829,12 +946,11 @@ class BotCityOps:
                 inSafePocket = bot.territories.territoryDistances[bot.targetPlayer][city] > territoryDistCutoff
                 inSafePocket = inSafePocket and not SearchUtils.any_where(city.adjacents, lambda a: a in bot.armyTracker.tiles_ever_owned_by_player[bot.targetPlayer])
                 inSafePocket = inSafePocket or bot.territories.territoryDistances[bot.targetPlayer][city] > bot.shortest_path_to_target_player.length // 4
-                if score.loop_exploitability_factor >= 2.0:
+                if len(enemyVision) > 0:
                     # Tests/test_CityAnalyzer.py::test_should_not_take_contested_neutral_city_on_enemy_frontline -
                     # 'safe pocket' reasoning assumes the enemy needs nearby territory to contest the
-                    # city. A highly loop-exploitable city refutes exactly that: the enemy recaptures
-                    # it, then loops the separating wall at our general while our response is
-                    # committed the wrong way around. The pocket is not actually safe.
+                    # city. Adjacent enemy vision refutes that directly; loop exploitability alone
+                    # must not veto genuinely unobserved backfield cities.
                     inSafePocket = False
 
                 bonus = 4 + obstacleDict.get(city, 0)
@@ -970,6 +1086,109 @@ class BotCityOps:
         return False
 
     @staticmethod
+    def _get_friendly_one_tiles(bot: EklipZBot) -> set[Tile]:
+        """All team tiles holding at most 1 army.
+
+        Used as skipTiles for undiscovered predicted-city kill searches so
+        the search can never route backwards over worthless friendly 1s.
+
+        @param bot: The bot.
+        @return: Set of team tiles with army <= 1.
+        """
+        return {t for p in bot._map.get_teammates(bot.general.player) for t in bot._map.players[p].tiles if t.army <= 1}
+
+    @staticmethod
+    def _path_crosses_weak_friendly_tiles(bot: EklipZBot, path: Path) -> bool:
+        """True when the path interior crosses any team tile holding less than 3 army.
+
+        @param bot: The bot.
+        @param path: Path to inspect (start and target tiles excluded).
+        @return: True if any intermediate tile is a weak friendly tile.
+        """
+        for t in path.tileList[1:-1]:
+            if bot._map.is_tile_on_team_with(t, bot.general.player) and t.army < 3:
+                return True
+        return False
+
+    @staticmethod
+    def _is_massive_city_hold(bot: EklipZBot, enemyCity: Tile, killPath: Path, bestDef: Path | None) -> bool:
+        """True when the kill path army massively exceeds the worst-case defense.
+
+        Worst-case defense is the max of the enemy's best defense path value
+        and the opponent tracker's approximate fog army risk over the kill
+        duration. A massive hold keeps its original route unconditionally.
+
+        @param bot: The bot.
+        @param enemyCity: The city being killed.
+        @param killPath: The kill path.
+        @param bestDef: The enemy's best defense path, or None.
+        @return: True when the kill is a guaranteed massive hold.
+        """
+        bestDefVal = bestDef.value if bestDef is not None else 0
+        fogRisk = bot.opponent_tracker.get_approximate_fog_army_risk(enemyCity.player, cityLimit=None, inTurns=killPath.length) if enemyCity.player >= 0 else 0
+        worstCaseDefense = max(bestDefVal, fogRisk)
+        return killPath.value >= worstCaseDefense + 15 and killPath.value >= worstCaseDefense * 1.5
+
+    @staticmethod
+    def _try_reroute_city_kill_for_captures(bot: EklipZBot, enemyCity: Tile, killPath: Path, bestDef: Path | None, negativeTiles: typing.Set[Tile] | None, additionalIncrement: float) -> Path:
+        """Reroute a city kill path over enemy captures instead of weak friendly tiles.
+
+        Tests/test_CityContestation.py::CityContestationTests.test_should_prefer_capturing_enemy_tiles_when_contesting_predicted_city
+        When the kill path walks backwards over friendly 1/2 tiles, re-search
+        from the same source tile with preferCapture=True. The reroute is
+        only accepted when it is no longer than the original, still beats the
+        enemy's best defense, and strictly improves the capture profile
+        (fewer weak friendly tiles crossed or more non-friendly tiles
+        captured). Massive holds and paths that do not cross weak friendly
+        tiles are returned unchanged.
+
+        @param bot: The bot.
+        @param enemyCity: The city being killed.
+        @param killPath: The original kill path.
+        @param bestDef: The enemy's best defense path against the kill, or None.
+        @param negativeTiles: Negative tiles for the re-search.
+        @param additionalIncrement: Increment matching the original search.
+        @return: The rerouted path, or the original kill path.
+        """
+        if not BotCityOps._path_crosses_weak_friendly_tiles(bot, killPath):
+            return killPath
+        if BotCityOps._is_massive_city_hold(bot, enemyCity, killPath, bestDef):
+            return killPath
+        minRequiredArmy = max(1.5, float(bestDef.value + 1)) if bestDef is not None else 1.5
+        rerouted = SearchUtils.dest_breadth_first_target(
+            bot._map,
+            [enemyCity],
+            targetArmy=minRequiredArmy,
+            maxTime=0.05,
+            maxDepth=killPath.length,
+            negativeTiles=negativeTiles,
+            preferCapture=True,
+            searchingPlayer=bot.general.player,
+            dontEvacCities=False,
+            additionalIncrement=additionalIncrement,
+            noLog=True,
+            sourceTiles={killPath.start.tile})
+        if rerouted is None or rerouted.length > killPath.length:
+            return killPath
+        reroutedBestDef = BotDefense.get_best_defense(bot, enemyCity, rerouted.length - 1, rerouted.tileList)
+        if reroutedBestDef is not None and reroutedBestDef.value > rerouted.value:
+            return killPath
+
+        def count_weak_friendly(p: Path) -> int:
+            return sum(1 for t in p.tileList[1:-1] if bot._map.is_tile_on_team_with(t, bot.general.player) and t.army < 3)
+
+        def count_non_friendly(p: Path) -> int:
+            return sum(1 for t in p.tileList[1:-1] if not bot._map.is_tile_on_team_with(t, bot.general.player))
+
+        reroutedWeak = count_weak_friendly(rerouted)
+        origWeak = count_weak_friendly(killPath)
+        reroutedCaps = count_non_friendly(rerouted)
+        origCaps = count_non_friendly(killPath)
+        if reroutedWeak < origWeak or (reroutedWeak == origWeak and reroutedCaps > origCaps):
+            return rerouted
+        return killPath
+
+    @staticmethod
     def get_quick_kill_on_enemy_cities(bot: EklipZBot, defenseCriticalTileSet: typing.Set[Tile]) -> Path | None:
         planOption = BotCityOps.get_quick_kill_on_enemy_cities_plan_option(bot, defenseCriticalTileSet)
         if isinstance(planOption, Path):
@@ -1076,8 +1295,13 @@ class BotCityOps:
         # cities; speculative fog-predicted cities need their own reserve and
         # safe-approach handling, so they are handled only by the per-city
         # branch below.
-        bulkQuickKillTargets = [c for c in enemyCitiesOrderedByPriority if get_predicted_city_army_reserve(c) == 0]
+        # Tests/test_CityContestation.py::CityContestationTests.test_should_prefer_capturing_enemy_tiles_when_contesting_predicted_city
+        # Undiscovered predicted cities are excluded from the bulk search
+        # entirely so they always get the per-city Requirement A handling
+        # (friendly-1 skip tiles, no preferCapture=False fallback).
+        bulkQuickKillTargets = [c for c in enemyCitiesOrderedByPriority if not is_undiscovered_predicted_city(c)]
 
+        singleQuickAddlInc = 0.0
         singleQuick = SearchUtils.dest_breadth_first_target(
                 bot._map,
                 bulkQuickKillTargets,
@@ -1085,13 +1309,28 @@ class BotCityOps:
                 0.1,
                 4,
                 negativeTiles=None,
-                preferCapture=False,
+                preferCapture=True,
                 searchingPlayer=bot.general.player,
                 dontEvacCities=False,
                 additionalIncrement=0,
                 noLog=True
             )
         if not singleQuick:
+            singleQuick = SearchUtils.dest_breadth_first_target(
+                    bot._map,
+                    bulkQuickKillTargets,
+                    1.0,
+                    0.1,
+                    4,
+                    negativeTiles=None,
+                    preferCapture=False,
+                    searchingPlayer=bot.general.player,
+                    dontEvacCities=False,
+                    additionalIncrement=0,
+                    noLog=True
+                )
+        if not singleQuick:
+            singleQuickAddlInc = 0.5
             singleQuick = SearchUtils.dest_breadth_first_target(
                     bot._map,
                     bulkQuickKillTargets,
@@ -1119,6 +1358,7 @@ class BotCityOps:
                 ))
                 logbook.info(f'bypassed singleQuick because best defense was easier for opp. {singleQuick.value} vs {bestDef.value}')
             else:
+                singleQuick = BotCityOps._try_reroute_city_kill_for_captures(bot, singleQuick.tail.tile, singleQuick, bestDef, negativeTiles=None, additionalIncrement=singleQuickAddlInc)
                 bot.info(f'Quick kill, single quick EN {singleQuick}')
                 BotCityOps._apply_city_capture_plan_value(bot, singleQuick, singleQuick.tail.tile)
                 return singleQuick
@@ -1206,6 +1446,15 @@ class BotCityOps:
 
             SearchUtils.breadth_first_foreach(bot._map, enemyCity.adjacents, cityDepthSearch, foreachFunc=counterNearbyIncr)
 
+            # Tests/test_CityContestation.py::CityContestationTests.test_should_prefer_capturing_enemy_tiles_when_contesting_predicted_city
+            # Requirement A: undiscovered predicted cities may never be
+            # approached over friendly 1 tiles, so the preferCapture searches
+            # skip every friendly <=1 tile outright and the preferCapture=False
+            # fallback (which is what walked backwards over friendly 1s in the
+            # live turn-195 loss) is disabled for them entirely.
+            isUndiscoveredCity = is_undiscovered_predicted_city(enemyCity)
+            skipTilesForCity: set[Tile] | None = BotCityOps._get_friendly_one_tiles(bot) if isUndiscoveredCity else None
+
             killPath = SearchUtils.dest_breadth_first_target(
                 bot._map,
                 [enemyCity],
@@ -1217,6 +1466,7 @@ class BotCityOps:
                 searchingPlayer=bot.general.player,
                 dontEvacCities=False,
                 additionalIncrement=addlIncrementing.value / 2,
+                skipTiles=skipTilesForCity,
             )
             if killPath is None:
                 killPath = SearchUtils.dest_breadth_first_target(
@@ -1229,8 +1479,9 @@ class BotCityOps:
                     preferCapture=True,
                     searchingPlayer=bot.general.player,
                     additionalIncrement=addlIncrementing.value / 2,
+                    skipTiles=skipTilesForCity,
                 )
-            if killPath is None:
+            if killPath is None and not isUndiscoveredCity:
                 killPath = SearchUtils.dest_breadth_first_target(
                     bot._map,
                     [enemyCity],
@@ -1263,6 +1514,13 @@ class BotCityOps:
                     ))
                     logbook.info(f'bypassed city killpath because best defense was easier for opp. {killPath.value} vs {bestDef.value}')
                     continue
+
+                # Tests/test_CityContestation.py::CityContestationTests.test_should_prefer_capturing_enemy_tiles_when_contesting_predicted_city
+                # Requirement B: known enemy cities that survive the defense
+                # check still reroute over enemy captures when the original
+                # path walked backwards over weak friendly tiles.
+                if not isUndiscoveredCity:
+                    killPath = BotCityOps._try_reroute_city_kill_for_captures(bot, enemyCity, killPath, bestDef, negativeTiles=armyToSearchNegs, additionalIncrement=addlIncrementing.value / 2)
 
                 # Tests/test_CityGather.py::CityGatherTests.test_should_take_nearby_city_instead_of_attacking_predicted_city_through_cave
                 # Pass the reserve-adjusted army so the half-move check cannot
@@ -1390,6 +1648,7 @@ class BotCityOps:
             gatherMaxDuration: int,
             negativeTiles: typing.Set[Tile],
             gatherMinDuration: int = 0,
+            previousCityCapturePlanTiles: typing.Set[Tile] | None = None,
     ) -> typing.Tuple[Path | None, Move | None, TilePlanInterface | None]:
         logbook.info(
             f"CITY_CAPTURE_ARMY_ACCOUNT context=entry target={targetCity} "
@@ -1405,6 +1664,9 @@ class BotCityOps:
         # attacked through safe approaches, and rejects the plan entirely
         # when no safe approach remains. The reserve is added exactly once
         # here; callers pass unadjusted target armies.
+        if previousCityCapturePlanTiles is None:
+            previousCityCapturePlanTiles = BotCityOps._get_previous_turn_city_capture_plan_tiles(bot)
+
         predictedReserve = get_predicted_city_army_reserve(targetCity)
         unsafeApproachNegs: typing.Set[Tile] = set()
         if predictedReserve > 0:
@@ -1469,6 +1731,15 @@ class BotCityOps:
         #     BotCityOps._log_city_capture_negative_tile_state(bot, "plan_city_capture_after_enemy_territory_sweep", targetCity, negativeTiles)
 
         potentialThreatNegs = BotDefense.get_potential_threat_movement_negatives(bot, targetCity)
+        # Tests/test_CityGather.py::CityGatherTests.test_should_take_far_away_neutral_when_no_other_options:
+        # potential-threat negatives mean "do not strip static defense for a new use". Tiles already
+        # committed to this same city capture are not a new use; excluding them here makes the next
+        # gather rebuild orphan the active capture stack and route around it with slower backwards
+        # fuel even though city safety has already accepted the threat tradeoff. Keep the negative
+        # protection for uncommitted tiles, and let the normal two-turn plan staleness window below
+        # reapply it when the city plan is actually abandoned.
+        if targetCity in previousCityCapturePlanTiles:
+            potentialThreatNegs.difference_update(previousCityCapturePlanTiles)
         for tile in potentialThreatNegs:
             if tile == bot.general or (bot.expansion_plan is not None and tile in bot.expansion_plan.preferred_tiles):
                 logbook.info(
@@ -1488,6 +1759,14 @@ class BotCityOps:
 
         addlIncrementing = SearchUtils.count(targetCity.adjacents, lambda tile: tile.isCity and bot._map.is_tile_enemy(tile))
 
+        # Tests/test_CityContestation.py::CityContestationTests.test_should_prefer_capturing_enemy_tiles_when_contesting_predicted_city
+        # Requirement A: undiscovered predicted cities may never be
+        # approached over friendly 1 tiles, so the preferCapture searches skip
+        # every friendly <=1 tile outright and the preferCapture=False
+        # fallback is disabled for them entirely.
+        isUndiscoveredCity = is_undiscovered_predicted_city(targetCity)
+        skipTilesForCity: set[Tile] | None = BotCityOps._get_friendly_one_tiles(bot) if isUndiscoveredCity else None
+
         logbook.info(
             f"Searching for city kill on {str(targetCity)} in {killSearchDist} turns with targetArmy {targetKillArmy}...")
         killPath = SearchUtils.dest_breadth_first_target(
@@ -1500,9 +1779,10 @@ class BotCityOps:
             preferCapture=True,
             negativeTiles=negativeTiles,
             searchingPlayer=bot.general.player,
+            skipTiles=skipTilesForCity,
             additionalIncrement=addlIncrementing / 2)
 
-        if killPath is None:
+        if killPath is None and not isUndiscoveredCity:
             killPath = SearchUtils.dest_breadth_first_target(
                 bot._map,
                 [targetCity],
@@ -1530,6 +1810,7 @@ class BotCityOps:
                 preferCapture=True,
                 negativeTiles=negativeTiles,
                 searchingPlayer=bot.general.player,
+                skipTiles=skipTilesForCity,
                 additionalIncrement=addlIncrementing / 2)
             if altKillPath is not None and (killPath is None or altKillPath.length <= killPath.length // 2):
                 if killPath is not None:
@@ -1537,6 +1818,13 @@ class BotCityOps:
                 else:
                     bot.info(f'Using short enCity cap len {altKillPath.length} {altKillPath.value}')
                 killPath = altKillPath
+
+        if killPath is not None and targetCity.player >= 0 and not isUndiscoveredCity:
+            # Tests/test_CityContestation.py::CityContestationTests.test_should_prefer_capturing_enemy_tiles_when_contesting_predicted_city
+            # Requirement B: known enemy cities reroute over enemy captures
+            # when the kill path walked backwards over weak friendly tiles.
+            bestDef = BotDefense.get_best_defense(bot, targetCity, killPath.length - 1, killPath.tileList)
+            killPath = BotCityOps._try_reroute_city_kill_for_captures(bot, targetCity, killPath, bestDef, negativeTiles=negativeTiles, additionalIncrement=addlIncrementing / 2)
 
         if killPath is not None:
             logbook.info(
@@ -1628,7 +1916,7 @@ class BotCityOps:
 
                 SearchUtils.breadth_first_foreach_dist_fast_no_default_skip(bot._map, targets, maxDepth=8, foreachFunc=foreach)
             move, gatherValue, gatherTurns, gatherNodes = None, None, None, None
-            gatherPriorityMatrix = BotCityOps.build_neutral_city_capture_gather_priority_matrix(bot)
+            gatherPriorityMatrix = BotCityOps.build_neutral_city_capture_gather_priority_matrix(bot, previousCityCapturePlanTiles)
             while True:
                 move, gatherValue, gatherTurns, gatherNodes = BotGatherOps.get_gather_to_target_tiles(
                     bot,
@@ -1704,6 +1992,25 @@ class BotCityOps:
                     bot.viewInfo.evaluatedGrid[targetCity.x][targetCity.y] = 300
                     # return None, None, None
 
+                # Tests/test_CityGather.py::CityGatherTests.test_should_capture_neutral_city_immediately_when_important_and_use_correct_tiles:
+                # the same-length killpath search is a pure-army BFS that knows nothing about
+                # positional cost, so without this input it happily marches the consolidated
+                # forward attacking line backwards into the city gather. Tiles whose scaled
+                # positional penalty already makes them strongly negative gather value are not
+                # legitimate same-length optimization fuel; the pruned forest fallback can still
+                # use them when they are genuinely economically necessary.
+                sameLengthSkipTiles = skipTilesForCity
+                forwardAttackAssets = {
+                    tile for tile in bot._map.reachable_tiles
+                    if bot._map.is_tile_on_team_with(tile, bot.general.player)
+                    and not tile.isCity and not tile.isGeneral
+                    and tile.army >= 3
+                    and tile not in bot.board_analysis.backwards_tiles
+                    and gatherPriorityMatrix.raw[tile.tile_index] < -0.4
+                }
+                if forwardAttackAssets:
+                    sameLengthSkipTiles = (set(skipTilesForCity) if skipTilesForCity else set()) | forwardAttackAssets
+
                 sameLengthKillPath = SearchUtils.dest_breadth_first_target(
                     bot._map,
                     [targetCity],
@@ -1713,7 +2020,8 @@ class BotCityOps:
                     noNeutralCities=True,
                     preferCapture=True,
                     negativeTiles=negativeTiles,
-                    searchingPlayer=bot.general.player)
+                    searchingPlayer=bot.general.player,
+                    skipTiles=sameLengthSkipTiles)
 
                 if sameLengthKillPath is not None:
                     pathVal = sameLengthKillPath.calculate_value(
@@ -1862,7 +2170,11 @@ class BotCityOps:
         return False
 
     @staticmethod
-    def find_rapid_city_path(bot: EklipZBot) -> Path | None:
+    def find_rapid_city_path(
+            bot: EklipZBot,
+            neutralCityFilter: typing.Callable[[Tile], bool] | None = None,
+            neutralOnly: bool = False) -> Path | None:
+        """Finds an immediate rapid city capture while honoring neutral-only candidate constraints."""
         if not BotCityOps.should_rapid_capture_neutral_cities(bot):
             return None
 
@@ -1870,11 +2182,16 @@ class BotCityOps:
         for neutCity in bot.cityAnalyzer.city_scores:
             if not neutCity.discovered:
                 continue
+            # Tests/test_FFA.py::FFATests.test_should_take_safe_cities_and_expand_twos_while_turtling:
+            # rapid neutral candidates obey the same upstream legality filter as the scored
+            # neutral-city search, so an unsafe closest city cannot mask a legal alternate.
+            if neutralCityFilter is not None and not neutralCityFilter(neutCity):
+                continue
             if BotCombatOps.sum_enemy_army_near_tile(bot, neutCity, 2) == 0 and BotCombatQueries.count_enemy_territory_near_tile(bot, neutCity, 3) == 0:
                 longDistSearchCities.append(neutCity)
 
         shortDistSearchCities = []
-        if bot.targetPlayerObj is not None and bot.targetPlayerObj.aggression_factor > 200:
+        if not neutralOnly and bot.targetPlayerObj is not None and bot.targetPlayerObj.aggression_factor > 200:
             for enCity in bot.cityAnalyzer.enemy_city_scores:
                 if not enCity.discovered:
                     continue
@@ -1914,7 +2231,9 @@ class BotCityOps:
         # post-capture army dip before regen covers it, so a flat 15 vetoed correct captures
         # (t129: 62 - 15 = 47 < 49 cityCost blocked the 1,4 capture with the enemy 21 hops out).
         # Never drops below 5: even a remote enemy walk-in must meet some garrison.
-        armyReserve = max(5, 30 - bot.board_analysis.inter_general_distance)
+        # Late-cycle captures need less reserve: the enemy has fewer turns to punish the
+        # army dip before the round-end reset (turnInCycle / 10 term).
+        armyReserve = max(5, 27 - bot.board_analysis.inter_general_distance - bot._map.cycleTurn / 10)
         if bot.player.standingArmy - armyReserve < cityCost and not bot._map.is_walled_city_game:
             bot.viewInfo.add_stats_line(
                 f'BYPASS neut city {targetCity.x},{targetCity.y} unaffordable: standingArmy {bot.player.standingArmy} - reserve {armyReserve} < cityCost {cityCost}' if targetCity is not None

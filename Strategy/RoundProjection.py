@@ -1,7 +1,9 @@
 import typing
 from dataclasses import dataclass
 
+from Behavior.ArmyInterceptionModels import InterceptionOptionInfo
 from Interfaces.TilePlanInterface import TilePlanInterface
+from Path import Path
 from StrategyModels.ExpansionPotential import ExpansionPotential
 from base.client.map import MapBase, TeamStats
 from base.client.tile import Tile
@@ -61,6 +63,72 @@ def _ordered_completable_options(
     return completable
 
 
+# Tests/test_ArmyInterception.py::ArmyInterceptionTests.test_should_intercept_threat_with_bigger_end_of_round_option and
+# UnitTests/test_city_round_projection.py::RoundProjectionTests.test_round_projection_excludes_captures_from_intercepted_enemy_stack -
+# a lethal interception removes the enemy source stack at the collision turn; later captures along that stack's path cannot happen.
+def _get_intercepted_threat_sources(
+        potential: ExpansionPotential,
+        remainingCycleTurns: int) -> typing.Dict[Tile, int]:
+    """Return threat-source tiles destroyed by completable interception options, keyed to collision turn."""
+    intercepted: typing.Dict[Tile, int] = {}
+    for option, completion in _ordered_completable_options(potential, remainingCycleTurns):
+        if not isinstance(option, InterceptionOptionInfo):
+            continue
+        if option.intercept is None or option.intercept.target_tile is None:
+            continue
+        if option.intercepting_army_remaining > 0:
+            continue
+        interceptTurn = max(1, option.requiredDelay + option.worst_case_intercept_moves)
+        targetTile = option.intercept.target_tile
+        intercepted[targetTile] = min(intercepted.get(targetTile, interceptTurn), interceptTurn)
+    return intercepted
+
+
+# Tests/test_ArmyInterception.py::ArmyInterceptionTests.test_should_intercept_threat_with_bigger_end_of_round_option and
+# UnitTests/test_city_round_projection.py::RoundProjectionTests.test_round_projection_ignores_suicidal_negative_army_city_path -
+# physical captures stop where the moving stack dies or is intercepted; tileSet alone advertises impossible downstream captures.
+def _iter_capturable_tiles(
+        option: TilePlanInterface,
+        sidePlayers: typing.Set[int],
+        interceptedSources: typing.Mapping[Tile, int] | None = None) -> typing.Iterable[Tile]:
+    """Yield the physically reachable tiles of an option in path order, truncated at death/interception."""
+    startTile = option.start.tile if option.start is not None else None
+    interceptTurn = interceptedSources.get(startTile) if interceptedSources is not None and startTile is not None else None
+
+    if isinstance(option, Path):
+        node = option.start
+        step = 0
+        army = 1
+        while node is not None:
+            if interceptTurn is not None and step >= interceptTurn:
+                break
+            tile = node.tile
+            if tile.player in sidePlayers:
+                army += tile.army
+                if tile.isCity or tile.isGeneral:
+                    army += (step - 1) // 2
+            else:
+                army -= tile.army
+                if (tile.isCity or tile.isGeneral) and tile.player != -1:
+                    army -= (step - 1) // 2
+
+            if not node.move_half:
+                army -= 1
+            else:
+                army = (army + 1) // 2
+
+            if army <= 0:
+                break
+            yield tile
+            node = node.next
+            step += 1
+        return
+
+    if interceptTurn is not None:
+        return
+    yield from option.tileSet
+
+
 def _project_side(
         sidePlayers: typing.Set[int],
         enemyPlayers: typing.Set[int],
@@ -69,7 +137,9 @@ def _project_side(
         teamStats: TeamStats,
         turn: int,
         remainingCycleTurns: int,
-        cycleTurns: int) -> typing.Tuple[RoundPlanProjection, int]:
+        cycleTurns: int,
+        ownInterceptedSources: typing.Mapping[Tile, int] | None = None,
+        enemyInterceptedSources: typing.Mapping[Tile, int] | None = None) -> typing.Tuple[RoundPlanProjection, int]:
     """
     Project one side's end-of-round state. Returns the projection plus this side's
     share of the shared enemy-combat cost (armies on tiles taken from the opposing
@@ -84,7 +154,7 @@ def _project_side(
     capturedCityCount = 0
     capturedDeserts = 0
     for option, completion in completable:
-        for tile in option.tileSet:
+        for tile in _iter_capturable_tiles(option, sidePlayers, ownInterceptedSources):
             # isNotPathable (mountain / undiscovered obstacle / override) skips real
             # blockers only; a known costly neutral city IS pathable and must count.
             if tile in capturedTiles or tile.isNotPathable:
@@ -115,7 +185,7 @@ def _project_side(
     lostCityTicks = 0
     lostDeserts = 0
     for option, completion in _ordered_completable_options(enemyPotential, remainingCycleTurns):
-        for tile in option.tileSet:
+        for tile in _iter_capturable_tiles(option, enemyPlayers, enemyInterceptedSources):
             if tile in lostTileSet or tile.isNotPathable or tile.isGeneral:
                 continue
             if tile.player not in sidePlayers:
@@ -172,13 +242,19 @@ def project_round_outcome(
     remainingCycleTurns = cycleTurns - (map.turn % cycleTurns)
     ourPlayers = set(ourTeamStats.teamPlayers)
     enemyPlayers = set(enemyTeamStats.teamPlayers)
+    friendlyInterceptedEnemySources = _get_intercepted_threat_sources(ourExpansionPotential, remainingCycleTurns)
+    enemyInterceptedFriendlySources = _get_intercepted_threat_sources(enemyExpansionPotential, remainingCycleTurns)
 
     friendly, friendlyCombatCost = _project_side(
         ourPlayers, enemyPlayers, ourExpansionPotential, enemyExpansionPotential,
-        ourTeamStats, map.turn, remainingCycleTurns, cycleTurns)
+        ourTeamStats, map.turn, remainingCycleTurns, cycleTurns,
+        ownInterceptedSources=enemyInterceptedFriendlySources,
+        enemyInterceptedSources=friendlyInterceptedEnemySources)
     enemy, enemyCombatCost = _project_side(
         enemyPlayers, ourPlayers, enemyExpansionPotential, ourExpansionPotential,
-        enemyTeamStats, map.turn, remainingCycleTurns, cycleTurns)
+        enemyTeamStats, map.turn, remainingCycleTurns, cycleTurns,
+        ownInterceptedSources=friendlyInterceptedEnemySources,
+        enemyInterceptedSources=enemyInterceptedFriendlySources)
 
     # tiles taken from the opposing team by either side's plan cost both sides
     # the defender's army; apply the shared cost symmetrically.

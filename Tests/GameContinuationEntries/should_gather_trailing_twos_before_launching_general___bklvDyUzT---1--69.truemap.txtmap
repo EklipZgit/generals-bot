@@ -1,0 +1,61 @@
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+          C41                 M                             M    M    a2   a2   a10  aG1  a1   a1   M
+                                   M    M                        M    C43  a2   a2   a1   a2   a1
+          M         M                                       M         a1   a1   C48  a1   a2   a1   a1
+          M         b1   b1   M                                  M    a1   a1   M    a1   a2   a1   a1
+     M    b1   C48  b1        M                   a1   a1   M    M    M    a1   a1   a1   a1   M
+M    b1   b1   b1   b1        M                   a1   a1   a2   a1   a2   a1   M    M    a1   a3   M
+bG12 b3   b2   M    b1   b2             M    M    M         M    a1   M    a1             C48  M
+b2   b2   b2   b2   b2        M                        M         M         M
+b3   C43  b1   b1                  M                                  M    M         C41       C45
+M    C48  b1   M    M         M                             M         M
+b1   b1   b1   M    M         M                   M                                  M         M
+M    b1   b1   b1   b1   M              M         M                                            M
+          M    b1   b1             C45       M    M                   M                   M
+M              b1                  M              M                   M              M    M
+M         b1   b1   b1   b1                                 M              M                   M
+          b1   M    M                                                                M    M
+                                                  M    M         M    M         M                   M
+               M                                                      M         M
+     M              M    M              M                                                      M
+                              M    M                   C45  M    M    C45
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+turn=69
+player_index=1
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=0
+mode=1v1
+aUsername=zzd_bot EK
+aStars=63
+aScore=59
+aTiles=39
+aStandingArmy=20
+aCityCount=1
+aGeneral=17,0
+aDead=False
+aLeftGame=False
+aLeftGameTurn=-1
+aAggressionFactor=0
+aDelta25Tiles=38
+aDelta25Score=48
+aCityGainedTurn=0
+aCityLostTurn=0
+aLastSeenMoveTurn=0
+aKnowsKingLocation=False
+bUsername=Human.exe
+bStars=69
+bScore=59
+bTiles=37
+bStandingArmy=22
+bCityCount=1
+bGeneral=0,6
+bDead=False
+bLeftGame=True
+bLeftGameTurn=161
+bAggressionFactor=0
+bDelta25Tiles=36
+bDelta25Score=48
+bCityGainedTurn=0
+bCityLostTurn=0
+bLastSeenMoveTurn=69
+bKnowsKingLocation=False

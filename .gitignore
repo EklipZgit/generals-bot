@@ -1,6 +1,9 @@
 # bot data
 bot_user_ids.txt
 
+# Local scratch files
+/scratch/
+
 # cppimport temp files
 
 .rendered.*.cpp

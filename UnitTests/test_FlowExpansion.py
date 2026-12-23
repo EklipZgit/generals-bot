@@ -8,7 +8,7 @@ import Gather
 import SearchUtils
 from Algorithms import TileIslandBuilder
 from Algorithms.TileIslandBuilder import IslandBuildMode, IslandNamer
-from Behavior.ArmyInterceptor import InterceptionOptionInfo
+from Behavior.ArmyInterceptor import InterceptionOptionInfo, ThreatBlockInfo
 from BehaviorAlgorithms import IterativeExpansion, FlowExpansion
 from BehaviorAlgorithms.FlowExpansion import ArmyFlowExpanderV2
 from BehaviorAlgorithms.IterativeExpansion import ArmyFlowExpander, IslandFlowNode, FlowGraphMethod
@@ -3139,6 +3139,186 @@ player_index=0
         self.assertNoFriendliesKilled(map, general)
 
         self.assertNotEqual(general.player, playerMap.At(12, 10).player)
+
+
+    # ------------------------------------------------------------------
+    # Directed-repair / INFEASIBLE-feasibility unit tests.
+    # Tests/test_FlowExpansion.py::FlowExpansionTests.test_should_not_throw_ortools_infeasible_on_flow_expansion
+    # is the continuation-level repro; these are the fast direct-builder versions.
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _build_map_string(rows: list[list[str]]) -> str:
+        width = len(rows[0])
+        headerFooter = '|' + '    |' * (width - 1)
+        lines = [headerFooter]
+        for row in rows:
+            lines.append(''.join(cell.ljust(5) for cell in row).rstrip())
+        lines.append(headerFooter)
+        return '\n'.join(lines)
+
+    def _build_expander_for_rows(self, rows: list[list[str]]):
+        """Build map/builder/expander directly for a small ascii map; no game simulation."""
+        mapData = self._build_map_string(rows)
+        map, general, enemyGeneral = self.load_map_and_generals_from_string(mapData, 250, fill_out_tiles=False)
+        analysis = BoardAnalyzer(map, general)
+        analysis.rebuild_intergeneral_analysis(enemyGeneral, possibleSpawns=None)
+        builder = TileIslandBuilder(map, analysis.intergeneral_analysis)
+        builder.recalculate_tile_islands(enemyGeneral)
+        expander = ArmyFlowExpanderV2(map)
+        expander.method = method
+        expander.target_team = map.team_ids_by_player_index[enemyGeneral.player]
+        expander.enemy_general = enemyGeneral
+        return map, general, enemyGeneral, builder, expander
+
+    def test_directed_repair_initial_scc_demand_deficit_and_view_info(self):
+        # Tests/test_FlowExpansion.py::FlowExpansionTests.test_should_not_throw_ortools_infeasible_on_flow_expansion:
+        # the (2,1)/(1,2)/(1,3)/(2,3) neutral pocket plus the friendly a3 at (2,2) is entirely
+        # surrounded by friendly main land; blocking every entrance arc directionally INTO the
+        # pocket makes it an initial SCC with net -2 demand, which used to solve INFEASIBLE.
+        rows = [
+            ['aG1', 'a5', 'a1', 'b1', 'bG1'],
+            ['a1',  'a1', '',   'M',  'b1'],
+            ['M',   '',   'a3', 'M',  'b1'],
+            ['M',   '',   '',   'M',  'b1'],
+        ]
+        self.begin_capturing_logging()
+
+        # Healthy control: no threat blocks, no repair, no viewInfo line.
+        map, general, enemyGeneral, builder, expander = self._build_expander_for_rows(rows)
+        healthy_view_info = ViewInfo(None, map)
+        expander._ensure_flow_graph_exists(builder, turns=50, view_info=healthy_view_info)
+        self.assertFalse(expander.flow_graph.infeasible_repair_triggered)
+        self.assertFalse(any(line.startswith('FE flow repair:') for line in healthy_view_info.infoLines))
+
+        # Blocked: every entrance into the pocket is one-way threat-blocked.
+        map, general, enemyGeneral, builder, expander = self._build_expander_for_rows(rows)
+        tile11 = map.At(1, 1)
+        tile20 = map.At(2, 0)
+        block11 = ThreatBlockInfo(tile11, amount_needed_to_block=1)
+        block11.add_blocked_destination(map.At(2, 1))
+        block11.add_blocked_destination(map.At(1, 2))
+        block20 = ThreatBlockInfo(tile20, amount_needed_to_block=1)
+        block20.add_blocked_destination(map.At(2, 1))
+        expander.threat_blocking_tiles = {tile11: block11, tile20: block20}
+        view_info = ViewInfo(None, map)
+        # Must not raise OrToolsSolveError: the condensation-DAG min-cut repair injects the
+        # starved pocket from the fake node.
+        expander._ensure_flow_graph_exists(builder, turns=50, view_info=view_info)
+
+        flow_graph = expander.flow_graph
+        self.assertTrue(flow_graph.infeasible_repair_triggered)
+        # The inject anchor must be the friendly a3 island inside the pocket (the
+        # friendly-facing anchor), not one of the neutral pocket islands.
+        a3_island = builder.tile_island_lookup.raw[map.At(2, 2).tile_index]
+        self.assertEqual({a3_island.unique_id}, flow_graph.infeasible_repair_sink_islands)
+        self.assertEqual(set(), flow_graph.infeasible_repair_source_islands)
+        self.assertTrue(
+            any(line.startswith('FE flow repair:') for line in view_info.infoLines),
+            f'expected an FE flow repair viewInfo line, got: {view_info.infoLines}')
+
+    def test_directed_repair_terminal_scc_surplus_points_toward_enemy(self):
+        # The friendly a15/N1/a10 pocket in the middle of the corridor can receive flow but
+        # cannot send any out (both exits one-way threat-blocked), trapping +23 net supply in
+        # a terminal SCC. The repair must drain ONLY at the a10 island bordering enemy land,
+        # so interior islands flow towards enemy land along the real border instead of every
+        # source draining in place.
+        rows = [
+            ['aG1', 'a1', 'N1', 'a15', 'N1', 'a10', 'b1', 'bG1'],
+        ]
+        self.begin_capturing_logging()
+        map, general, enemyGeneral, builder, expander = self._build_expander_for_rows(rows)
+        tile30 = map.At(3, 0)
+        tile50 = map.At(5, 0)
+        block30 = ThreatBlockInfo(tile30, amount_needed_to_block=15)
+        block30.add_blocked_destination(map.At(2, 0))
+        block50 = ThreatBlockInfo(tile50, amount_needed_to_block=10)
+        block50.add_blocked_destination(map.At(6, 0))
+        expander.threat_blocking_tiles = {tile30: block30, tile50: block50}
+        view_info = ViewInfo(None, map)
+        expander._ensure_flow_graph_exists(builder, turns=50, view_info=view_info)
+
+        flow_graph = expander.flow_graph
+        self.assertTrue(flow_graph.infeasible_repair_triggered)
+        a10_island = builder.tile_island_lookup.raw[tile50.tile_index]
+        a15_island = builder.tile_island_lookup.raw[tile30.tile_index]
+        self.assertEqual(
+            {a10_island.unique_id}, flow_graph.infeasible_repair_source_islands,
+            'only the enemy-closest pocket island may drain; interior islands must flow towards enemy land')
+        self.assertNotIn(a15_island.unique_id, flow_graph.infeasible_repair_source_islands)
+        self.assertEqual(set(), flow_graph.infeasible_repair_sink_islands)
+
+    def test_directed_repair_multi_scc_chain_cut(self):
+        # Chain topology: SCC_A(a3, +2) -> SCC_B(five neutral blanks, -5) -> main. Two one-way
+        # threat barriers (x1 -> x0 and x6 -> x5) remove every backward arc, so B can only be
+        # fed the 2 army A exports while its remaining 3 demand is unreachable from main --
+        # a cut the old single-terminal-SCC repair could not see. The condensation-DAG min-cut
+        # repair must solve it cleanly.
+        rows = [
+            ['a3', '', '', '', '', '', 'b1', 'bG1', 'a1', 'aG1'],
+        ]
+        self.begin_capturing_logging()
+        map, general, enemyGeneral, builder, expander = self._build_expander_for_rows(rows)
+        tile10 = map.At(1, 0)
+        tile60 = map.At(6, 0)
+        block10 = ThreatBlockInfo(tile10, amount_needed_to_block=1)
+        block10.add_blocked_destination(map.At(0, 0))
+        block60 = ThreatBlockInfo(tile60, amount_needed_to_block=1)
+        block60.add_blocked_destination(map.At(5, 0))
+        expander.threat_blocking_tiles = {tile10: block10, tile60: block60}
+        view_info = ViewInfo(None, map)
+        # Must not raise OrToolsSolveError.
+        expander._ensure_flow_graph_exists(builder, turns=50, view_info=view_info)
+
+        flow_graph = expander.flow_graph
+        self.assertTrue(flow_graph.infeasible_repair_triggered)
+        self.assertGreater(len(flow_graph.infeasible_repair_sink_islands), 0)
+        self.assertTrue(
+            any(line.startswith('FE flow repair:') for line in view_info.infoLines),
+            f'expected an FE flow repair viewInfo line, got: {view_info.infoLines}')
+
+    def test_prune_obstacle_walled_pocket_from_flow_graph(self):
+        # The neutral pocket at (3,1)/(3,2) is walled off behind mountains and the costly
+        # neutral N40 at (2,1): the pathable flood crosses the costly neutral so the pocket
+        # IS in pathable_tiles, but the costly tile forms no island, so the pocket's island
+        # component contains zero friendly islands and must be pruned from the flow graph
+        # entirely rather than fed impossible demand or routed through obstacles.
+        rows = [
+            ['aG1', 'a5', 'a1',  'M', 'b1', 'bG1'],
+            ['a1',  'a1', 'N40', '',  'M',  'b1'],
+            ['a1',  'a1', 'M',   '',  'M',  'b1'],
+            ['a1',  'a1', 'M',   'M', 'M',  'b1'],
+        ]
+        self.begin_capturing_logging()
+        map, general, enemyGeneral, builder, expander = self._build_expander_for_rows(rows)
+        expander._ensure_flow_graph_exists(builder, turns=50)
+
+        pocket_tile_one = map.At(3, 1)
+        pocket_tile_two = map.At(3, 2)
+        # The scenario only tests the component prune if the pocket survived the pathable check.
+        self.assertIn(pocket_tile_one, map.pathable_tiles)
+        self.assertIn(pocket_tile_two, map.pathable_tiles)
+        pocket_island_one = builder.tile_island_lookup.raw[pocket_tile_one.tile_index]
+        pocket_island_two = builder.tile_island_lookup.raw[pocket_tile_two.tile_index]
+        self.assertIsNotNone(pocket_island_one)
+        self.assertIsNotNone(pocket_island_two)
+
+        graph_data = expander._ortools_finder.graph_data_no_neut
+        self.assertNotIn(pocket_island_one.unique_id, graph_data.demand_lookup)
+        self.assertNotIn(pocket_island_two.unique_id, graph_data.demand_lookup)
+        graph_node_ids = set(graph_data.idx_to_node.values())
+        self.assertNotIn(pocket_island_one.unique_id, graph_node_ids)
+        self.assertNotIn(-pocket_island_one.unique_id, graph_node_ids)
+        self.assertNotIn(pocket_island_two.unique_id, graph_node_ids)
+        self.assertNotIn(-pocket_island_two.unique_id, graph_node_ids)
+        arc_node_ids = set()
+        for start, end in zip(graph_data.start_nodes, graph_data.end_nodes):
+            arc_node_ids.add(graph_data.idx_to_node[int(start)])
+            arc_node_ids.add(graph_data.idx_to_node[int(end)])
+        self.assertNotIn(pocket_island_one.unique_id, arc_node_ids)
+        self.assertNotIn(-pocket_island_one.unique_id, arc_node_ids)
+        self.assertNotIn(pocket_island_two.unique_id, arc_node_ids)
+        self.assertNotIn(-pocket_island_two.unique_id, arc_node_ids)
 
 # 51f, 72p, 5ig as of cleaning up all the hyperverbose logs. Still in the middle of figuring out why flow expand routes like dogshit
 # 65f, 79p, 6ig - 26-07-08 v rolled back, baseline.

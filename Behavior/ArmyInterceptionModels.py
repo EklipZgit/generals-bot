@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import typing
+from collections import deque
 from dataclasses import dataclass
 
 import logbook
@@ -10,7 +11,7 @@ from Interfaces import MapMatrixInterface, TilePlanInterface
 from Interfaces.TilePlanInterface import PathMove
 from Models import Move
 from Path import Path
-from base.client.map import Tile
+from base.client.map import MapBase, Tile
 
 # TODO remove me once things fixed
 DEBUG_BYPASS_BAD_INTERCEPTIONS = True
@@ -24,6 +25,83 @@ GENERAL_CAP_VALUE = 8.0
 OWNED_CITY_CAP_VALUE_BONUS = 5
 # needs to be high enough to outperform normal expand, or normal expand will try to skip the intercept in favor of dodging the army for captures lmao
 RECAPTURE_VALUE = 2.1
+
+
+# Tests/test_FlowExpansion.py::FlowExpansionTests.test_should_make_full_use_of_army
+# (live Nlre3Gi9F t132): the abstract one-capture-per-turn recapture extension is
+# only valid while contiguous target-team ground exists to capture. Without this
+# cap, a 32-army stack was priced as if a dead-end eight-tile enemy salient could
+# feed fourteen recaptures, outbidding the deep westward capture line.
+def get_contiguous_target_recapture_capacity(
+        map: MapBase,
+        pathTiles: typing.Sequence[Tile],
+        targetPlayer: int,
+        maxUsefulTiles: int) -> int:
+    """Bound abstract post-intercept recaptures to the enemy component actually reachable.
+
+    The recapture extension assumes one target-team capture per turn. That is only
+    possible while the intercept tail is inside (or adjacent to) contiguous target-team
+    ground; a dead-end incursion surrounded by friendly tiles/mountains cannot keep
+    feeding captures merely because the intercepting army is large. When no such
+    current target-team ground exists, the projected recaptures are future incursion
+    tiles rather than counterattacks into existing enemy land, so this ownership-based
+    bound deliberately leaves the legacy army/round-turn cap unchanged.
+    """
+    if maxUsefulTiles <= 0 or len(pathTiles) == 0:
+        return 0
+
+    pathTileSet = set(pathTiles)
+    pathTargetTiles = {
+        tile for tile in pathTileSet
+        if map.is_tile_on_team_with(tile, targetPlayer)
+    }
+    tail = pathTiles[-1]
+    if map.is_tile_on_team_with(tail, targetPlayer):
+        startTiles = [tail]
+    else:
+        startTiles = [
+            tile for tile in tail.movableNoObstacles
+            if map.is_tile_on_team_with(tile, targetPlayer)
+        ]
+
+    # UnitTests/test_ArmyInterceptionUnit.py::ArmyInterceptionUnitTests.test_should_value_recaptures_properly:
+    # when the intercept tail is still inside friendly land, the projected recaptures are
+    # primarily tiles the inbound enemy is about to capture before the collision, not
+    # currently target-owned ground. This helper cannot bound that future incursion
+    # geometry from ownership alone, so leave the legacy army/round-turn bound intact
+    # rather than incorrectly reducing those recaptures to zero.
+    if len(startTiles) == 0:
+        return maxUsefulTiles
+
+    visited: set[Tile] = set()
+    bestCapacity = 0
+    # Once a component is this large, it certainly contains maxUsefulTiles
+    # never-before-captured targets even if every explicit path target belongs to it.
+    enoughComponentSize = maxUsefulTiles + len(pathTargetTiles)
+    for startTile in startTiles:
+        if startTile in visited:
+            continue
+        componentSize = 0
+        explicitPathTargetCount = 0
+        queue: deque[Tile] = deque((startTile,))
+        visited.add(startTile)
+        while len(queue) > 0:
+            tile = queue.popleft()
+            componentSize += 1
+            if tile in pathTargetTiles:
+                explicitPathTargetCount += 1
+            if componentSize >= enoughComponentSize:
+                return maxUsefulTiles
+            for nextTile in tile.movableNoObstacles:
+                if nextTile in visited or not map.is_tile_on_team_with(nextTile, targetPlayer):
+                    continue
+                visited.add(nextTile)
+                queue.append(nextTile)
+        bestCapacity = max(bestCapacity, componentSize - explicitPathTargetCount)
+        if bestCapacity >= maxUsefulTiles:
+            return maxUsefulTiles
+
+    return min(bestCapacity, maxUsefulTiles)
 
 
 class ThreatValueInfo(object):

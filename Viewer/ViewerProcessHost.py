@@ -9,6 +9,7 @@ from multiprocessing.context import DefaultContext
 import multiprocessing as mp
 from multiprocessing.managers import SyncManager
 from multiprocessing.process import BaseProcess
+from threading import Thread
 
 import logbook
 
@@ -53,7 +54,8 @@ class ViewerHost(object):
         self.mgr: SyncManager = mgr
         if self.mgr is None:
             logbook.info("getting mp manager")
-            self.mgr = ctx.Manager()
+            self.mgr = SyncManager(ctx=ctx)
+            self.mgr.start(initializer=_watch_manager_owner)
             logbook.info("getting mgr queues")
         self._update_queue: "Queue[typing.Tuple[ViewInfo | None, MapBase | None, bool]]" = self.mgr.Queue()
         self._viewer_event_queue: "Queue[typing.Tuple[str, typing.Any]]" = self.mgr.Queue()
@@ -329,6 +331,21 @@ class DebugLiveViewerHost(object):
             time.sleep(0.1)
 
         self._clicked = False
+
+
+# UnitTests/test_ViewerHostFailFast.py::ViewerHostShutdownTests.test_private_manager_exits_when_owner_is_terminated:
+# The manager ignores SIGINT and its normal shutdown finalizer lives in the test runner.
+def _watch_manager_owner() -> None:
+    """Exit a private viewer manager if its owning process is terminated."""
+    owner = mp.parent_process()
+    assert owner is not None
+
+    def exit_when_owner_exits() -> None:
+        """Wait on the owner's process sentinel before exiting the orphaned server."""
+        owner.join()
+        os._exit(0)
+
+    Thread(target=exit_when_owner_exits, daemon=True).start()
 
 
 def _run_main_viewer_loop(

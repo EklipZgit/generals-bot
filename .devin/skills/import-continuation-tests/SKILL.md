@@ -26,8 +26,10 @@ From `C:\src\generals-bot` (requires `..\run_config.txt`):
 ```powershell
 . .\game-result-analysis-utils.ps1
 "C:\GeneralsLogs\GroupedLogs\<folder>\<turn>.txtmap" | Create-TestContinuingGameFrom -TestCategory AllIn -TestName should_xyz
-# -MovesTurns N (default 25) controls how many post-turn moves get captured;
-#  0 disables capture entirely.
+# -MovesTurns N (default 30) controls how many post-turn moves get captured;
+#  0 disables capture entirely. When -MovesTurns is omitted the generated sim
+#  uses turns=5 while still importing 30 replay moves; explicitly passing
+#  -MovesTurns N (with N > 0) also sets the generated sim's turns=N.
 ```
 
 Use only the root entrypoint above. Its internal PowerShell formatting/classification
@@ -38,7 +40,7 @@ What it does:
 - Copies the bot-perspective `<turn>.txtmap` into `Tests/GameContinuationEntries/<TestName>___<replayId>---<playerIndex>--<turn>.txtmap`.
 - Dumps the replay TRUE map as a sibling `...truemap.txtmap` via `Invoke-ReplayTrueMapDump`.
 - Records every move each player actually executed over the next `MovesTurns`
-  turns (default 25) from the replay, and emits them as `queue_player_moves_str`
+  turns (default 30) from the replay, and emits them as `queue_player_moves_str`
   lines in the generated test — opponents' lines active, the bot's own real line
   commented out. Straight same-axis runs are emitted in the parser's multi-tile
   shorthand (`1,0->4,0`, not `1,0->2,0->3,0->4,0`).
@@ -69,7 +71,7 @@ map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, <turn>, fil
 rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=<turn>)
 self.enable_search_time_limits_and_disable_debug_asserts()
 simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
-# replay moves for the 25 turns after turn <turn>
+# replay moves for the 30 turns after turn <turn>
 simHost.queue_player_moves_str(enemyGeneral.player, 'x,y->x,y  none  ...')  # replay moves: <enemy username> (1v1 form)
 # simHost.queue_player_moves_str(general.player, 'x,y->x,y  ...')  # replay line for <bot username>
 bot = self.get_debug_render_bot(simHost, general.player)

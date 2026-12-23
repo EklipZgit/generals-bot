@@ -14,6 +14,7 @@ N# = a neutral tile with army on it
 Bot state data is below the second |  |  |  |  |  | and is ignored when loading MAPs but not when loading BOTs.
 """
 import pathlib
+import re
 import typing
 
 from Army import Army, FogTileRevert
@@ -348,6 +349,9 @@ class TextMapLoader(object):
 
         return ':'.join(armyStrs)
 
+    _SERIALIZED_PATH_METADATA_REGEX: re.Pattern[str] = re.compile(
+        r'^\[(?P<value>-?\d+(?:\.\d+)?)a(?:\s+(?P<econValue>-?\d+(?:\.\d+)?)v)?\s+\d+t\]\s+(?P<moves>.+)$')
+
     @staticmethod
     def parse_path(map: MapBase, pathStr: str) -> Path | None:
         if pathStr == "None":
@@ -355,9 +359,26 @@ class TextMapLoader(object):
         # [28 len 3] 7,18 -> 6,18 -> 6,17 -> 5,17
 
         try:
-            _, path = pathStr.split('] ')
+            pathValue: float = 0.0
+            econValue = 0.0
+            metadataMatch = TextMapLoader._SERIALIZED_PATH_METADATA_REGEX.match(pathStr)
+            if metadataMatch is not None:
+                path = metadataMatch.group('moves')
+                valueRaw = metadataMatch.group('value')
+                pathValue = int(valueRaw) if '.' not in valueRaw else float(valueRaw)
+                econValueRaw = metadataMatch.group('econValue')
+                if econValueRaw is not None:
+                    econValue = float(econValueRaw)
+            else:
+                _, path = pathStr.split('] ')
 
-            resultPath = Path()
+            # UnitTests/test_TextMapLoader.py::TextMapLoaderUnitTests.test_parse_path_restores_army_remaining_and_econ_value
+            # Path.__str__ prefixes every serialized path with the army remaining at path completion
+            # (and optionally econ value). Expected-enemy-path threat evaluation uses that terminal
+            # army to decide whether a path is a kill/econ threat, so dropping it on resume turns a
+            # real 11-remnant invasion path into a harmless zero-value line.
+            resultPath = Path(pathValue)
+            resultPath.econValue = econValue
             for tileStr in path.split('->'):
                 xStr, yStr = tileStr.split(',')
                 yStr = yStr.lower().strip()
@@ -375,6 +396,23 @@ class TextMapLoader(object):
             # TODO handle other gather capture plan types?
 
             return None
+
+    @staticmethod
+    def load_last_moved_tiles(map: MapBase, data: typing.Dict[str, str]) -> None:
+        """Restore authoritative per-tile movement completion timestamps serialized in LastMovedTiles."""
+        if 'LastMovedTiles' not in data:
+            return
+        lastMovedData = data['LastMovedTiles']
+        for tileTurnPair in lastMovedData.split(','):
+            if ':' not in tileTurnPair:
+                continue
+            tileIdx, turn = tileTurnPair.split(':')
+            tile = map.At(int(tileIdx) % map.cols, int(tileIdx) // map.cols)
+            # UnitTests/test_BotSerialization.py::BotSerializationTests.test_last_moved_tiles_survive_txtmap_resume:
+            # tile.lastMovedTurn is movement-completion recency, not the army tracker's decision-turn
+            # clock. It drives whether pathing may immediately reuse a stack, so a resume cannot treat
+            # the already-written LastMovedTiles key as optional decoration.
+            tile.lastMovedTurn = int(turn)
 
     @staticmethod
     def load_armies(map: MapBase, data: typing.Dict[str, str]) -> typing.Dict[Tile, Army]:
@@ -599,6 +637,10 @@ class TextMapLoader(object):
             # Half-rate land captures can contribute fractional hostility.
             if f'{char}AggressionFactor' in data:
                 player.aggression_factor = float(data[f'{char}AggressionFactor'])
+            # Tests/test_FFA.py::FFATests.test_should_take_safe_cities_and_expand_twos_while_turtling:
+            # legacy fixtures omit this pairwise fighting inference and correctly default to -1.
+            if f'{char}FightingWithPlayer' in data:
+                player.fighting_with_player = int(data[f'{char}FightingWithPlayer'])
             if f'{char}Delta25Tiles' in data:
                 player.delta25tiles = int(data[f'{char}Delta25Tiles'])
             if f'{char}Delta25Score' in data:

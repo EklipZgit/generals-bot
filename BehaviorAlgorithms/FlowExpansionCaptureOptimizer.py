@@ -178,6 +178,41 @@ def _validate_schedule(
     return end_excess, sent_log
 
 
+def calculate_schedule_terminal_unused_army(
+        moves: typing.Sequence[Move],
+        player: int,
+        map: MapBase,
+        army_at: typing.Callable[[Tile], int],
+) -> int | None:
+    """Project the surplus army left on terminal destinations of an exact move schedule.
+
+    Tests/test_BotBehavior.py::BotBehaviorTests.test_should_not_waffle_about_need_to_kill_tiles:
+    opportunistic multi-move expansion may commit only when it actually uses the army it
+    spends. This prices the same terminal excess the capture optimizer validates: a
+    destination that never departs later in the schedule contributes max(0, army - 1),
+    while pass-through tiles and post-departure production behind the route do not count
+    as stranded route army. Returns None when the schedule itself is illegal.
+    """
+    flat_moves = list(moves)
+    terminal_dests: set[Tile] = set()
+    for index, move in enumerate(flat_moves):
+        if not any(later.source is move.dest for later in flat_moves[index + 1:]):
+            terminal_dests.add(move.dest)
+
+    checked = _validate_schedule(
+        flat_moves,
+        player,
+        map,
+        army_at,
+        len(flat_moves),
+        terminal_dests,
+    )
+    if checked is None:
+        return None
+    end_excess, _sent_log = checked
+    return sum(end_excess.values())
+
+
 def _bfs_candidates(
         src: Tile,
         nxt: Tile,

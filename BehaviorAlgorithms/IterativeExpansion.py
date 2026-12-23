@@ -2212,6 +2212,10 @@ class ArmyFlowExpander(object):
 
         i = 0
         for move in bestOpt.get_move_list():
+            # UnitTests/FlowExpansionSubtests/test_FlowExpansion_GreedyKnapsack.py::test_render_flow_plan_draws_moves_around_wait_slot:
+            # First-25 waits occupy plan turns but have no path to render.
+            if move is None:
+                continue
             path = Path.from_move(move)
             viewInfo.color_path(PathColorer(
                 path,

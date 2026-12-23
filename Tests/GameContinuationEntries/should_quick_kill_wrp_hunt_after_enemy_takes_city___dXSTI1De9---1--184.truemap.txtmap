@@ -1,0 +1,60 @@
+|   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   
+    M               M                   M       M               M   M       C46
+M       C45                     M   M       M       M
+            M   M   M   M               M   b2  b2  b1  b1  M   b2  M   b2  b2
+        M                       M           b2      M   b1  b2  b2  M   b2  C43
+        M   M   M       M       M       b1  b1  b1  b1  b1  b1  b1  b1  bG6 b2
+    M   M           b1  b1  b1  b2  b1  b1  b1  b2  b1  b1  b1  M       b1  b1
+                M       M   b3  b2      b1  b2  b2  b2  b2  b1  b2  M   b1  b1
+        M   M   M           b1      C47 b2  b2  M           b1  b2  b2  M   b2
+M       M               M   b1          M   b2      M   b1  b1  b2  C40
+M           M   M   M       b1      M       b2  b2      M   b1  b2  b2  M
+    M                           C47     b1  b2  b2  b2  b3  b61 b1  M       M
+                    M       M       b1  b1  b2  a11 b2      M   b1  a2      C44
+C45             a1  a1  a1  a1  a1  a2  a2  C40 a2  M           M   a2  M
+                        M   M   a1  a2  M   a2  a2  M           M   a2  a2  a2
+        M   a1  a1  M   a1  M   M   a2  a2  a2          a2  a2  a2  a2  M
+    M   a1  a1  a1  a1  a1  a2  a2  a2  a2  M   a3  M   a2  M           M
+    M   a1  a1  a1  a1  a1  a2  a2  a2  a2  a3  a1  a2  a2  a2  a2
+    a1  a1  a1  M   a1  a1  a1  a1  a1  a1  a3  a1  M   a2  M
+        a1  a1  a1  a1  a1  C46 a2  aC4 a1  a1  aG3 a2  a2  M   M
+|   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   
+turn=184
+player_index=1
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=0
+mode=1v1
+aUsername=EklipZ
+aStars=70
+aScore=134
+aTiles=78
+aStandingArmy=56
+aCityCount=2
+aGeneral=12,18
+aDead=False
+aLeftGame=False
+aLeftGameTurn=-1
+aAggressionFactor=131.5
+aDelta25Tiles=10
+aDelta25Score=16
+aCityGainedTurn=184
+aCityLostTurn=0
+aLastSeenMoveTurn=154
+aKnowsKingLocation=False
+bUsername=Human.exe
+bStars=68
+bScore=179
+bTiles=76
+bStandingArmy=103
+bCityCount=1
+bGeneral=18,4
+bDead=False
+bLeftGame=True
+bLeftGameTurn=421
+bAggressionFactor=0
+bDelta25Tiles=18
+bDelta25Score=58
+bCityGainedTurn=0
+bCityLostTurn=0
+bLastSeenMoveTurn=184
+bKnowsKingLocation=False

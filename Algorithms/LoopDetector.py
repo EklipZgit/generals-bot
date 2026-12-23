@@ -331,10 +331,10 @@ class LoopDetector:
     def compute_exploitability_factor(total_exploitability: int) -> float:
         """
         Convert a summed exploitability number into the distance multiplier used by
-        CityAnalyzer viability: factor = (32 + exploitability) / 32. The factor multiplies the
-        enemy side of the distance-between-generals scale - e.g. 16 -> 1.5x, 64 -> 3x.
+        CityAnalyzer viability: factor = (64 + exploitability) / 64. The factor multiplies the
+        enemy side of the distance-between-generals scale - e.g. 16 -> 1.25x, 64 -> 2x.
         """
-        return (32 + total_exploitability) / 32
+        return (64 + total_exploitability) / 64
 
     @staticmethod
     def get_relevant_loop_check_targets(
@@ -627,13 +627,21 @@ class LoopDetector:
         interior. Impassable cells never flood (and can never be slid onto anyway).
         """
         min_x, max_x, min_y, max_y = bounds
-        exterior: typing.Set[Tile] = set()
+        # Tests/test_Performance.py::PerformanceTests.test_should_pick_turn_150_move_within_budget_continuous:
+        # relaxation evaluates this flood once per candidate. Tile.__hash__ is a Python method,
+        # so use unique tile_index keys for the hot ring/exterior membership sets; the public
+        # return type and exact tile membership are unchanged.
+        ring_indices = {tile.tile_index for tile in ring_set}
+        exterior_indices: set[int] = set()
         queue: typing.Deque[Tile] = deque()
 
         def _seed(tile: Tile | None):
-            if tile is None or tile.isObstacle or tile in ring_set or tile in exterior:
+            if tile is None or tile.isObstacle:
                 return
-            exterior.add(tile)
+            tile_index = tile.tile_index
+            if tile_index in ring_indices or tile_index in exterior_indices:
+                return
+            exterior_indices.add(tile_index)
             queue.append(tile)
 
         for x in range(min_x, max_x + 1):
@@ -646,18 +654,22 @@ class LoopDetector:
         while queue:
             cur = queue.popleft()
             for neighbor in cur.movableNoObstacles:
-                if neighbor in exterior or neighbor in ring_set:
+                neighbor_index = neighbor.tile_index
+                if neighbor_index in exterior_indices or neighbor_index in ring_indices:
                     continue
                 if not (min_x <= neighbor.x <= max_x and min_y <= neighbor.y <= max_y):
                     continue
-                exterior.add(neighbor)
+                exterior_indices.add(neighbor_index)
                 queue.append(neighbor)
 
         interior: typing.Set[Tile] = set()
         for x in range(min_x, max_x + 1):
             for y in range(min_y, max_y + 1):
                 tile = self.map.GetTileModifierSafe(x, y)
-                if tile is None or tile.isObstacle or tile in ring_set or tile in exterior:
+                if tile is None or tile.isObstacle:
+                    continue
+                tile_index = tile.tile_index
+                if tile_index in ring_indices or tile_index in exterior_indices:
                     continue
                 interior.add(tile)
         return interior
@@ -673,13 +685,18 @@ class LoopDetector:
         outside is not 'enclosed'); unreachable impassable cells are enclosed.
         """
         min_x, max_x, min_y, max_y = bounds
-        exterior: typing.Set[Tile] = set()
+        # Same exact tile-index membership optimization as _interior_passable above.
+        ring_indices = {tile.tile_index for tile in ring_set}
+        exterior_indices: set[int] = set()
         queue: typing.Deque[Tile] = deque()
 
         def _seed(tile: Tile | None):
-            if tile is None or tile in ring_set or tile in exterior:
+            if tile is None:
                 return
-            exterior.add(tile)
+            tile_index = tile.tile_index
+            if tile_index in ring_indices or tile_index in exterior_indices:
+                return
+            exterior_indices.add(tile_index)
             queue.append(tile)
 
         for x in range(min_x, max_x + 1):
@@ -691,21 +708,32 @@ class LoopDetector:
 
         while queue:
             cur = queue.popleft()
-            for neighbor in cur.movable:
-                if neighbor in exterior or neighbor in ring_set:
+            # UnitTests/test_LoopDetector.py::test_enclosed_impassables__discovered_exterior_mountains_do_not_drop_band -
+            # Tile.update strips newly discovered mountains from neighboring movable lists, while
+            # undiscovered TILE_OBSTACLE predictions remain present. This flood must use the grid,
+            # not movable, or exterior discovered mountains become unreachable and look enclosed.
+            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                neighbor = self.map.GetTileModifierSafe(cur.x + dx, cur.y + dy)
+                if neighbor is None:
+                    continue
+                neighbor_index = neighbor.tile_index
+                if neighbor_index in exterior_indices or neighbor_index in ring_indices:
                     continue
                 if not (min_x <= neighbor.x <= max_x and min_y <= neighbor.y <= max_y):
                     continue
-                exterior.add(neighbor)
+                exterior_indices.add(neighbor_index)
                 queue.append(neighbor)
 
         enclosed: typing.Set[Tile] = set()
         for x in range(min_x, max_x + 1):
             for y in range(min_y, max_y + 1):
                 tile = self.map.GetTileModifierSafe(x, y)
-                if tile is None or not tile.isObstacle or tile in ring_set:
+                if tile is None or not tile.isObstacle:
                     continue
-                if tile not in exterior:
+                tile_index = tile.tile_index
+                if tile_index in ring_indices:
+                    continue
+                if tile_index not in exterior_indices:
                     enclosed.add(tile)
         return enclosed
 

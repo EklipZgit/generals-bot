@@ -43,9 +43,9 @@ def _get_tile_minimization_map_for_segment(tile_minimization_maps: typing.Sequen
 
 
 class CityExpansionPlan(object):
-    def __init__(self, tile_captures: int, plan_paths: typing.List[Path | None], launch_turn: int, core_tile: Tile):
+    def __init__(self, tile_captures: float, plan_paths: typing.List[Path | None], launch_turn: int, core_tile: Tile):
         self.core_tile: Tile = core_tile
-        self.tile_captures: int = tile_captures
+        self.tile_captures: float = tile_captures
         self.launch_turn: int = launch_turn
         if plan_paths is None:
             plan_paths = []
@@ -57,6 +57,53 @@ class CityExpansionPlan(object):
             for t in p.tileList:
                 if t.isDesert:
                     self.intended_deserts.add(t)
+
+
+# Tests/test_Expansion.py::ExpansionTests.test_should_value_all_city_capture_plan_segments:
+# city_expand_plan is cross-turn decision state, so it must round-trip through txtmap
+# instead of being dropped on resume and replaced by test-only reconstruction code.
+# Format: <tileCaptures>,<launchTurn>,<coreX>,<coreY>|<path>|<path>|... where each
+# path is Path.to_move_string() and literal N is a serialized wait slot.
+def serialize_city_expansion_plan(plan: CityExpansionPlan | None) -> str:
+    """Serialize the complete ordered city/F25 plan, including wait slots and half-move flags."""
+    if plan is None or len(plan.plan_paths) == 0:
+        return ''
+    path_tokens: list[str] = []
+    for path in plan.plan_paths:
+        path_tokens.append('N' if path is None else path.to_move_string())
+    return (
+        f'{plan.tile_captures},{plan.launch_turn},{plan.core_tile.x},{plan.core_tile.y}'
+        f'|{"|".join(path_tokens)}'
+    )
+
+
+def deserialize_city_expansion_plan(map: MapBase, raw: str) -> CityExpansionPlan | None:
+    """Deserialize a plan written by serialize_city_expansion_plan, raising on malformed state."""
+    if raw == '':
+        return None
+    sections = raw.split('|')
+    header = sections[0].split(',')
+    if len(header) != 4 or len(sections) == 1:
+        raise ValueError(f'Malformed serialized city expansion plan: {raw}')
+    tile_captures = float(header[0])
+    launch_turn = int(header[1])
+    core_tile = map.GetTile(int(header[2]), int(header[3]))
+    plan_paths: list[Path | None] = []
+    for path_token in sections[1:]:
+        if path_token == 'N':
+            plan_paths.append(None)
+            continue
+        path = Path()
+        for tile_token in path_token.split('->'):
+            x_str, y_str = tile_token.split(',')
+            y_str = y_str.lower().strip()
+            move_half = False
+            if y_str.endswith('z'):
+                move_half = True
+                y_str = y_str[:-1]
+            path.add_next(map.GetTile(int(x_str), int(y_str)), move_half)
+        plan_paths.append(path)
+    return CityExpansionPlan(tile_captures, plan_paths, launch_turn, core_tile)
 
 def get_start_expand_captures(
         map: MapBase,

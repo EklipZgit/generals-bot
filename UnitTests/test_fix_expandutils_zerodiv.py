@@ -193,7 +193,7 @@ class ExpandUtilsZeroDivRegressionTests(unittest.TestCase):
 
         with patch.object(ExpandUtils, '_try_include_alt_sourced_path', return_value=None), \
                 patch.object(ExpandUtils, 'find_optimal_expansion_path_to_move_first', return_value=normalOpt), \
-                patch.object(ExpandUtils, '_get_capture_counts', return_value=(0, 0, 0, set())):
+                patch.object(ExpandUtils, '_get_capture_counts', return_value=ExpandUtils.CaptureCounts(0, 0, 0, 0, 0, 0, set())):
             plan = ExpandUtils.get_round_plan_with_expansion(
                 map_stub,
                 skipKnapsacking=True,
@@ -201,6 +201,32 @@ class ExpandUtilsZeroDivRegressionTests(unittest.TestCase):
 
         self.assertIs(normalOpt, plan.selected_option)
         self.assertIn(zeroLenOpt, plan.all_paths)
+
+    def test_zero_turn_value_override_does_not_divide_by_zero(self):
+        """A zero-length in-place city option uses the same max(length, 1) v/t convention during selection."""
+        cityTile = _StubTile(tile_index=1, x=1, y=0, visible=True, player=-1, army=42,
+                             isCity=True, discovered=True)
+        zeroLenOpt = _StubPath([cityTile], length=0, econ_value=42.0)
+        normalOpt = _StubPath(
+            [_StubTile(tile_index=2, x=2, y=0, player=0, army=5), _StubTile(tile_index=3, x=3, y=0)],
+            length=1,
+            econ_value=4.0)
+        mapStub = SimpleNamespace(turn=173, remainingPlayers=4)
+        valueOverrides = {zeroLenOpt: (42.0, 0), normalOpt: (4.0, 1)}
+
+        selected = ExpandUtils.find_optimal_expansion_path_to_move_first(
+            mapStub,
+            [zeroLenOpt, normalOpt],
+            set(),
+            set(),
+            lambda path, negativeTiles: path.econValue,
+            10,
+            0,
+            [0],
+            None,
+            valueOverrides)
+
+        self.assertIs(zeroLenOpt, selected)
 
     def test_additional_options_zero_length_sort_knapsack(self):
         """
@@ -220,7 +246,7 @@ class ExpandUtilsZeroDivRegressionTests(unittest.TestCase):
                 patch.object(ExpandUtils, 'knapsack_multi_paths', return_value=([zeroLenOpt, normalOpt], 10.0)), \
                 patch.object(ExpandUtils, 'knapsack_multi_paths_no_crossover', return_value=([], 0.0)), \
                 patch.object(ExpandUtils, 'find_optimal_expansion_path_to_move_first', return_value=None), \
-                patch.object(ExpandUtils, '_get_capture_counts', return_value=(0, 0, 0, set())):
+                patch.object(ExpandUtils, '_get_capture_counts', return_value=ExpandUtils.CaptureCounts(0, 0, 0, 0, 0, 0, set())):
             plan = ExpandUtils.get_round_plan_with_expansion(
                 map_stub,
                 skipKnapsacking=False,

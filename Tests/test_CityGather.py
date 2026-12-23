@@ -6,6 +6,7 @@ from unittest.mock import patch
 import Gather
 from Gather.GatherCapturePlan import GatherCapturePlan
 from BotModules.BotCityOps import BotCityOps
+from BotModules.BotStateQueries import BotStateQueries
 from BehaviorAlgorithms import FlowExpansion
 from Path import Path
 from Models.Move import Move
@@ -2429,5 +2430,73 @@ class CityGatherTests(TestBase):
             any(city.player == general.player for city in cityCandidates),
             'should take neutral city 2,15 or 5,16 within 20 moves when behind on cities at the round start')
 
+    def test_should_capture_neutral_city_immediately_when_important_and_use_correct_tiles(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_capture_neutral_city_immediately_when_important_and_use_correct_tiles___dXSTI1De9---1--200.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_capture_neutral_city_immediately_when_important_and_use_correct_tiles___dXSTI1De9---1--200.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 200, fill_out_tiles=True)
 
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=200)
 
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 200
+        simHost.queue_player_moves_str(enemyGeneral.player, '12,16->12,14  none  11,13->12,13  10,14->12,14->12,13  13,16->14,16  15,16->14,16  16,16->17,16  none  17,12->17,13  19,13->17,13->17,14->14,14->14,15z  14,14->13,14  none  none  13,14->14,14->14,16')  # replay moves: EklipZ
+        # proof
+        # simHost.queue_player_moves_str(general.player, '11,3->11,2->14,2->14,3->16,3  16,2->16,4->18,4  18,2->19,2->19,3  18,3->18,4->19,4->19,3')  # replay line for Human.exe
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=16)
+        self.assertNoFriendliesKilled(map, general)
+
+        self.assertOwnedXY(19,3, 'pulling backwards 3s still caps this city in 16 so should cap it at least this fast')
+
+        # should not pull our forward attacking 3 line just to get the city a few turns earlier.
+        self.assertGreaterEqual(map.At(11,6).army, 3)
+        self.assertGreaterEqual(map.At(11,7).army, 3)
+        self.assertGreaterEqual(map.At(11,8).army, 3)
+        self.assertGreaterEqual(map.At(11,9).army, 3)
+        self.assertGreaterEqual(map.At(11,10).army, 3)
+        self.assertGreaterEqual(map.At(11,11).army, 3)
+        self.assertGreaterEqual(map.At(12,6).army, 3)
+        self.assertGreaterEqual(map.At(13,6).army, 3)
+        self.assertGreaterEqual(map.At(14,6).army, 3)
+
+    def test_should_pick_safe_neutral_city_or_all_in_instead_of_risky_city(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_pick_safe_neutral_city_or_all_in_instead_of_risky_city___e_zJWyXGz---1--150.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_pick_safe_neutral_city_or_all_in_instead_of_risky_city___e_zJWyXGz---1--150.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 150, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=150)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 15 turns after turn 150
+        simHost.queue_player_moves_str(enemyGeneral.player, '8,14->8,12  none  4,17->4,18->9,18  8,17->9,17  8,12->8,10  9,18->9,17->11,17')  # replay moves: Mbelek
+        # simHost.queue_player_moves_str(general.player, '12,4->12,5->11,5  11,2->10,2  9,6->10,6  9,2->9,3  6,13->6,11->5,11  4,8->3,8  5,3->5,2->7,2  8,9->8,10  15,7->16,7  7,2->8,2')  # replay line for Human.exe
+        # proof (note: fastest safe neutral capture on 9,5 a42 takes 17 turns; 15 turns leaves 9,5 at 3a, 16 at 1a, 17 captures with 2a)
+        # simHost.queue_player_moves_str(general.player, '12,7->11,7->11,6->10,6->9,6->9,5  8,0->9,0->9,1  10,1->9,1  8,1->9,1->9,2->8,2->7,2->7,5->8,5->9,5')
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        allInOnTurn150 = False
+
+        def record_turn_150_all_in():
+            nonlocal allInOnTurn150
+            if simHost.sim.turn == 150:
+                allInOnTurn150 = BotStateQueries.is_all_in(bot)
+
+        simHost.run_between_turns(record_turn_150_all_in)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=18)
+        self.assertNoFriendliesKilled(map, general)
+
+        self.assertTrue(
+            allInOnTurn150 or len(playerMap.players[general.player].cities) > 0,
+            f'Expected immediate all-in on turn 150 or a captured city within 18 turns, '
+            f'got allInOnTurn150={allInOnTurn150}, ownedCities={[str(c) for c in playerMap.players[general.player].cities]}'
+        )

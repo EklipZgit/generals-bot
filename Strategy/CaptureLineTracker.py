@@ -81,6 +81,14 @@ class CaptureLineTracker(object):
                 finalCapSequenceLength = 0
                 cappable = set()
                 for mv in opt.get_move_list():
+                    # UnitTests/test_CaptureLineTracker.py::CaptureLineTrackerTests.test_process_plan_tolerates_none_waiting_moves:
+                    # TilePlanInterface explicitly permits None waiting moves (First25ExpansionPlanOption
+                    # uses them for skipped F25 paths). A wait consumes a turn and breaks any final
+                    # contiguous capture run, but has no destination to inspect.
+                    if mv is None:
+                        finalCapSequenceLength = 0
+                        turn += 1
+                        continue
                     caps = mv.dest.player in tgPlayers
                     if caps:
                         if timeToFirstCap == -1:

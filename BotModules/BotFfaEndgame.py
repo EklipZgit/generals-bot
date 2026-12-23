@@ -14,6 +14,7 @@ from Models.Move import Move
 from Path import Path
 from StrategyModels import ExpansionPotential
 from Interfaces.MapMatrixInterface import MapMatrixInterface
+from Interfaces.TilePlanInterface import TilePlanInterface
 
 if typing.TYPE_CHECKING:
     from bot_ek0x45 import EklipZBot
@@ -1298,8 +1299,206 @@ def _get_forward_fallback_move(bot: EklipZBot, defenseCriticalTiles: typing.Set[
     return _step_toward_distmap(bot, ownedDist, skip, False)
 
 
+def _get_turtle_enemy_players(bot: EklipZBot) -> typing.List[Player]:
+    """Returns the living non-team enemies in the three-player solo-FFA endgame context."""
+    map_ = bot._map
+    selfIndex = bot.general.player
+    teamIds = map_.team_ids_by_player_index
+    ourTeam = teamIds[selfIndex] if selfIndex < len(teamIds) else selfIndex
+    enemies: typing.List[Player] = []
+    for player in map_.players:
+        if player.dead or player.index == selfIndex:
+            continue
+        if player.index < len(teamIds) and teamIds[player.index] == ourTeam:
+            continue
+        enemies.append(player)
+    return enemies
+
+
+def _turtle_enemies_are_fighting_each_other(bot: EklipZBot) -> bool:
+    """True when the two FFA3 enemies' score-delta pairing currently implicates each other."""
+    enemies = _get_turtle_enemy_players(bot)
+    if len(enemies) != 2:
+        return False
+    first, second = enemies
+    return (first.fighting_with_player == second.index
+            or second.fighting_with_player == first.index)
+
+
+def _has_visible_living_enemy_tile(bot: EklipZBot) -> bool:
+    """True when any currently visible tile belongs to a living enemy player."""
+    map_ = bot._map
+    for tile in map_.get_all_tiles():
+        if not tile.visible or tile.player < 0 or map_.players[tile.player].dead:
+            continue
+        if not map_.is_tile_on_team_with(tile, bot.general.player):
+            return True
+    return False
+
+
+def _turtle_city_captures_allowed(bot: EklipZBot) -> bool:
+    """True under the FFA3 TURTLE visibility/fighting gate for safe neutral-city captures."""
+    return (not _has_visible_living_enemy_tile(bot)
+            or _turtle_enemies_are_fighting_each_other(bot))
+
+
+def _is_tile_proven_enemy_unseen(bot: EklipZBot, tile: Tile) -> bool:
+    """True when every live tile that could observe `tile` is visible and no living enemy owns one.
+
+    Discovered mountains are the exception: they cannot observe anything, so they need not be
+    currently visible. Undiscovered obstacle guesses and costly neutral tiles do NOT get that
+    exception; both can still be or become observing land/city tiles and therefore block certainty.
+    """
+    map_ = bot._map
+    for adjacent in tile.adjacents:
+        if (adjacent.player >= 0
+                and not map_.players[adjacent.player].dead
+                and not map_.is_tile_on_team_with(adjacent, bot.general.player)):
+            return False
+        if adjacent.isMountain and adjacent.discovered:
+            continue
+        if not adjacent.visible:
+            return False
+    return True
+
+
+def _is_tile_inferred_enemy_visible(bot: EklipZBot, tile: Tile) -> bool:
+    """True when fog-ownership inference believes any living enemy can currently see `tile`."""
+    for enemy in _get_turtle_enemy_players(bot):
+        if bot.armyTracker.visible_tiles_by_player[enemy.index].raw[tile.tile_index]:
+            return True
+    return False
+
+
+def _is_turtle_neutral_city_legal(bot: EklipZBot, city: Tile) -> bool:
+    """True when a neutral city is known and proven impossible for a living enemy to observe."""
+    return (city.isNeutral
+            and city.discovered
+            and _is_tile_proven_enemy_unseen(bot, city))
+
+
+def _get_turtle_neutral_city_plan_option(bot: EklipZBot) -> TilePlanInterface | None:
+    """Returns the existing city planner's valued plan for a TURTLE-safe neutral city, if one exists."""
+    if bot.cityAnalyzer is None or not _turtle_city_captures_allowed(bot):
+        return None
+    eligibleCities = [
+        city for city in bot.cityAnalyzer.city_scores.keys()
+        if _is_turtle_neutral_city_legal(bot, city)]
+    if len(eligibleCities) == 0:
+        return None
+
+    def neutralCityFilter(city: Tile) -> bool:
+        return _is_turtle_neutral_city_legal(bot, city)
+
+    # Tests/test_FFA.py::FFATests.test_should_take_safe_cities_and_expand_twos_while_turtling:
+    # TURTLE returns before the main pipeline's city pre-expansion evaluation, so this is the
+    # mode's single use of that same planner rather than a parallel re-search. The visibility
+    # filter is applied during candidate generation and enemy cities are illegal by construction,
+    # letting the picker choose 22,2 when 22,8 is still blocked instead of vetoing after selection.
+    planOption = BM.BotCityOps.BotCityOps.capture_cities_plan_option(
+        bot,
+        set(),
+        includeContestOption=False,
+        ignoreContestSuppressionForNeutral=True,
+        preferNeutralCapture=True,
+        neutralCityFilter=neutralCityFilter,
+        neutralOnly=True)
+    if planOption is None:
+        return None
+    return planOption
+
+
+def _is_city_blocked_only_by_hidden_observers(bot: EklipZBot, city: Tile) -> bool:
+    """True when hidden observer-capable tiles are the reason `city` is not proven unseen."""
+    hasHiddenObserver = False
+    for adjacent in city.adjacents:
+        if (adjacent.player >= 0
+                and not bot._map.players[adjacent.player].dead
+                and not bot._map.is_tile_on_team_with(adjacent, bot.general.player)):
+            return False
+        if adjacent.isMountain and adjacent.discovered:
+            continue
+        if not adjacent.visible:
+            hasHiddenObserver = True
+    return hasHiddenObserver
+
+
+def _count_turtle_city_observer_reveals(bot: EklipZBot, dest: Tile) -> int:
+    """Counts undiscovered tiles revealed by owning `dest` that currently block neutral cities."""
+    if bot.cityAnalyzer is None:
+        return 0
+    revealCount = 0
+    for adjacent in dest.adjacents:
+        if adjacent.visible or (adjacent.isMountain and adjacent.discovered):
+            continue
+        for city in adjacent.adjacents:
+            if (city.isCity
+                    and city.isNeutral
+                    and city in bot.cityAnalyzer.city_scores
+                    and _is_city_blocked_only_by_hidden_observers(bot, city)):
+                revealCount += 1
+    return revealCount
+
+
+def _select_turtle_city_move(bot: EklipZBot, cityPlan: TilePlanInterface, cityMove: Move) -> Move:
+    """Marks the selected neutral city as the sticky target and returns its first move."""
+    targetCity = getattr(cityPlan, 'gather_target', None)
+    if targetCity is not None and targetCity.isNeutral and bot.cityAnalyzer is not None:
+        bot.cityAnalyzer.last_targeted_neut_city = targetCity
+    return cityMove
+
+
+def _get_turtle_safe_two_expansion_move(bot: EklipZBot) -> Move | None:
+    """Returns the best enemy-unobserved 2-army neutral-land expansion available to TURTLE."""
+    if (len(bot.captureLeafMoves) == 0
+            or bot.board_analysis is None
+            or bot.board_analysis.intergeneral_analysis is None
+            or bot.territories is None):
+        return None
+    leafMoves = BM.BotExpansionOps.BotExpansionOps.prioritize_expansion_leaves(bot, bot.captureLeafMoves)
+    bestMove: Move | None = None
+    bestKey: typing.Tuple[int, int] | None = None
+    for priorityIndex, leafMove in enumerate(leafMoves):
+        if leafMove.source.isGeneral or leafMove.source.army != 2:
+            continue
+        if leafMove.dest.player != -1 or leafMove.dest.isCity or leafMove.dest.isObstacle:
+            continue
+        provenUnseen = _is_tile_proven_enemy_unseen(bot, leafMove.dest)
+        if not provenUnseen and _is_tile_inferred_enemy_visible(bot, leafMove.dest):
+            continue
+        # Tests/test_FFA.py::FFATests.test_should_take_safe_cities_and_expand_twos_while_turtling:
+        # equal-safe 2-expansions first break ties toward revealing undiscovered observer tiles
+        # beside neutral cities (24,9->23,9 reveals a 22,8 blocker); the remaining tie is the
+        # existing deterministic expansion-leaf priority order.
+        revealCount = _count_turtle_city_observer_reveals(bot, leafMove.dest)
+        key = (revealCount, -priorityIndex)
+        if bestKey is None or key > bestKey:
+            bestKey = key
+            bestMove = leafMove
+    return bestMove
+
+
 def _turtle_move(bot: EklipZBot) -> Move | None:
-    """Top-priority owned-only gather to our general; None is a deliberate pass."""
+    """Best safe city/2-expansion economy move, then owned-only gather to our general."""
+    # Tests/test_FFA.py::FFATests.test_should_take_safe_cities_and_expand_twos_while_turtling:
+    # the city planner produces a valued TilePlanInterface. Compare that value with the direct
+    # 1 econ / 1 move value of expanding a border 2 onto neutral land (ECONOMY_README.md) instead
+    # of letting call order alone preempt expansion; in the imported position the city plans are
+    # >2 v/t and therefore correctly win before 24,9/27,9/29,3 expand. If no expansion is legal,
+    # even a low-value safe city remains better than idle owned-only gathering.
+    cityPlan = _get_turtle_neutral_city_plan_option(bot)
+    cityMove = cityPlan.get_first_move() if cityPlan is not None else None
+    expansionMove = _get_turtle_safe_two_expansion_move(bot)
+    if cityMove is not None and cityPlan is not None:
+        cityValuePerTurn = cityPlan.econValue / max(cityPlan.length, 1)
+        if expansionMove is None or cityValuePerTurn >= 1.0:
+            return _select_turtle_city_move(bot, cityPlan, cityMove)
+    if expansionMove is not None:
+        bot.curPath = None
+        bot.curPathPrio = -1
+        return expansionMove
+    if cityMove is not None and cityPlan is not None:
+        return _select_turtle_city_move(bot, cityPlan, cityMove)
     map_ = bot._map
     player = bot.general.player
     skipTiles = {t for t in map_.get_all_tiles() if not map_.is_tile_on_team_with(t, player)}
@@ -1328,7 +1527,7 @@ def _turtle_move(bot: EklipZBot) -> Move | None:
 
 
 def get_move(bot: EklipZBot) -> Move | None:
-    """Returns the TURTLE owned-only gather, else None.
+    """Returns TURTLE's safe economy move or owned-only gather fallback, else None.
 
     Tests/test_CityGather.py::CityGatherTests.test_should_play_useful_move_when_ffa_city_capture_gather_fails:
     the ECONOMY neutral-city move is NOT produced here - the main pipeline already evaluates

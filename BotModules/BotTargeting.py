@@ -465,7 +465,7 @@ class BotTargeting:
         return bestTurns, BotPathingUtils.get_path_to_target(bot, tgTile)
 
     @staticmethod
-    def get_path_to_target_player(bot: EklipZBot, isAllIn=False, cutLength: int | None = None, fromTile: Tile | None = None) -> Path | None:
+    def get_path_to_target_player(bot: EklipZBot, isAllIn=False, cutLength: int | None = None, fromTile: Tile | None = None, rebuild_analysis: bool = True, pathCache: typing.Dict[typing.Tuple, typing.Tuple[bool, Path | None]] | None = None) -> Path | None:
         maxTile = bot.targetPlayerExpectedGeneralLocation
         if maxTile is None:
             return None
@@ -473,8 +473,9 @@ class BotTargeting:
         if bot.targetPlayerExpectedGeneralLocation != maxTile and bot._map.turn > 50:
             BotComms.send_teammate_communication(bot, f"I will be targeting {bot._map.usernames[bot.targetPlayer]} over here.", maxTile, cooldown=50, detectOnMessageAlone=True)
 
-        with bot.perf_timer.begin_move_event('rebuilding intergeneral_analysis'):
-            BotCentralDefense.rebuild_intergeneral_analysis_for_central_defense(bot)
+        if rebuild_analysis:
+            with bot.perf_timer.begin_move_event('rebuilding intergeneral_analysis'):
+                BotCentralDefense.rebuild_intergeneral_analysis_for_central_defense(bot)
 
         if bot.teammate_path is not None:
             manhattanDist = abs(bot.teammate_general.x - bot.general.x) + abs(bot.teammate_general.y - bot.general.y)
@@ -523,6 +524,22 @@ class BotTargeting:
             preferEn = False
             preferNeut = False
 
+        cacheKey = None
+        if pathCache is not None and fromTile is not None:
+            cacheKey = (
+                bot.targetPlayer,
+                maxTile.tile_index,
+                fromTile.tile_index,
+                isAllIn,
+                cutLength,
+                preferNeut,
+                preferEn,
+            )
+            cached = pathCache.get(cacheKey)
+            if cached is not None:
+                foundPath, cachedPath = cached
+                return cachedPath.clone() if foundPath else None
+
         with bot.perf_timer.begin_move_event(f'getting path to target {maxTile}'):
             path = BotPathingUtils.get_path_to_target(bot, maxTile, skipEnemyCities=isAllIn, preferNeutral=preferNeut, fromTile=fromTile, preferEnemy=preferEn)
             if path is None:
@@ -532,12 +549,16 @@ class BotTargeting:
             if path is not None and cutLength is not None and path.length > cutLength:
                 path = path.get_subsegment(cutLength, end=True)
 
+        result = path
         if path is not None and bot.targetPlayer == -1 and bot._map.remainingPlayers > 2 and not bot._map.is_2v2:
             fakeGenPath = path.get_subsegment(11)
             logbook.info(f"FakeGenPath because FFA: {str(fakeGenPath)}")
-            return fakeGenPath
+            result = fakeGenPath
 
-        return path
+        if cacheKey is not None:
+            pathCache[cacheKey] = (result is not None, result.clone() if result is not None else None)
+
+        return result
 
     @staticmethod
     def get_max_explorable_undiscovered_tile(bot: EklipZBot, minSpawnDist: int) -> Tile:

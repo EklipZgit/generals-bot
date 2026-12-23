@@ -1,10 +1,14 @@
 import typing
+from types import SimpleNamespace
 
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+import ExpandUtils
 from bot_ek0x45 import EklipZBot
 
+from Behavior.ArmyInterceptionModels import InterceptionOptionInfo
 from BotModules.BotExpansionOps import BotExpansionOps
+from BotModules.BotTimings import BotTimings
 from Interfaces.TilePlanInterface import TilePlanInterface, PathMove
 from Strategy.RoundProjection import project_round_outcome
 from StrategyModels.ExpansionPotential import ExpansionPotential
@@ -328,12 +332,175 @@ class RoundProjectionTests(TestBase):
         self.assertTrue(economyLost)
         self.assertTrue(armyLost)
 
+    def test_round_projection_ignores_suicidal_negative_army_city_path(self) -> None:
+        """A 34-army enemy path dying on our 38-army city must not project the city capture."""
+        map, board = self._build_map()
+        enemyStart = board[0][0]
+        enemyStart.player = 0
+        enemyStart.army = 34
+        friendlyCity = board[0][1]
+        friendlyCity.player = 1
+        friendlyCity.army = 38
+        friendlyCity.isCity = True
+        suicidalPath = Path()
+        suicidalPath.add_next(enemyStart)
+        suicidalPath.add_next(friendlyCity)
+
+        friendly = self._team_stats(tiles=10, cities=1, score=50, teamPlayers=[1])
+        enemy = self._team_stats(tiles=5, cities=0, score=50, teamPlayers=[0])
+        enemyPotential = ExpansionPotential(1, 0, 0, suicidalPath, [suicidalPath], 0.0, map.turn)
+        outcome = project_round_outcome(
+            map,
+            friendly,
+            enemy,
+            ExpansionPotential(0, 0, 0, None, [], 0.0, map.turn),
+            enemyPotential,
+            50)
+
+        self.assertEqual(0, outcome.enemy.city_count)
+        self.assertEqual(1, outcome.friendly.city_count)
+        self.assertEqual(5, outcome.enemy.tile_count)
+        self.assertEqual(10, outcome.friendly.tile_count)
+
+    def test_round_projection_excludes_captures_from_intercepted_enemy_stack(self) -> None:
+        """A kill-intercept at step 4 truncates the enemy path before a step-7 city capture."""
+        map, board = self._build_map()
+        pathTiles = [
+            board[0][0], board[0][1], board[0][2], board[0][3],
+            board[0][4], board[1][4], board[2][4], board[3][4],
+        ]
+        enemyStart = pathTiles[0]
+        enemyStart.player = 0
+        enemyStart.army = 100
+        for tile in pathTiles[1:-1]:
+            tile.player = -1
+            tile.army = 1
+        friendlyCity = pathTiles[-1]
+        friendlyCity.player = 1
+        friendlyCity.army = 1
+        friendlyCity.isCity = True
+
+        enemyPath = Path()
+        for tile in pathTiles:
+            enemyPath.add_next(tile)
+
+        board[1][0].player = 1
+        board[1][1].player = 1
+        interceptPath = Path()
+        interceptPath.add_next(board[1][0])
+        interceptPath.add_next(board[1][1])
+        interception = InterceptionOptionInfo(
+            interceptPath,
+            0.0,
+            4,
+            0.0,
+            0,
+            4,
+            4,
+            0,
+            0,
+            10)
+        interception.intercept = SimpleNamespace(target_tile=enemyStart)
+
+        friendly = self._team_stats(tiles=10, cities=1, score=50, teamPlayers=[1])
+        enemy = self._team_stats(tiles=5, cities=0, score=50, teamPlayers=[0])
+        friendlyPotential = ExpansionPotential(4, 0, 0, interception, [interception], 0.0, map.turn)
+        enemyPotential = ExpansionPotential(7, 0, 0, enemyPath, [enemyPath], 0.0, map.turn)
+        outcome = project_round_outcome(map, friendly, enemy, friendlyPotential, enemyPotential, 50)
+
+        self.assertEqual(7, outcome.enemy.tile_count, 'three pre-intercept neutral captures minus the intercepted source tile')
+        self.assertEqual(0, outcome.enemy.city_count)
+        self.assertEqual(11, outcome.friendly.tile_count, 'the interception capture is the enemy source tile, not the downstream city')
+        self.assertEqual(1, outcome.friendly.city_count)
+
+    def test_enemy_expansion_plan_truncates_negative_army_expected_path(self) -> None:
+        """Enemy expansion pricing receives only the positive-army prefix, never the stronger friendly city."""
+        width = 4
+        board = [
+            [Tile(x, y, tile=TILE_EMPTY, army=0, player=-1, tileIndex=y * width + x) for x in range(width)]
+            for y in range(2)
+        ]
+        map = self.get_test_map(board, turn=40, num_players=2, player_index=1)
+        enemyStart = board[0][0]
+        enemyStart.player = 0
+        enemyStart.army = 34
+        neutralMiddle = board[0][1]
+        neutralMiddle.army = 1
+        friendlyCity = board[0][2]
+        friendlyCity.player = 1
+        friendlyCity.army = 38
+        friendlyCity.isCity = True
+
+        expectedPath = Path()
+        expectedPath.add_next(enemyStart)
+        expectedPath.add_next(neutralMiddle)
+        expectedPath.add_next(friendlyCity)
+        enemyArmy = SimpleNamespace(
+            player=0,
+            scrapped=False,
+            expectedPaths=[expectedPath],
+            tile=enemyStart,
+            include_path=lambda path: None)
+        intergeneral = SimpleNamespace(aMap=object(), bMap=object())
+        bot = SimpleNamespace(
+            targetPlayer=0,
+            armyTracker=SimpleNamespace(seen_player_lookup={0: True}, armies={enemyStart: enemyArmy}),
+            territories=SimpleNamespace(territoryMap=None),
+            timings=SimpleNamespace(cycleTurns=50, get_turn_in_cycle=lambda turn: turn % 50),
+            perf_timer=MagicMock(),
+            _map=map,
+            board_analysis=SimpleNamespace(intergeneral_analysis=intergeneral),
+            player=SimpleNamespace(index=1),
+            tileIslandBuilder=None,
+            targetPlayerLeafMoves=[],
+            expansion_use_leaf_moves_first=False,
+            viewInfo=SimpleNamespace(add_stats_line=lambda line: None, add_info_line=lambda line: None),
+            expansion_use_legacy=False,
+            expansion_single_iteration_time_cap=0.1,
+            expansion_force_no_global_visited=False,
+            expansion_force_global_visited_stage_1=False,
+            expansion_allow_leaf_moves=False,
+            expansion_allow_gather_plan_extension=False,
+            expansion_always_include_non_terminating_leafmoves_in_iteration=False,
+            expansion_length_weight_offset=0.0,
+            expansion_use_cutoff=False,
+            expansion_small_tile_time_ratio=1.0,
+            enemy_expansion_plan_tile_path_cap_values={},
+            info=lambda line: None)
+
+        capturedAdditionalOptions = []
+
+        def fakeRoundPlan(*args, **kwargs):
+            additionalOptions = kwargs['additionalOptionValues']
+            capturedAdditionalOptions.extend(additionalOptions)
+            cityCaptures = sum(
+                1
+                for option in additionalOptions
+                for tile in option.tileSet
+                if tile.isCity and tile.player == 1)
+            return ExpansionPotential(
+                0, 0, 0, None, [], 0.0, map.turn,
+                enCityTilesCaptured=cityCaptures,
+                neutCityTilesCaptured=0)
+
+        with patch.object(BotTimings, 'get_remaining_move_time', return_value=1.0),                 patch.object(BotExpansionOps, '_should_use_iterative_negative_expand', return_value=False),                 patch.object(BotExpansionOps, '_get_pruned_enemy_expansion_path_reason', return_value=None),                 patch.object(ExpandUtils, 'evaluate_simple_expansion_path_value', return_value=1.0),                 patch.object(ExpandUtils, 'get_round_plan_with_expansion', side_effect=fakeRoundPlan):
+            result = BotExpansionOps.build_enemy_expansion_plan(bot, 0.1, (0, 0, 0))
+
+        self.assertEqual(0, result.en_city_tiles_captured)
+        self.assertEqual(1, len(capturedAdditionalOptions))
+        self.assertNotIn(friendlyCity, capturedAdditionalOptions[0].tileSet)
+        self.assertIn(neutralMiddle, capturedAdditionalOptions[0].tileSet)
+
+
 class _BudgetTimings:
     """Slotted timings stub exposing only cycleTurns for the affordability helper."""
     __slots__ = ('cycleTurns',)
 
     def __init__(self, cycleTurns: int) -> None:
         self.cycleTurns: int = cycleTurns
+
+    def get_turn_in_cycle(self, turn: int) -> int:
+        return turn % self.cycleTurns
 
 
 class _BudgetMap:
@@ -477,7 +644,8 @@ class CityAffordabilityHelperTests(TestBase):
                 overrideTurns: int = -1,
                 includeExtraGenAndCityArmy: bool = False,
                 skip_remaining_time_check: bool = False,
-                includeNeutralCityCapture: bool = True) -> ExpansionPotential:
+                includeNeutralCityCapture: bool = True,
+                logDeferredLaunchDecision: bool = False) -> ExpansionPotential:
             """Mimic the exploratory builder's published-state mutations."""
             bot.flow_expander = object()
             bot.last_flow_expander = object()

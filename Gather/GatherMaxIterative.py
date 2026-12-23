@@ -1418,6 +1418,35 @@ def knapsack_max_gather_with_values(
         if shouldLog:
             logbook.info("Using emptyVal priorityFunc")
 
+        # Tests/test_Performance.py::PerformanceTests.test_should_pick_turn_150_move_within_budget:
+        # the per-tile portions of this transition are constant for the whole gather search.
+        # Precomputing them once removes repeated Tile-property, team-membership, set-membership,
+        # and matrix indexing work from tens of thousands of priority-object expansions while
+        # preserving the same arithmetic and priority ordering.
+        tile_count = len(map.tiles_by_index)
+        army_delta_by_index = [0] * tile_count
+        gathered_delta_by_index = [0] * tile_count
+        real_dist_delta_by_index = [0] * tile_count
+        num_prio_delta_by_index = [0] * tile_count
+        for tile in map.tiles_by_index:
+            tile_index = tile.tile_index
+            if tile.isSwamp and (tile.player != searchingPlayer or tile.army == 1):
+                army_delta_by_index[tile_index] += 1
+                gathered_delta_by_index[tile_index] += 1
+                real_dist_delta_by_index[tile_index] += 4
+                num_prio_delta_by_index[tile_index] -= 2
+            if tile not in negativeTiles:
+                if tile.player in friendlyPlayers:
+                    army_delta_by_index[tile_index] -= tile.army
+                    gathered_delta_by_index[tile_index] -= tile.army
+                else:
+                    army_delta_by_index[tile_index] += tile.army
+                    if useTrueValueGathered:
+                        gathered_delta_by_index[tile_index] += tile.army
+            if priorityTiles and tile in priorityTiles:
+                num_prio_delta_by_index[tile_index] += 1
+        priority_matrix_raw = priorityMatrix.raw if priorityMatrix is not None else None
+
         def default_priority_func(nextTile, currentPriorityObject):
             (
                 prioVal,
@@ -1429,35 +1458,16 @@ def knapsack_max_gather_with_values(
                 # ySum,
                 numPrioTiles
             ) = currentPriorityObject
-            negArmySum += 1
-            negGatheredSum += 1
-            if nextTile.isSwamp:
-                if nextTile.player != searchingPlayer or nextTile.army == 1:
-                    negArmySum += 1
-                    negGatheredSum += 1
-                    realDist += 4
-                    numPrioTiles -= 2
-                # if not useTrueValueGathered:
-            # if nextTile.x == 6 and nextTile.y == 2 and map.turn == 224:
-            #     pass
-            if nextTile not in negativeTiles:
-                if nextTile.player in friendlyPlayers:
-                    negArmySum -= nextTile.army
-                    negGatheredSum -= nextTile.army
-                # # this broke gather approximation, couldn't predict actual gather values based on this
-                # if nextTile.isCity:
-                #    negArmySum -= turns // 3
-                else:
-                    negArmySum += nextTile.army
-                    if useTrueValueGathered:
-                        negGatheredSum += nextTile.army
+            tile_index = nextTile.tile_index
+            negArmySum += 1 + army_delta_by_index[tile_index]
+            negGatheredSum += 1 + gathered_delta_by_index[tile_index]
+            realDist += real_dist_delta_by_index[tile_index]
+            numPrioTiles += num_prio_delta_by_index[tile_index]
 
             # TODO comment back in
-            if priorityMatrix is not None:
-                negGatheredSum -= priorityMatrix.raw[nextTile.tile_index]
+            if priority_matrix_raw is not None:
+                negGatheredSum -= priority_matrix_raw[tile_index]
 
-            if priorityTiles and nextTile in priorityTiles:
-                numPrioTiles += 1
             realDist += 1
             prioVal = -100000
             if realDist > 0:

@@ -1,4 +1,5 @@
 import heapq
+import itertools
 import time
 import typing
 
@@ -8,6 +9,7 @@ import logbook
 from pcst_fast import pcst_fast
 
 from . import build_networkX_graph_flat_weight_mod_subtract
+from . import NetworkXHelpers
 from Interfaces import TileSet
 from MapMatrix import MapMatrixInterface, MapMatrix
 from base.client.map import MapBase, Tile
@@ -53,11 +55,377 @@ def build_network_x_steiner_tree(
     return includedNodes
 
 
-def build_network_x_steiner_tree_from_arbitrary_nx_graph(map, g, requiredTiles) -> typing.Set[Tile]:
+def _nearest_terminal_dijkstra(weighted_adjacency: typing.List[typing.Tuple[typing.Tuple[int, float], ...]], terminal_nodes: typing.List[int], node_count: int) -> typing.Tuple[typing.List[float | None], typing.List[int | None]]:
+    """
+    Multi-source Dijkstra that tracks only each node's nearest terminal.
+
+    networkx.multi_source_dijkstra materializes a full path list for every node, but
+    Mehlhorn only ever reads path[0]. This preserves NetworkX's first-shortest-path
+    tie behavior (equal-distance entries never replace an already-seen node) while
+    avoiding that per-node list construction. Gather nodes are nonnegative tile indexes,
+    so dense arrays avoid hundreds of thousands of dict insertions and lookups.
+    """
+    distances: typing.List[float | None] = [None] * node_count
+    seen: typing.List[float | None] = [None] * node_count
+    nearest_terminal: typing.List[int | None] = [None] * node_count
+    insertion_counter = itertools.count()
+    fringe: typing.List[typing.Tuple[float, int, int]] = []
+    for source in terminal_nodes:
+        seen[source] = 0
+        nearest_terminal[source] = source
+        heapq.heappush(fringe, (0, next(insertion_counter), source))
+
+    while fringe:
+        distance, _, node = heapq.heappop(fringe)
+        if distances[node] is not None:
+            continue
+        distances[node] = distance
+        node_terminal = nearest_terminal[node]
+        for neighbor, edge_weight in weighted_adjacency[node]:
+            neighbor_distance = distance + edge_weight
+            if distances[neighbor] is not None:
+                continue
+            neighbor_seen = seen[neighbor]
+            if neighbor_seen is None or neighbor_distance < neighbor_seen:
+                seen[neighbor] = neighbor_distance
+                nearest_terminal[neighbor] = node_terminal
+                heapq.heappush(fringe, (neighbor_distance, next(insertion_counter), neighbor))
+
+    return distances, nearest_terminal
+
+
+def _bidirectional_dijkstra_path_undirected(weighted_adjacency: typing.List[typing.Tuple[typing.Tuple[int, float], ...]], source: int, target: int) -> typing.List[int]:
+    """
+    Exact-output local specialization of networkx.bidirectional_dijkstra for simple undirected graphs.
+
+    NetworkX routes every edge through a weight adapter function and indexed dist/pred/seen lists.
+    Gather only uses string edge weights on undirected integer-node graphs, so reading the weight
+    directly preserves the same relaxation and insertion-counter tie ordering at substantially
+    less Python overhead.
+    """
+    if source == target:
+        return [source]
+
+    forward_dists: typing.Dict[int, float] = {}
+    backward_dists: typing.Dict[int, float] = {}
+    forward_preds: typing.Dict[int, int | None] = {source: None}
+    backward_preds: typing.Dict[int, int | None] = {target: None}
+    forward_seen: typing.Dict[int, float] = {source: 0}
+    backward_seen: typing.Dict[int, float] = {target: 0}
+    forward_fringe: typing.List[typing.Tuple[float, int, int]] = []
+    backward_fringe: typing.List[typing.Tuple[float, int, int]] = []
+    insertion_counter = itertools.count()
+    heapq.heappush(forward_fringe, (0, next(insertion_counter), source))
+    heapq.heappush(backward_fringe, (0, next(insertion_counter), target))
+    final_distance = None
+    meet_node = None
+    direction = 1
+    while forward_fringe and backward_fringe:
+        direction = 1 - direction
+        if direction == 0:
+            distance, _, node = heapq.heappop(forward_fringe)
+            if node in forward_dists:
+                continue
+            forward_dists[node] = distance
+            if node in backward_dists:
+                break
+            for neighbor, edge_weight in weighted_adjacency[node]:
+                neighbor_distance = distance + edge_weight
+                if neighbor in forward_dists:
+                    if neighbor_distance < forward_dists[neighbor]:
+                        raise ValueError('Contradictory paths found: negative weights?')
+                elif neighbor not in forward_seen or neighbor_distance < forward_seen[neighbor]:
+                    forward_seen[neighbor] = neighbor_distance
+                    heapq.heappush(forward_fringe, (neighbor_distance, next(insertion_counter), neighbor))
+                    forward_preds[neighbor] = node
+                    if neighbor in backward_seen:
+                        final_distance_here = neighbor_distance + backward_seen[neighbor]
+                        if final_distance is None or final_distance > final_distance_here:
+                            final_distance = final_distance_here
+                            meet_node = neighbor
+        else:
+            distance, _, node = heapq.heappop(backward_fringe)
+            if node in backward_dists:
+                continue
+            backward_dists[node] = distance
+            if node in forward_dists:
+                break
+            for neighbor, edge_weight in weighted_adjacency[node]:
+                neighbor_distance = distance + edge_weight
+                if neighbor in backward_dists:
+                    if neighbor_distance < backward_dists[neighbor]:
+                        raise ValueError('Contradictory paths found: negative weights?')
+                elif neighbor not in backward_seen or neighbor_distance < backward_seen[neighbor]:
+                    backward_seen[neighbor] = neighbor_distance
+                    heapq.heappush(backward_fringe, (neighbor_distance, next(insertion_counter), neighbor))
+                    backward_preds[neighbor] = node
+                    if neighbor in forward_seen:
+                        final_distance_here = neighbor_distance + forward_seen[neighbor]
+                        if final_distance is None or final_distance > final_distance_here:
+                            final_distance = final_distance_here
+                            meet_node = neighbor
+        if (direction == 0 and node in backward_dists) or (direction == 1 and node in forward_dists):
+            break
+
+    if meet_node is None:
+        raise nx.NetworkXNoPath(f'No path between {source} and {target}.')
+
+    forward_path_reversed = []
+    cursor = meet_node
+    while cursor is not None:
+        forward_path_reversed.append(cursor)
+        cursor = forward_preds[cursor]
+    forward_path = list(reversed(forward_path_reversed))
+
+    backward_cursor = backward_preds[meet_node]
+    while backward_cursor is not None:
+        forward_path.append(backward_cursor)
+        backward_cursor = backward_preds[backward_cursor]
+    return forward_path
+
+
+def _set_simple_edge_weight_exact(
+        adjacency: typing.Dict[int, typing.Dict[int, float]],
+        node_u: int,
+        node_v: int,
+        edge_weight: float,
+        only_if_lower: bool,
+) -> None:
+    """Add or update one simple undirected edge with NetworkX add_edge ordering semantics."""
+    node_u_neighbors = adjacency.get(node_u)
+    if node_u_neighbors is None:
+        node_u_neighbors = {}
+        adjacency[node_u] = node_u_neighbors
+    node_v_neighbors = adjacency.get(node_v)
+    if node_v_neighbors is None:
+        node_v_neighbors = {}
+        adjacency[node_v] = node_v_neighbors
+
+    existing_weight = node_u_neighbors.get(node_v)
+    if existing_weight is None:
+        existing_weight = node_v_neighbors.get(node_u)
+    if existing_weight is None:
+        node_u_neighbors[node_v] = edge_weight
+        node_v_neighbors[node_u] = edge_weight
+    elif not only_if_lower or edge_weight < existing_weight:
+        if node_v in node_u_neighbors:
+            node_u_neighbors[node_v] = edge_weight
+        if node_u in node_v_neighbors:
+            node_v_neighbors[node_u] = edge_weight
+
+
+def _iter_simple_graph_edges_exact(adjacency: typing.Dict[int, typing.Dict[int, float]]) -> typing.Iterator[typing.Tuple[int, int, float]]:
+    """Iterate a simple undirected adjacency dict in NetworkX EdgeView order."""
+    seen_nodes = set()
+    for node_u, neighbors in adjacency.items():
+        for node_v, edge_weight in neighbors.items():
+            if node_v not in seen_nodes:
+                yield node_u, node_v, edge_weight
+        seen_nodes.add(node_u)
+
+
+def _kruskal_edge_pairs_exact(adjacency: typing.Dict[int, typing.Dict[int, float]]) -> typing.List[typing.Tuple[int, int]]:
+    """
+    Return simple-graph Kruskal MST edge pairs in NetworkX minimum_spanning_edges order.
+
+    Python's stable sort plus insertion-ordered dicts exactly preserve NetworkX's tie ordering
+    when the adjacency dict itself was built in NetworkX add_edge insertion order.
+    """
+    weighted_edges = [
+        (edge_weight, node_u, node_v)
+        for node_u, node_v, edge_weight in _iter_simple_graph_edges_exact(adjacency)
+    ]
+    weighted_edges.sort(key=lambda edge: edge[0])
+
+    parents: typing.Dict[int, int] = {}
+    ranks: typing.Dict[int, int] = {}
+
+    def find(node: int) -> int:
+        parent = parents.setdefault(node, node)
+        if parent != node:
+            parents[node] = find(parent)
+        return parents[node]
+
+    result: typing.List[typing.Tuple[int, int]] = []
+    for _, node_u, node_v in weighted_edges:
+        root_u = find(node_u)
+        root_v = find(node_v)
+        if root_u == root_v:
+            continue
+        rank_u = ranks.get(root_u, 0)
+        rank_v = ranks.get(root_v, 0)
+        if rank_u < rank_v:
+            parents[root_u] = root_v
+        elif rank_u > rank_v:
+            parents[root_v] = root_u
+        else:
+            parents[root_v] = root_u
+            ranks[root_u] = rank_u + 1
+        result.append((node_u, node_v))
+    return result
+
+
+def _build_weighted_adjacency_exact(graph: nx.Graph, weight: str = 'weight') -> typing.Tuple[typing.List[typing.Tuple[typing.Tuple[int, float], ...]], int]:
+    node_count = max(graph.nodes) + 1
+    weighted_adjacency: typing.List[typing.Tuple[typing.Tuple[int, float], ...]] = [tuple() for _ in range(node_count)]
+    for node, neighbors in graph._adj.items():
+        weighted_adjacency[node] = tuple(
+            (neighbor, edge_data.get(weight, 1))
+            for neighbor, edge_data in neighbors.items()
+        )
+    return weighted_adjacency, node_count
+
+
+def _filter_weighted_adjacency_exact(
+        weighted_adjacency_data: typing.Tuple[typing.List[typing.Tuple[typing.Tuple[int, float], ...]], int],
+        component: typing.AbstractSet[int],
+) -> typing.Tuple[typing.List[typing.Tuple[typing.Tuple[int, float], ...]], int]:
+    weighted_adjacency, node_count = weighted_adjacency_data
+    filtered: typing.List[typing.Tuple[typing.Tuple[int, float], ...]] = [tuple() for _ in range(node_count)]
+    for node in component:
+        filtered[node] = tuple(
+            (neighbor, weight)
+            for neighbor, weight in weighted_adjacency[node]
+            if neighbor in component
+        )
+    return filtered, node_count
+
+
+def _calculate_steiner_mst_edge_pairs_exact(
+        weighted_adjacency_data: typing.Tuple[typing.List[typing.Tuple[typing.Tuple[int, float], ...]], int],
+        terminal_nodes: typing.List[int],
+        ordered_nodes: typing.Iterable[int],
+        get_edge_weight: typing.Callable[[int, int], float],
+) -> list[tuple[int, int]]:
+    weighted_adjacency, node_count = weighted_adjacency_data
+    distances, nearest_terminal = _nearest_terminal_dijkstra(weighted_adjacency, terminal_nodes, node_count)
+
+    terminal_adjacency: typing.Dict[int, typing.Dict[int, float]] = {}
+    # Match EdgeView iteration exactly (node insertion order, each undirected edge once)
+    # without paying EdgeView/coreview wrapper overhead for every board edge. The terminal
+    # adjacency insertion order likewise mirrors incremental nx.Graph.add_edge construction.
+    edge_scan_seen_nodes = set()
+    for node_u in ordered_nodes:
+        for node_v, edge_weight in weighted_adjacency[node_u]:
+            if node_v in edge_scan_seen_nodes:
+                continue
+            terminal_u = nearest_terminal[node_u]
+            terminal_v = nearest_terminal[node_v]
+            weight_here = distances[node_u] + edge_weight + distances[node_v]
+            _set_simple_edge_weight_exact(terminal_adjacency, terminal_u, terminal_v, weight_here, only_if_lower=True)
+        edge_scan_seen_nodes.add(node_u)
+
+    steiner_edges_adjacency: typing.Dict[int, typing.Dict[int, float]] = {}
+    for terminal_u, terminal_v in _kruskal_edge_pairs_exact(terminal_adjacency):
+        # NetworkX uses bidirectional_dijkstra here; its equal-cost tie path differs from
+        # multi_source_dijkstra, so the faster local search mirrors that exact implementation
+        # rather than using a cut-down one-sided search.
+        path = _bidirectional_dijkstra_path_undirected(weighted_adjacency, terminal_u, terminal_v)
+        for node_u, node_v in itertools.pairwise(path):
+            edge_weight = get_edge_weight(node_u, node_v)
+            _set_simple_edge_weight_exact(steiner_edges_adjacency, node_u, node_v, edge_weight, only_if_lower=False)
+
+    return _kruskal_edge_pairs_exact(steiner_edges_adjacency)
+
+
+def _prune_nonterminal_leaves_from_mst_nodes(
+        steiner_mst_edges: list[tuple[int, int]],
+        terminal_nodes: typing.List[int],
+) -> set[int]:
+    """Return the exact node set left after the Mehlhorn nonterminal-leaf pruning loop."""
+    steiner_adjacency: dict[int, set[int]] = {}
+    for node_u, node_v in steiner_mst_edges:
+        steiner_adjacency.setdefault(node_u, set()).add(node_v)
+        steiner_adjacency.setdefault(node_v, set()).add(node_u)
+
+    terminal_set = set(terminal_nodes)
+    leaves = {
+        node
+        for node, neighbors in steiner_adjacency.items()
+        if len(set(neighbors) - {node}) == 1
+    }
+    nonterminal_leaves = leaves - terminal_set
+    while nonterminal_leaves:
+        candidate_leaves = set.union(*(steiner_adjacency[node] for node in nonterminal_leaves))
+        candidate_leaves -= nonterminal_leaves | terminal_set
+        for leaf in nonterminal_leaves:
+            for neighbor in steiner_adjacency[leaf]:
+                steiner_adjacency[neighbor].discard(leaf)
+            del steiner_adjacency[leaf]
+        leaves = {
+            node
+            for node in candidate_leaves
+            if node in steiner_adjacency and len(set(steiner_adjacency[node]) - {node}) == 1
+        }
+        nonterminal_leaves = leaves - terminal_set
+
+    return set(steiner_adjacency)
+
+
+def build_network_x_steiner_tree_from_weighted_adjacency(
+        map: MapBase,
+        weighted_adjacency_data: typing.Tuple[typing.List[typing.Tuple[typing.Tuple[int, float], ...]], int],
+        ordered_nodes: typing.Iterable[int],
+        edge_weights: dict[int, float],
+        requiredTiles: typing.Iterable[Tile],
+) -> typing.Set[Tile]:
+    """Build the exact Mehlhorn reconnect tile set without materializing NetworkX graph objects."""
     start = time.perf_counter()
     terminalNodes = [t.tile_index for t in requiredTiles]
-    steinerTree: nx.Graph = nx.algorithms.approximation.steiner_tree(g, terminal_nodes=terminalNodes, method='mehlhorn')  # kou or mehlhorn. kou is just bad...?
-    # steinerTree: nx.Graph = nx.algorithms.approximation.steiner_tree(g, terminal_nodes=terminalNodes)
+    steiner_mst_edges = _calculate_steiner_mst_edge_pairs_exact(
+        weighted_adjacency_data,
+        terminalNodes,
+        ordered_nodes,
+        lambda node_u, node_v: edge_weights[NetworkXHelpers.get_undirected_edge_key(node_u, node_v)])
+    steiner_nodes = _prune_nonterminal_leaves_from_mst_nodes(steiner_mst_edges, terminalNodes)
+    nextTime = time.perf_counter()
+    logbook.info(f'steiner calc in {nextTime - start:.5f}s')
+    start = nextTime
+    includedNodes = {map.tiles_by_index[n] for n in steiner_nodes}
+    nextTime = time.perf_counter()
+    logbook.info(f'includedNodes in {nextTime - start:.5f}s')
+    return includedNodes
+
+
+def _mehlhorn_steiner_tree_fast(graph: nx.Graph, terminal_nodes: typing.List[int], weight: str = 'weight', weighted_adjacency_data: typing.Tuple[typing.List[typing.Tuple[typing.Tuple[int, float], ...]], int] | None = None) -> nx.Graph:
+    """
+    Exact-output specialization of NetworkX's Mehlhorn Steiner approximation.
+
+    The algorithm and tie ordering mirror networkx.algorithms.approximation.steiner_tree
+    for the simple undirected graphs gather uses, but skip constructing unused full
+    multi-source paths and the never-indexed d1 tuple-key dictionary.
+    """
+    if weighted_adjacency_data is None:
+        weighted_adjacency, node_count = _build_weighted_adjacency_exact(graph, weight)
+    else:
+        weighted_adjacency, node_count = weighted_adjacency_data
+    steiner_mst_edges = _calculate_steiner_mst_edge_pairs_exact(
+        (weighted_adjacency, node_count),
+        terminal_nodes,
+        graph._adj,
+        lambda node_u, node_v: graph[node_u][node_v].get(weight, 1))
+    steiner_tree = graph.edge_subgraph(steiner_mst_edges).copy()
+
+    terminal_set = set(terminal_nodes)
+    leaves = {node for node in steiner_tree if len(set(steiner_tree[node]) - {node}) == 1}
+    nonterminal_leaves = leaves - terminal_set
+    while nonterminal_leaves:
+        candidate_leaves = set.union(*(set(steiner_tree[node]) for node in nonterminal_leaves))
+        candidate_leaves -= nonterminal_leaves | terminal_set
+        steiner_tree.remove_nodes_from(nonterminal_leaves)
+        leaves = {node for node in candidate_leaves if len(set(steiner_tree[node]) - {node}) == 1}
+        nonterminal_leaves = leaves - terminal_set
+
+    return steiner_tree
+
+
+def build_network_x_steiner_tree_from_arbitrary_nx_graph(map, g, requiredTiles, weighted_adjacency_data=None) -> typing.Set[Tile]:
+    start = time.perf_counter()
+    terminalNodes = [t.tile_index for t in requiredTiles]
+    # Tests/test_Performance.py::PerformanceTests.test_should_pick_turn_150_move_within_budget:
+    # the exact-output local Mehlhorn implementation avoids NetworkX's unused full-path
+    # materialization on large midgame prune/reconnect passes.
+    steinerTree: nx.Graph = _mehlhorn_steiner_tree_fast(g, terminal_nodes=terminalNodes, weighted_adjacency_data=weighted_adjacency_data)
     nextTime = time.perf_counter()
     logbook.info(f'steiner calc in {nextTime - start:.5f}s')
     start = nextTime

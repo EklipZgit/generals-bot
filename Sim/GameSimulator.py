@@ -1295,7 +1295,11 @@ class GameSimulatorHost(object):
     def set_move_assertions(
             self,
             move_assertions: list[
-                Tile | typing.Tuple[Tile | typing.Iterable[Tile] | None, Tile | typing.Iterable[Tile] | None] | None],
+                Tile | typing.Tuple[int, int]
+                | typing.Tuple[
+                    Tile | typing.Tuple[int, int] | typing.Iterable[Tile | typing.Tuple[int, int]] | None,
+                    Tile | typing.Tuple[int, int] | typing.Iterable[Tile | typing.Tuple[int, int]] | None]
+                | None],
             player: int = -1) -> None:
         """
         Asserts the move a player submits each sim turn, raising AssertionError on the first turn the bot
@@ -1316,6 +1320,10 @@ class GameSimulatorHost(object):
           acceptable (use when more than one correct destination/source exists for a turn, eg after a
           cancelled move may set the stack back a tile).
 
+        Anywhere a `Tile` is accepted above, an `(x, y)` coordinate pair is accepted too - resolved against
+        the true sim map once up front. Bare coordinate pairs chain exactly like bare tiles, so a hop route
+        can be written `[((15, 10), (14, 10)), (14, 11), (14, 12)]`.
+
         The asserted move is the one the bot submitted for the turn (`sim.moves`), evaluated before the turn
         resolves, so a move that is subsequently cancelled by a mutual attack still counts as having been
         chosen.
@@ -1325,12 +1333,55 @@ class GameSimulatorHost(object):
         """
         if player == -1:
             player = self.sim.sim_map.player_index
-        self._expected_moves_list = list(move_assertions)
+        simMap = self.sim.sim_map
+        # UnitTests/test_GameSimulatorMoveAssertions.py::GameSimulatorMoveAssertionsTests.*:
+        # coordinate pairs are normalized to true-map tiles once up front so the per-turn
+        # assertion machinery below only ever deals with Tiles.
+        self._expected_moves_list = [
+            self._normalize_move_assertion_element(element, simMap)
+            for element in move_assertions]
         self._expected_moves_index = 0
         self._expected_moves_player = player
         self._expected_moves_prev_dest: Tile | None = None
         self._expected_moves_last_asserted_turn: int = -1
         self.run_between_turns(self._assert_next_expected_move)
+
+    @staticmethod
+    def _is_move_assertion_coord_pair(value: object) -> bool:
+        """Return whether a move-assertion entry is an (x, y) coordinate pair rather than a (source, dest) spec."""
+        return (isinstance(value, tuple)
+                and len(value) == 2
+                and isinstance(value[0], int)
+                and isinstance(value[1], int))
+
+    @staticmethod
+    def _normalize_move_assertion_element(
+            element: object,
+            simMap: MapBase) -> object:
+        """Resolve a bare coordinate pair or a (source, dest) spec's coordinate pairs into sim-map tiles."""
+        if element is None or isinstance(element, Tile):
+            return element
+        if GameSimulatorHost._is_move_assertion_coord_pair(element):
+            return simMap.At(element[0], element[1])
+        expectedSource, expectedDest = element
+        return (
+            GameSimulatorHost._normalize_move_assertion_side(expectedSource, simMap),
+            GameSimulatorHost._normalize_move_assertion_side(expectedDest, simMap))
+
+    @staticmethod
+    def _normalize_move_assertion_side(
+            side: object,
+            simMap: MapBase) -> object:
+        """Resolve coordinate pairs on one side of a (source, dest) spec into sim-map tiles."""
+        if side is None or isinstance(side, Tile):
+            return side
+        if GameSimulatorHost._is_move_assertion_coord_pair(side):
+            return simMap.At(side[0], side[1])
+        return [
+            simMap.At(item[0], item[1])
+            if GameSimulatorHost._is_move_assertion_coord_pair(item)
+            else item
+            for item in side]
 
     def _assert_next_expected_move(self) -> None:
         """Per-turn check registered by set_move_assertions."""

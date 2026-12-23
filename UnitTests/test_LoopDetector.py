@@ -4,7 +4,7 @@ from Algorithms.LoopDetector import LoopDetector
 from DistanceMapperImpl import UNREACHABLE
 from TestBase import TestBase
 from base.client.map import MapBase
-from base.client.tile import Tile, TILE_OBSTACLE
+from base.client.tile import Tile, TILE_MOUNTAIN, TILE_OBSTACLE
 
 
 class LoopDetectorUnitTests(TestBase):
@@ -276,7 +276,87 @@ C40
 
         # total: general pair weighs 3x a city pair
         self.assertEqual(3 * 55, detector.get_total_loop_exploitability(contestedCity, [general], [lowerCity]))
-        self.assertEqual((32 + 3 * 55) / 32, LoopDetector.compute_exploitability_factor(3 * 55))
+        self.assertEqual((64 + 3 * 55) / 64, LoopDetector.compute_exploitability_factor(3 * 55))
+
+    def test_enclosed_impassables__discovered_exterior_mountains_do_not_drop_band(self):
+        # Live failure shape: undiscovered TILE_OBSTACLE predictions remain in neighboring
+        # movable lists, but Tile.update strips them when they are discovered as mountains.
+        # The enclosed-impassable flood must still reach exterior mountains through the grid;
+        # otherwise these two separated exterior singletons look enclosed and the plus-wall
+        # band is rejected by the scattered-tooth guard.
+        wall = {(3, 2), (3, 3), (3, 4), (2, 3), (4, 3)}
+        exteriorCoords = {(1, 1), (5, 1)}
+        body = '|' + '    |' * 9 + '\n'
+        for y in range(9):
+            row = ''
+            for x in range(9):
+                cell = 'C40' if (x, y) == (0, 8) else 'aG1' if (x, y) == (8, 4) else 'M' if (x, y) in wall else ''
+                row += f'{cell:<5}'
+            body += row.rstrip() + '\n'
+        body += '|' + '    |' * 9 + '\n'
+        map, general = self.load_map_and_general_from_string('\n' + body)
+
+        #   . . . . . . . . .
+        #   . x . . . x . . .
+        #   . . . M . . . . .
+        #   . . M M M . . . .
+        #   . . . M . . . . G
+        #   . . . . . . . . .
+        #   . . . . . . . . .
+        #   . . . . . . . . .
+        #   C . . . . . . . .
+        # x tiles are exterior obstacles inside the band's bbox but outside the band.
+        exteriorTiles = []
+        for x, y in exteriorCoords:
+            tile = map.GetTile(x, y)
+            tile.update(map, TILE_OBSTACLE, army=0, isCity=False, isGeneral=False)
+            tile.discovered = False
+            tile.visible = False
+            tile._recalc_derived()
+            self.assertTrue(tile.isUndiscoveredObstacle)
+            exteriorTiles.append(tile)
+        map.update_reachable()
+
+        city = map.GetTile(0, 8)
+        detector = LoopDetector(map)
+        loopPaths = detector.get_loop_path_crossings(city, general)
+        self.assertEqual(2, len(loopPaths))
+        band = detector.get_loop_band(city, general, loopPaths[0], loopPaths[1])
+        self.assertIsNotNone(band)
+        beforeScore = detector.get_loop_exploitability_score(city, general)
+        self.assertEqual(36, beforeScore)
+
+        expectedBandCoords = {
+            (1, 2), (1, 3), (1, 4),
+            (2, 1), (2, 2), (2, 4), (2, 5),
+            (3, 1), (3, 5),
+            (4, 1), (4, 2), (4, 4), (4, 5),
+            (5, 2), (5, 3), (5, 4),
+        }
+        beforeBandCoords = {(tile.x, tile.y) for tile in band.tiles}
+        self.assertEqual(expectedBandCoords, beforeBandCoords)
+        enclosedBefore = detector._enclosed_impassables(set(band.tiles), detector._patch_bounds(band.tiles))
+        for tile in exteriorTiles:
+            self.assertNotIn(tile, enclosedBefore)
+
+        for tile in exteriorTiles:
+            movableNeighbors = list(tile.movable)
+            self.assertEqual(4, len(movableNeighbors))
+            self.assertTrue(all(tile in neighbor.movable for neighbor in movableNeighbors))
+            map.update_visible_tile(tile.x, tile.y, TILE_MOUNTAIN, 0)
+            self.assertTrue(tile.isMountain)
+            self.assertTrue(tile.discovered)
+            self.assertTrue(all(tile not in neighbor.movable for neighbor in movableNeighbors))
+        map.update_reachable()
+
+        detectorAfter = LoopDetector(map)
+        loopPathsAfter = detectorAfter.get_loop_path_crossings(city, general)
+        self.assertEqual(2, len(loopPathsAfter))
+        bandAfter = detectorAfter.get_loop_band(city, general, loopPathsAfter[0], loopPathsAfter[1])
+        self.assertIsNotNone(bandAfter)
+        self.assertEqual(beforeBandCoords, {(tile.x, tile.y) for tile in bandAfter.tiles})
+        self.assertEqual(band.circumference, bandAfter.circumference)
+        self.assertEqual(beforeScore, detectorAfter.get_loop_exploitability_score(city, general))
 
     def test_rubber_band__partial_edge_relaxation(self):
         testData = """

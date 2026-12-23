@@ -1,3 +1,4 @@
+0. Game logs are massive, you should only read large chunks of log files with your cheap sidekick, have it surface the relevant info to the parent instance when you are in fusion/sidekick mode.
 1. If you make a change and it does not change or fix the issue after testing, revert that change before trying to make other changes.
 2. Prefer adding logging via logbook.info/warn/error/etc to be certain what an issue is rather than guessing. This is a very complex system and random changes can have a lot of cascading effects.
 3. You use the `python3.14` command, not `python` for anything you run in this project.
@@ -15,12 +16,14 @@
     If a test has `debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True`, run it with `bypass_ui=True` instead of editing the test file:
     $env:bypass_ui='True';$env:PYTHONPATH='C:\src\generals-bot\Tests;C:\src\generals-bot'; .\.venv\Scripts\python.exe "C:/Program Files/JetBrains/PyCharm 2026.1.2/plugins/python-ce/helpers/pycharm/_jb_unittest_runner.py" --target UnitTests.test_ArmyInterceptionUnit.ArmyInterceptionUnitTests.test_should_correctly_value_intercept_from_general
 
-    Write temporary test/debug output outside the repo at:
-C:\cascade-debug-output\generals-bot
-    (D:\ is a tiny system recovery volume on this machine — NEVER write anything there.)
+    Write temporary test/debug output to `./scratch/` from the repo root.
+    (D:\ is a tiny system recovery volume on this machine; never write there.)
 
-Use cmd /c OS-level redirection, not PowerShell pipes:
-cmd /c "... > C:\cascade-debug-output\generals-bot\raw_test.txt 2>&1"
+    From PowerShell, use cmd /c OS-level redirection, not PowerShell pipes:
+    cmd /c "... > .\scratch\raw_test.txt 2>&1"
+
+    For baseline counts and regression diffing, use `RunUnittestBaseline.py`; it uses a subTest-aware runner matching PyCharm's `methods + subtests` counting model. Read `BASELINE_COUNTS=` from its stdout, `<name>_summary.txt`, or the `SUBTEST_ACCOUNTING:` footer in `<name>_raw.txt`.
+    NEVER derive pass counts by subtracting `failures + errors + skipped` from `Ran N tests` in plain `python -m unittest` output: `Ran N` counts test methods only, while `failures`/`errors` include individual `self.subTest(...)` failures.
 
 6. You should ask me (the prompter) questions clarifying any assumptions you are unsure about rather than going down the wrong path.
 7. When asked to fix something, you are expected to try to reproduce it with a test first if at all possible. You should have assertions that fail before fixing the bug and seeing the assertions pass.
@@ -43,7 +46,7 @@ cmd /c "... > C:\cascade-debug-output\generals-bot\raw_test.txt 2>&1"
 24. `# proof:` / `#proof` sample move lines in replay tests are targets, not verbatim contracts, and they cannot require mind-reading: the bot may only diverge from the replay/proof line on the turn AFTER the enemy (or the visible map state) diverges. A proof that expects the bot to pick a different path before enemy information changes is invalid — no bot can satisfy it. When writing proofs for enemy-path variants, keep the proof identical until the turn the enemy's moves actually differ, then write the correct reaction from that turn on. When the bot fails a valid proof, debug why the correct move was not selected (threat evaluation, plan selection, post-selection vetoes), not why the proof was wrong.
     Before counting any replay test developed in this session that went from failing to passing, inspect the current test source and verify that friendly `# proof:` / `#proof` move-queueing calls (such as `queue_player_moves_str(general.player, ...)`) are commented out. The user may have enabled them to validate the proof and forgotten to turn them off or mention it. If enabled, comment them out and rerun before reporting a pass. An opponent's scripted moves may stay queued; the bot under test must choose its own moves.
 25. Bot behavior must be consistent across turns. If a move or plan was the best choice under the visible board state, the bot must not switch to a different target/route or oscillate back and forth on later turns unless genuinely new, previously unpredictable information meaningfully changes the board state. Advancing to the next step of the same plan is consistent; move loops, target thrashing, and aimless reversals are not. New logic must preserve deterministic tie-breaking and stable commitments.
-26. You may not change the bot's move priorities without explicitly confirming with the user first. Priority is controlled by whether a move checker can return non-null and by where that checker call is placed in the move-selection sequence, so adding a non-null checker, changing when one returns non-null, reordering checker calls, or adding an early return is a priority change. For MOST value-bearing behavior, output a GatherCapturePlan or equivalent valued tile plan that gets knapsacked with the main expansion phase so it competes by value instead of silently taking precedence through call order.
+26. You are NOT allowed to add new, earlier bot logic branching or change the bot's move priorities without explicit user permission. Priority is controlled by whether a move checker can return non-null and by where that checker call is placed in the move-selection sequence, so adding a non-null checker, changing when one returns non-null, reordering checker calls, or adding an early return is a priority change. For MOST value-bearing behavior, output a GatherCapturePlan or equivalent valued tile plan that gets knapsacked with the main expansion phase so it competes by value instead of silently taking precedence through call order.
 27. You may not prevent a move from happening after it has been chosen. Constraints that would invalidate a move must be represented before selection through blocked-tiles-aware candidate generation and pathing, so the same picker can choose a different legal move or target instead. Never turn a selected capture into a no-op after selection; if one city-capture move is invalid, the city-capture picker must reject that target during candidate evaluation and choose another legal city/capture move in the same selection pass rather than blocking all city captures.
 28. Once a move or valued plan has won selection, downstream code must not veto it, replace it with None, or deliberately end the turn unless immediate lethal general defense requires it. If new information truly invalidates the selected move, correct the selection inputs and re-run selection so another useful move can win.
 29. A failed priority branch must fall through. If a priority checker or mode-specific branch (city capture, FFA economy, all-in, gather, defense, exploration) fails to produce its preferred move, it must return control to the ordinary move-selection pipeline. It may only return None as a deliberate pass when no valuable move can accomplish anything before the round end; inability to afford the exact preferred target is NOT proof that no useful move exists. Waiting early in a city / first-25 expansion plan is the rare exception, not a pattern to copy.
@@ -52,21 +55,27 @@ cmd /c "... > C:\cascade-debug-output\generals-bot\raw_test.txt 2>&1"
 32. The game-simulation-level tests under Tests/ are never run as a whole because they take days. Never run the full Tests/ folder as validation; run only the specific test modules/cases relevant to your change, and use RunUnittestBaseline.py diffing when you must touch a broadly-shared code path.
 33. ANYTHING stateful we store between turns that influences a future turn MUST be serialized to txtmap and deserialized in the deserializer. Pure caches are exempt only when they are just performance/recomputation caches and should normally recalculate the same values from already-available state; if losing the stored value can change behavior, it is state, not a cache, and must round-trip through txtmap.
 34. NEVER use unittest.expectedFailure, xfail-style markers, or self.skipTest(...) to hide an imported reproduction/regression whose correct behavior is not yet implemented. Imported regression tests must assert the correct behavior and remain ordinary failing tests until the production fix lands. A red failing test is the desired state; do not convert it to expected-failure/skip just to make test output green.
+35. Major behavioral changes require an explicit user-approved plan BEFORE editing production code. Investigation, reproduction tests, diagnostic logging, and minor corrections to the existing responsible path are allowed, but do not implement broad semantic, threat-classification, valuation, or priority changes and then ask afterward. If unsure whether a change is major, stop and return with a plan first.
+36. Anything that will increase runtime time complexity of something potentially significant needs user approval in ALL CAPITAL LETTERS, you may not continue with the plan until the user explicitly approves. Even if the user appeared to ignore the question, you must continue to re-ask.
+37. All questions and answers should be as concise as possible, using the existing game terminology from the code instead of inventing your own, and should be tailored towards a user with ADHD. If you need a big explanation, put the quick synopsis at the bottom under "To summarize:"
+38. Whenever you import or create new tests during an investigation, the last message of the response must end with the exact runnable test target(s) - full dotted path including module, test class, and method (e.g. Tests.test_ArmyInterception.ArmyInterceptionTests.test_should_intercept_enemy_24_instead_of_moving_down_away) - so the user can find and run them. List every new test individually; never bury test names in the middle of the explanation or omit them..
 
 --- Terminology ---
 1. Use the user's terminology and names already established in the relevant code in explanations, docs, logs, and new identifiers. Check the move-planning glossary in ECONOMY_README.md and the code first; if the term or its meaning is still unclear, ask the user rather than inventing a name. Add confirmed terms to the glossary when useful.
 
+--- Scratch files ---
+1. Put all ad hoc scratch files (temporary scripts, test output, debug logs, profiles, and dumps) under the repository-root `./scratch/`. Create it before writing. Use it instead of temporary output paths in older examples.
+
 --- RunUnittestBaseline.py ---
 1. Use RunUnittestBaseline.py from the repo root to create stable unittest pass/fail baselines before risky changes.
-2. It writes raw and summary output outside the repo by default:
-   C:\cascade-debug-output\generals-bot
+2. Pass `--output-dir ./scratch` to keep raw and summary output in the ignored scratch directory.
 3. Example:
-   .\.venv\Scripts\python.exe RunUnittestBaseline.py --target UnitTests.test_ArmyInterceptionUnit --name army_interceptor_before_fix
+   .\.venv\Scripts\python.exe RunUnittestBaseline.py --target UnitTests.test_ArmyInterceptionUnit --name army_interceptor_before_fix --output-dir ./scratch
 4. Output files:
    <name>_raw.txt contains full verbose unittest output.
    <name>_summary.txt contains stable PASS/FAIL/ERROR lines for each discovered test method.
 5. After changes, run it again with a new name:
-   .\.venv\Scripts\python.exe RunUnittestBaseline.py --target UnitTests.test_ArmyInterceptionUnit --name army_interceptor_after_fix
+   .\.venv\Scripts\python.exe RunUnittestBaseline.py --target UnitTests.test_ArmyInterceptionUnit --name army_interceptor_after_fix --output-dir ./scratch
 6. Diff the two summary files to detect regressions:
    Compare PASS/FAIL/ERROR status per test name.
 7. The script sets PYTHONPATH to include both repo root and Tests, and sets bypass_ui=True.
@@ -119,7 +128,7 @@ def test_grouped_knapsack__logged_repro(self):
 1. Use `python3.14` (or `.venv\Scripts\python3.14.exe`) for any Python invocation, not `python`.
 2. Do not use `python - <<'PY'` or any bash-style heredoc; PowerShell has no heredoc and this can drop into an interactive Python REPL that appears to hang.
 3. When the active terminal is the VS Code Native Python REPL (`>>>` prompt), do not run PowerShell syntax (`$env:`, `Get-ChildItem`, `;` separators, `py_compile` with PS-flags, etc.) there. It parses as Python and then waits for input.
-4. For quick inline execution, write a temporary `.py` file to `C:\cascade-debug-output\generals-bot` and run it with the correct Python interpreter from a PowerShell terminal; use `cmd /c` with OS-level redirection only when the active terminal is PowerShell/cmd.
+4. For quick inline execution, write a temporary `.py` file to `./scratch/` and run it with the correct Python interpreter from a PowerShell terminal; use `cmd /c` with OS-level redirection only when the active terminal is PowerShell/cmd.
 --- Live game log analysis ---
 1. To analyze live game log folders (txtmaps + ~40MB bot log), use the debug-live-game-logs skill (.devin/skills/debug-live-game-logs/SKILL.md) and the LiveGameAnalysis/ tools (GameStatsGenerator.py, GameLogTool.py). Never read the raw log file directly.
 
@@ -143,8 +152,8 @@ def test_grouped_knapsack__logged_repro(self):
 --- Per-turn move assertions in sim tests ---
 1. When a test expects the bot to put an army on a specific tile on a specific turn, assert EVERY turn's move - not just the end state - so the failure surfaces at the exact turn the bot goes off-route instead of many turns later as a lost city or dead general.
 2. Use simHost.set_move_assertions([...]) before run_sim. One list element per sim turn:
-   - (map.At(a), map.At(b)) tuple asserts source->dest; None on a side is a wildcard; an iterable of Tiles on a side means 'any of these' (use for timing wobble like a cancelled-move turn).
-   - A bare Tile asserts the move's dest and chains the source from the previous element's dest - write hop routes as flat tile lists [a, b, c] => move ending at a, then a->b, then b->c.
+   - (map.At(a), map.At(b)) or ((xa, ya), (xb, yb)) tuple asserts source->dest; None on a side is a wildcard; an iterable of Tiles/coord pairs on a side means 'any of these' (use for timing wobble like a cancelled-move turn).
+   - A bare Tile or bare (x, y) coord pair asserts the move's dest and chains the source from the previous element's dest - write hop routes as flat coord lists [((15, 10), (14, 10)), (14, 11), (14, 12)] => 15,10->14,10 then 14,10->14,11 then 14,11->14,12. Anywhere a Tile is accepted, an (x, y) pair works too; prefer coord pairs for readability.
    - A None element skips that turn and resets the chain.
 3. It asserts the move the bot SUBMITTED (sim.moves), so a move later cancelled by a mutual attack still counts as the decision made.
 4. Failures raise AssertionError naming the sim turn and expected-vs-actual move - start debugging at exactly that turn.

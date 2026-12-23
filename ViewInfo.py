@@ -159,6 +159,7 @@ class ViewInfo(object):
         """(from, to, label, color, alpha, isBidirectional, labelAlpha)"""
         self.border_gradients: typing.List[BorderGradient] = []
         """Two-color gradient lines drawn along the shared border between two adjacent tiles. See add_border_gradient."""
+        self.tile_boxes: typing.List[typing.Tuple[Tile, typing.Tuple[int, int, int], int]] = []
         self.statsLines: typing.List[str] = []
 
     @staticmethod
@@ -219,6 +220,7 @@ class ViewInfo(object):
         self.midLeftGridText: MapMatrixInterface[str | None] = MapMatrix(self.map, None)
         self.arrows = []
         self.border_gradients = []
+        self.tile_boxes = []
         # countHist = len(self.redTargetedTileHistory)
         # for i in range(countHist):
         #     if (i == countHist - 2):
@@ -232,6 +234,9 @@ class ViewInfo(object):
 
     def add_targeted_tile(self, tile: Tile, targetStyle: TargetStyle | typing.Tuple[int, int, int] = TargetStyle.RED, radiusReduction: int = 6):
         self.targetedTiles.append((tile, targetStyle, radiusReduction))
+
+    def add_tile_box(self, tile: Tile, color: typing.Tuple[int, int, int], width: int = 2):
+        self.tile_boxes.append((tile, color, width))
 
     def add_targeted_tiles_with_legend(self, tiles: typing.Iterable[Tile], legend, targetStyle: TargetStyle = TargetStyle.RED, radiusReduction: int = 6):
         self.add_info_line(f"{str(targetStyle).split('.')[1]}={legend}")

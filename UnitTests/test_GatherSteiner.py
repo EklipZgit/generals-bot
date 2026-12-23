@@ -2,6 +2,7 @@ import random
 import time
 
 import logbook
+import networkx as nx
 
 from ArmyAnalyzer import ArmyAnalyzer
 from BoardAnalyzer import BoardAnalyzer
@@ -24,6 +25,30 @@ class GatherSteinerUnitTests(TestBase):
         MapBase.DO_NOT_RANDOMIZE = True
         GatherDebug.USE_DEBUG_ASSERTS = True
         super().__init__(methodName)
+
+    def test_mehlhorn_fast_matches_networkx_exactly_on_tie_heavy_graphs(self):
+        # The performance-specialized implementation must preserve NetworkX's exact
+        # bidirectional-Dijkstra tie paths, not merely an equally short Steiner tree.
+        checked = 0
+        for seed in range(80):
+            node_count = 8 + seed % 18
+            graph = nx.gnm_random_graph(node_count, node_count + 2 + seed % (node_count * 2), seed=seed)
+            if not nx.is_connected(graph):
+                continue
+            rng = random.Random(seed)
+            for node_u, node_v in graph.edges:
+                graph[node_u][node_v]['weight'] = rng.randint(1, 5)
+            terminals = rng.sample(list(graph.nodes), 2 + seed % 5)
+
+            expected = nx.algorithms.approximation.steiner_tree(graph, terminals, method='mehlhorn')
+            actual = GatherSteiner._mehlhorn_steiner_tree_fast(graph, terminals)
+            expected_edges = sorted(tuple(sorted(edge)) for edge in expected.edges)
+            actual_edges = sorted(tuple(sorted(edge)) for edge in actual.edges)
+            self.assertEqual(expected_edges, actual_edges)
+            checked += 1
+            if checked >= 20:
+                break
+        self.assertEqual(20, checked)
 
     def get_debug_render_bot(self, simHost: GameSimulatorHost, player: int = -2) -> EklipZBot:
         bot = super().get_debug_render_bot(simHost, player)

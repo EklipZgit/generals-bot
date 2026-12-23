@@ -5,7 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from Behavior.ArmyInterceptionModels import RECAPTURE_VALUE
+from Behavior.ArmyInterceptionModels import (
+    RECAPTURE_VALUE,
+    get_contiguous_target_recapture_capacity,
+)
 from Behavior.ArmyInterceptionProxy import (
     ProxyRouteFeatures,
     _route_features,
@@ -138,9 +141,15 @@ def build_preselection_groups(
             value = blocked + route_features.capture_value - 0.06 * turns
             if additional == 0 and turns < min(5, context.sparse_len_cutoff):
                 value += context.sparse_bonus
-            recaptures = min(
+            army_limited_recaptures = min(
                 max(0, context.turns_left_in_cycle - turns),
                 max(0, arrival_army - context.interception.base_threat_army) // 2)
+            contiguous_recap_cap = get_contiguous_target_recapture_capacity(
+                interceptor.v1.map,
+                [context.tiles_by_index[tile_index] for tile_index in route],
+                context.threats[0].threatPlayer,
+                army_limited_recaptures)
+            recaptures = min(army_limited_recaptures, contiguous_recap_cap)
             estimate = max(
                 value / turns,
                 (value + recaptures * RECAPTURE_VALUE) / (turns + recaptures))

@@ -27,6 +27,7 @@ mode=1v1
 bot_target_player=0
 targetPlayerExpectedGeneralLocation=6,4
 bot_locked_launch_point=15,11
+bot_city_expand_plan=48.4,79,15,11|15,11->15,10->14,10->13,10->13,9->12,9->12,8->12,7->12,6->13,6->14,6|15,11->16,11->16,10->16,9->17,9->17,8->17,7->17,6|15,11->15,12->16,12->17,12->17,13
 bot_is_all_in_losing=False
 bot_all_in_losing_counter=0
 bot_is_winning_gather_cyclic=False

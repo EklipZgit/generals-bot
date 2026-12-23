@@ -5,7 +5,7 @@ from unittest import TestCase
 
 from Gather.GatherCapturePlan import GatherCapturePlan
 from Gather import NetworkXHelpers
-from Gather.GatherMaxIterativeSet import gather_max_set_iterative_plan, _reconnect_fast_pcst, _reconnect_steiner_subprune
+from Gather.GatherMaxIterativeSet import gather_max_set_iterative_plan, _reconnect_fast_pcst, _reconnect_steiner_subprune, prune_set_naive, prune_set_to_turns_and_reconnect_with_values
 from MapMatrix import MapMatrix
 from Models import GatherTreeNode
 from base.client.map import MapBase
@@ -146,6 +146,86 @@ class GatherMaxSetDirectionTests(TestCase):
                     self.assertEqual(2, plan.length)
                     self.assertEqual(sourceArmy - 1, plan.gathered_army)
 
+    def test_enemy_root_capture_requires_enough_gathered_army(self) -> None:
+        """A reverse-search enemy root is still a physical capture, not a free friendly sink."""
+        for sourceArmies, expectPlan in (([2], False), ([2, 3], True)):
+            with self.subTest(sourceArmies=sourceArmies):
+                width = 1 + len(sourceArmies)
+                root = Tile(0, 0, tile=0, player=1, army=1, tileIndex=0)
+                row = [root]
+                for x, army in enumerate(sourceArmies, 1):
+                    row.append(Tile(x, 0, tile=0, player=0, army=army, tileIndex=x))
+                grid = [row,
+                        [Tile(x, 1, tile=TILE_MOUNTAIN, isMountain=True, tileIndex=x + width) for x in range(width)]]
+                for tile in row:
+                    tile.discovered = True
+                board = MapBase(0, None, ['friendly', 'enemy'], 67, grid, '')
+                value = MapMatrix[float](board, 0.0)
+                cost = MapMatrix[float](board, 0.0)
+                value.raw[root.tile_index] = 0.03
+                cost.raw[root.tile_index] = -2.0
+                for tile in row[1:]:
+                    value.raw[tile.tile_index] = tile.army - 1
+                    cost.raw[tile.tile_index] = tile.army - 1
+
+                # False matches the main non-true-value gather mode whose wavefront must price
+                # the enemy root capture itself; true-value capture-target gathers account that
+                # cost in their outer requirement comparison instead.
+                plan = gather_max_set_iterative_plan(
+                    board, [root], len(sourceArmies), value, cost, searchingPlayer=0, fastMode=True,
+                    useTrueValueGathered=False)
+                if not expectPlan:
+                    self.assertIsNone(plan)
+                else:
+                    self.assertIsNotNone(plan)
+                    self.assertEqual([row[2], row[1], root], _route_to_root(plan, row[2]))
+                    self.assertEqual(2, plan.length)
+                    self.assertEqual(3, plan.gathered_army)
+
+    def test_equal_value_dead_end_leaf_wins_before_ordinary_sibling(self) -> None:
+        """An exactly tied topological dead-end endpoint must win before its only conduit is spent."""
+        grid: list[list[Tile]] = []
+        tileIndex = 0
+        for y in range(3):
+            row: list[Tile] = []
+            for x in range(4):
+                mountain = y != 0 and x != 2
+                player = -1
+                army = 0
+                general = False
+                if y == 0:
+                    player = 0
+                    army = (10, 2, 2, 2)[x]
+                    general = x == 0
+                elif (x, y) == (2, 1):
+                    player = 0
+                    army = 2
+                tile = Tile(x, y, tile=TILE_MOUNTAIN if mountain else 0, player=player, army=army,
+                            isMountain=mountain, isGeneral=general, tileIndex=tileIndex)
+                tile.discovered = True
+                row.append(tile)
+                tileIndex += 1
+            grid.append(row)
+        board = MapBase(0, None, ['friendly', 'enemy'], 67, grid, '')
+        root = grid[0][0]
+        corridor = grid[0][1]
+        conduit = grid[0][2]
+        deadEnd = grid[0][3]
+        sibling = grid[1][2]
+        value = MapMatrix[float](board, 0.0)
+        for tile in (corridor, conduit, deadEnd, sibling):
+            value.raw[tile.tile_index] = 1.0
+        cost = value.copy()
+
+        plan = gather_max_set_iterative_plan(
+            board, [root], 3, value, cost, searchingPlayer=0, fastMode=False,
+            useTrueValueGathered=False)
+
+        self.assertIsNotNone(plan)
+        self.assertEqual([deadEnd, conduit, corridor, root], _route_to_root(plan, deadEnd))
+        self.assertEqual([], _route_to_root(plan, sibling))
+        self.assertEqual(3, plan.length)
+
     def _build_explicit_obstacle_root_board(self) -> tuple[MapBase, Tile, Tile, Tile, Tile, MapMatrix[float], MapMatrix[float]]:
         root = Tile(0, 0, tile=-1, army=40, isCity=True, tileIndex=0)
         near = Tile(1, 0, tile=0, army=21, isGeneral=True, tileIndex=1)
@@ -207,3 +287,41 @@ class GatherMaxSetDirectionTests(TestCase):
         self.assertTrue(scaled.has_edge(root.tile_index, near.tile_index))
         self.assertAlmostEqual(1.0, scaled.edges[root.tile_index, near.tile_index]['weight'])
         self.assertNotIn(wall.tile_index, scaled.nodes)
+
+    def test_naive_prune_retains_at_least_five_non_root_nodes(self) -> None:
+        """First-iteration naive prune must keep at least 5 non-root terminals even with small overpruneCutoff or equal-value chains."""
+        width = 10
+        row = [Tile(x, 0, tile=0, player=0, army=3, isGeneral=(x == 0), tileIndex=x) for x in range(width)]
+        for tile in row:
+            tile.discovered = True
+        board = MapBase(0, None, ['friendly', 'enemy'], 200, [row], '')
+        value = MapMatrix[float](board, 0.0)
+        for tile in row[1:]:
+            value.raw[tile.tile_index] = 2.0
+        reconnectCount = MapMatrix[int](board, 0)
+        rootTiles = {row[0]}
+
+        toPrune = set(row)
+        prune_set_naive(rootTiles, toPrune, 5, value, reconnectCount)
+        self.assertEqual(5, len(toPrune) - len(rootTiles))
+
+        toPrune2 = set(row)
+        tileDict = {tile: ((), 0) for tile in toPrune2}
+        turns, _, reconnected = prune_set_to_turns_and_reconnect_with_values(
+            board,
+            rootTiles,
+            toPrune2,
+            turns=10,
+            finalTargetTurns=20,
+            searchingPlayer=0,
+            valueMatrix=value,
+            armyCostMatrix=value,
+            pruneReconnectCountMatrix=reconnectCount,
+            iteration=1,
+            baseCaseFunc=lambda tile, dist: (),
+            tileDictToPrune=tileDict,
+            overpruneCutoff=5,
+        )
+        self.assertGreaterEqual(len(toPrune2) - len(rootTiles), 5)
+        self.assertGreaterEqual(turns, 5)
+        self.assertGreaterEqual(len(reconnected) - len(rootTiles), 5)

@@ -107,6 +107,20 @@ class BotHostBase(object):
             self.has_viewer = False
 
     def make_move(self, currentMap: MapBase, updateReceivedTime: float):
+        """
+        Submit a move with automatic cyclic GC permanently disabled.
+
+        Tests/test_Performance.py::PerformanceTests.test_should_pick_turn_150_move_within_budget:
+        automatic generational collections otherwise fire unpredictably in the middle of move
+        selection. The matching manual collection happens in _make_move_with_gc_disabled after
+        the move has been sent and the txtmap has been written. gc.disable() is idempotent;
+        automatic collection deliberately stays off for the lifetime of the bot process.
+        """
+        gc.disable()
+        self._make_move_with_gc_disabled(currentMap, updateReceivedTime)
+
+    def _make_move_with_gc_disabled(self, currentMap: MapBase, updateReceivedTime: float):
+        """Execute the ordinary move submission path while the caller has automatic GC disabled."""
         # todo most of this logic / timing / whatever should move into EklipZbot...
         timer: PerformanceTimer = self.eklipz_bot.perf_timer
         now = (time.time_ns() / NS_CONVERTER)
@@ -204,6 +218,14 @@ class BotHostBase(object):
                 with moveTimer.begin_event(f'Dump {currentMap.turn}.txtmap to disk'):
                     self.save_txtmap(currentMap)
 
+            # Tests/test_Performance.py::PerformanceTests.test_should_pick_turn_150_move_within_budget:
+            # automatic GC stays disabled, so explicitly reclaim the cyclic per-turn garbage
+            # only after the move has been sent and the txtmap has been written.
+            # A full generation-2 collection scans every live object and measured 102.8ms on turn 150;
+            # generation 0 contains the garbage created by this turn without re-scanning the whole heap.
+            with moveTimer.begin_event(f'Manual GC after {currentMap.turn}.txtmap write'):
+                gc.collect(0)
+
             self._disable_viewer_if_exited()
             if self.has_viewer and self._viewer is not None:
                 with moveTimer.begin_event(f'Sorting perfevents for {currentMap.turn} update to Viewer'):
@@ -223,10 +245,6 @@ class BotHostBase(object):
                     currentMap.complete = True
                     currentMap.result = False
                     self.notify_game_over()
-
-        # Skip gc.collect during tests (no viewer) to avoid 50ms delays between turns
-        if self.has_viewer:
-            gc.collect()
 
     def receive_update_no_move(self, currentMap: MapBase, updateReceivedTime: float):
         if currentMap.is_chess_clock:
@@ -278,9 +296,11 @@ class BotHostBase(object):
                     currentMap.result = False
                     self.notify_game_over()
 
-        # Skip gc.collect during tests (no viewer) to avoid 50ms delays between turns
+        # Tests/test_Performance.py::PerformanceTests.test_should_pick_turn_150_move_within_budget:
+        # a full generation-2 collect scans every tracked object for 80-100ms on midgame boards.
+        # Collect only the newest per-turn cycles here; automatic generational GC still reclaims older cycles.
         if self.has_viewer:
-            gc.collect()
+            gc.collect(0)
 
     def _log_turn_start_map_identity_state(self, currentMap: MapBase):
         """

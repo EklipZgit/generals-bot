@@ -27,8 +27,15 @@ from PerformanceTimer import PerformanceTimer
 from base.client.tile import Tile
 
 DEMAND_SATURATION_FROM_GENERAL_ONLY = False
-DEBUG_OR_TOOLS_FAKE_NODE_ESCAPE_ARCS = True
+# Tests/test_Performance.py::PerformanceTests.test_should_pick_turn_150_move_within_budget:
+# the all-node fake escape hatch is diagnostic-only but doubled the min-cost-flow arc count
+# (1400 nodes meant ~2800 extra high-cost arcs) and cost 10-15ms in every bonus-turn solve.
+# Keep it available as an explicit debugging toggle instead of paying for it in production.
+DEBUG_OR_TOOLS_FAKE_NODE_ESCAPE_ARCS = False
 DEBUG_OR_TOOLS_FAKE_NODE_ESCAPE_COST = 1000000
+# Structural solver optimization, not a behavior toggle: the split-node pair is transparent
+# while phase1 keeps cost=0 and capacity effectively infinite for real game army totals.
+CONTRACT_ZERO_COST_SPLIT_NODES = True
 _ORTOOLS_SIDECAR_ENV_VAR = 'GENERALS_BOT_ORTOOLS_SIDECAR_PYTHON'
 
 
@@ -88,20 +95,28 @@ class FlowPathIslandConstraints:
     allowed_destination_island_ids_by_source_id: typing.Dict[int, typing.Set[int]]
 
 
-def _build_solve_result_or_raise(
-    status: int,
-    optimal_status: int,
-    flows: typing.List[int],
-    optimal_cost: int | None,
-) -> OrToolsSolveResult:
+@dataclasses.dataclass(slots=True)
+class OrToolsSolveAttempt:
+    """Raw OR-Tools solve output, including non-optimal statuses.
+
+    compute_flow uses this to run the targeted directed-repair graph fallback only after
+    INFEASIBLE is proven, instead of paying the O(V+E) repair verification on every
+    healthy graph. The public solve() contract still raises OrToolsSolveError exactly as before.
     """
-    Convert raw OR-Tools solve output (shared by the in-process client and the serialized
-    sidecar response) into a typed OrToolsSolveResult, raising OrToolsSolveError for any
-    non-optimal status instead of returning a sentinel/empty result.
-    """
-    if status != optimal_status:
-        raise OrToolsSolveError(status)
-    return OrToolsSolveResult(flows=[int(value) for value in flows], optimal_cost=int(optimal_cost))
+
+    status: int
+    optimal_status: int
+    flows: typing.List[int]
+    optimal_cost: int | None
+
+    @property
+    def is_optimal(self) -> bool:
+        return self.status == self.optimal_status
+
+    def to_result_or_raise(self) -> OrToolsSolveResult:
+        if not self.is_optimal:
+            raise OrToolsSolveError(self.status)
+        return OrToolsSolveResult(flows=[int(value) for value in self.flows], optimal_cost=int(self.optimal_cost))
 
 
 class OrToolsSidecarClient(object):
@@ -118,7 +133,7 @@ class OrToolsSidecarClient(object):
             cls._instance = cls()
         return cls._instance
 
-    def solve(self, graph_data: OrToolsGraphData) -> OrToolsSolveResult:
+    def solve_attempt(self, graph_data: OrToolsGraphData) -> OrToolsSolveAttempt:
         self._ensure_process_started()
         request = {
             'command': 'solve',
@@ -136,14 +151,17 @@ class OrToolsSidecarClient(object):
         if error:
             raise OrToolsSidecarError(error)
         # The sidecar wire format is a dict (a serialization boundary); decode it into the
-        # same typed result/exception contract as the in-process client so compute_flow is
-        # agnostic to which backend ran.
-        return _build_solve_result_or_raise(
-            int(response['status']),
-            int(response['optimal_status']),
-            response['flows'],
-            response['optimal_cost'],
+        # same typed attempt contract as the in-process client so compute_flow is agnostic
+        # to which backend ran.
+        return OrToolsSolveAttempt(
+            status=int(response['status']),
+            optimal_status=int(response['optimal_status']),
+            flows=[int(value) for value in response['flows']],
+            optimal_cost=response['optimal_cost'],
         )
+
+    def solve(self, graph_data: OrToolsGraphData) -> OrToolsSolveResult:
+        return self.solve_attempt(graph_data).to_result_or_raise()
 
     def _ensure_process_started(self) -> None:
         if self._process is not None and self._process.poll() is None:
@@ -239,6 +257,7 @@ class InProcOrToolsClient(object):
 
     def __init__(self):
         self._min_cost_flow_module = None
+        self._max_flow_module = None
 
     @classmethod
     def get_instance(cls) -> InProcOrToolsClient:
@@ -246,7 +265,7 @@ class InProcOrToolsClient(object):
             cls._instance = cls()
         return cls._instance
 
-    def solve(self, graph_data: OrToolsGraphData) -> OrToolsSolveResult:
+    def solve_attempt(self, graph_data: OrToolsGraphData) -> OrToolsSolveAttempt:
         min_cost_flow = self._get_min_cost_flow_module()
         smcf = min_cost_flow.SimpleMinCostFlow()
         all_arcs = smcf.add_arcs_with_capacity_and_unit_cost(
@@ -258,21 +277,37 @@ class InProcOrToolsClient(object):
         smcf.set_nodes_supplies(np.arange(len(graph_data.node_supplies), dtype=np.int64), graph_data.node_supplies)
         status = int(smcf.solve())
         optimal_status = int(smcf.OPTIMAL)
-        # Interpret the status here so callers never have to guess what an empty result means;
-        # any non-optimal status (INFEASIBLE/UNBALANCED/etc) raises explicitly.
         if status != optimal_status:
-            raise OrToolsSolveError(status)
-        return OrToolsSolveResult(
+            return OrToolsSolveAttempt(status=status, optimal_status=optimal_status, flows=[], optimal_cost=None)
+        return OrToolsSolveAttempt(
+            status=status,
+            optimal_status=optimal_status,
             flows=[int(value) for value in smcf.flows(all_arcs)],
             optimal_cost=int(smcf.optimal_cost()),
         )
 
+    def solve(self, graph_data: OrToolsGraphData) -> OrToolsSolveResult:
+        return self.solve_attempt(graph_data).to_result_or_raise()
+
     def _get_min_cost_flow_module(self):
         if self._min_cost_flow_module is None:
+            # Deferred import: ortools is a C-extension module that cannot load in the
+            # PyPy sidecar interpreter, so it must only import when the in-process
+            # CPython client actually solves in-process.
             from ortools.graph.python import min_cost_flow
 
             self._min_cost_flow_module = min_cost_flow
         return self._min_cost_flow_module
+
+    def _get_max_flow_module(self):
+        if self._max_flow_module is None:
+            # Deferred import for the same PyPy sidecar compatibility reason as
+            # _get_min_cost_flow_module: only import ortools inside the process
+            # that actually solves with it.
+            from ortools.graph.python import max_flow
+
+            self._max_flow_module = max_flow
+        return self._max_flow_module
 
 if typing.TYPE_CHECKING:
     from Algorithms import TileIslandBuilder, TileIsland
@@ -307,6 +342,8 @@ class OrToolsGraphData(object):
         directed_repair_sink_island_ids: typing.Set[int] | None = None,
         overflow_dump_target_island_ids: typing.Set[int] | None = None,
         debug_fake_escape_arc_indexes: typing.Set[int] | None = None,
+        includes_directed_repairs: bool = False,
+        contracts_zero_cost_split_nodes: bool = False,
     ):
         self.start_nodes: np.ndarray = start_nodes
         self.end_nodes: np.ndarray = end_nodes
@@ -349,7 +386,42 @@ class OrToolsGraphData(object):
         self.debug_fake_escape_arc_indexes: typing.Set[int] = (
             debug_fake_escape_arc_indexes if debug_fake_escape_arc_indexes is not None else set()
         )
+        self.includes_directed_repairs: bool = includes_directed_repairs
+        """Whether phase3.6 directed-reachability/SCC repair arcs were included while building.
+        Healthy graphs omit that verification and build it lazily only after an INFEASIBLE solve."""
+        self.contracts_zero_cost_split_nodes: bool = contracts_zero_cost_split_nodes
+        """Whether each zero-cost, effectively uncapacitated +island -> -island split pair was
+        contracted into one solver node. Flow extraction maps the contracted border arcs back
+        to the NX-style -source -> +destination ids before downstream consumers see them."""
         self.debug_fake_escape_usage_by_island: typing.Dict[int, int] = {}
+
+    def copy_geometry_from(self, other: 'OrToolsGraphData') -> None:
+        """Replace this object's solver geometry in place.
+
+        build_flow_graph and the per-turn cache can hold several references to the same graph
+        object; copying in place ensures every consumer observes the lazily repaired graph after
+        an INFEASIBLE first solve instead of accidentally extracting flow with the unrepaired arrays.
+        """
+        self.start_nodes = other.start_nodes
+        self.end_nodes = other.end_nodes
+        self.capacities = other.capacities
+        self.unit_costs = other.unit_costs
+        self.node_ids = other.node_ids
+        self.node_supplies = other.node_supplies
+        self.node_to_idx = other.node_to_idx
+        self.idx_to_node = other.idx_to_node
+        self.demand_lookup = other.demand_lookup
+        self.neutral_sinks = other.neutral_sinks
+        self.fake_nodes = other.fake_nodes
+        self.cumulative_demand = other.cumulative_demand
+        self.disconnected_component_island_ids = other.disconnected_component_island_ids
+        self.directed_repair_source_island_ids = other.directed_repair_source_island_ids
+        self.directed_repair_sink_island_ids = other.directed_repair_sink_island_ids
+        self.overflow_dump_target_island_ids = other.overflow_dump_target_island_ids
+        self.debug_fake_escape_arc_indexes = other.debug_fake_escape_arc_indexes
+        self.includes_directed_repairs = other.includes_directed_repairs
+        self.contracts_zero_cost_split_nodes = other.contracts_zero_cost_split_nodes
+        self.debug_fake_escape_usage_by_island = {}
 
 
 class DirectOrToolsGraphBuilder(object):
@@ -444,6 +516,7 @@ class DirectOrToolsGraphBuilder(object):
         threat_blocking_tiles: typing.Dict['Tile', typing.Any] | None,
         constrained_flow_paths: typing.List[Path] | None,
         perf_timer: 'PerformanceTimer',
+        include_directed_repairs: bool = False,
     ) -> OrToolsGraphData:
         """
         Build OrToolsGraphData equivalent to what NxFlowDirectionFinder.build_graph_data
@@ -464,14 +537,69 @@ class DirectOrToolsGraphBuilder(object):
         # were being fed into the demands, leaving an isolated component with non-zero net
         # supply, which made the whole min-cost-flow INFEASIBLE (status=3) and silently
         # produced zero inter-island flow. The map already knows what is reachable, so we
-        # simply test a sample tile (highest-army tile) of each island against reachable_tiles.
+        # simply test a sample tile (highest-army tile) of each island against pathable_tiles.
+        # Tests/test_FlowExpansion.py::FlowExpansionTests.test_should_not_throw_ortools_infeasible_on_flow_expansion:
+        # the check is against pathable_tiles (not reachable_tiles, which also contains the
+        # mountains/undiscovered obstacles adjacent to pathable land) and never excludes the
+        # two general islands, because the fake node arcs hard-reference both general islands
+        # and dropping them out from under those arcs re-corrupts the graph.
         excluded_island_ids: typing.Set[int] = set()
         excluded_sample_tiles: typing.List['Tile'] = []
         for island in islands.all_tile_islands:
             sample_tile = island.tiles_by_army[0]
-            if sample_tile not in map_obj.reachable_tiles:
+            if (
+                island is not target_general_island
+                and island is not fr_general_island
+                and (sample_tile.isObstacle or sample_tile not in map_obj.pathable_tiles)
+            ):
                 excluded_island_ids.add(island.unique_id)
                 excluded_sample_tiles.append(sample_tile)
+
+        # Tests/test_FlowExpansion.py::FlowExpansionTests.test_should_not_throw_ortools_infeasible_on_flow_expansion:
+        # partition the remaining islands into real non-obstacle land components via an
+        # O(V + E) undirected BFS over UNBLOCKED border_islands (ignoring threat_blocking_tiles
+        # and constrained_flow_paths, which are directional/one-way concerns handled by the
+        # phase 3.6 directed repair instead). A component with no friendly islands is walled
+        # off behind mountains/obstacles/costly neutral cities so friendly army could only
+        # reach it by routing through an obstacle; a component with ONLY friendly islands is
+        # walled off from all enemy/neutral land and can never expand anywhere. Both kinds
+        # contribute impossible supply/demand that no repair arc should paper over, so they
+        # are excluded from the graph entirely. Isolated friendly pockets that DO border
+        # neutral/enemy islands (UnitTests/test_FlowExpansion.py::test_should_expand_isolated_2_army_tile)
+        # are mixed components and must be kept.
+        component_visited: typing.Set[int] = set()
+        for island in islands.all_tile_islands:
+            if island.unique_id in excluded_island_ids:
+                component_visited.add(island.unique_id)
+        for seed_island in islands.all_tile_islands:
+            if seed_island.unique_id in component_visited:
+                continue
+            component_islands: typing.List['TileIsland'] = []
+            component_queue: typing.Deque['TileIsland'] = deque((seed_island,))
+            component_visited.add(seed_island.unique_id)
+            while component_queue:
+                component_island = component_queue.popleft()
+                component_islands.append(component_island)
+                for border_island in component_island.border_islands:
+                    if border_island.unique_id in component_visited:
+                        continue
+                    if border_island.unique_id in excluded_island_ids:
+                        continue
+                    component_visited.add(border_island.unique_id)
+                    component_queue.append(border_island)
+            contains_general = any(
+                comp_island is fr_general_island or comp_island is target_general_island
+                for comp_island in component_islands
+            )
+            if contains_general:
+                continue
+            if all(comp_island.team != team for comp_island in component_islands) or all(
+                comp_island.team == team for comp_island in component_islands
+            ):
+                for comp_island in component_islands:
+                    excluded_island_ids.add(comp_island.unique_id)
+                    excluded_sample_tiles.append(comp_island.tiles_by_army[0])
+
         if excluded_sample_tiles:
             # This should be extremely rare; log the problematic sample tiles on one line.
             logbook.info(
@@ -498,6 +626,11 @@ class DirectOrToolsGraphBuilder(object):
         cumulative_demand: int = 0
         friendly_army_supply: int = 0
         enemy_army_demand: int = 0
+        friendly_demand_count: int = 0
+        friendly_demand_sum: int = 0
+        enemy_demand_count: int = 0
+        neutral_demand_count: int = 0
+        neutral_demand_sum: int = 0
         enemy_general_demand: int = target_general_island.sum_army + target_general_island.tile_count
 
         with perf_timer.begin_move_event('OrTools build classify_islands'):
@@ -554,18 +687,24 @@ class DirectOrToolsGraphBuilder(object):
                 # hack
                 cost = 0
 
+                if island.team == team:
+                    friendly_demand_count += 1
+                    friendly_demand_sum += demand
+                elif has_real_target_team and island.team == target_team:
+                    enemy_demand_count += 1
+                elif island.team == -1:
+                    neutral_demand_count += 1
+                    neutral_demand_sum += demand
 
                 demands[island.unique_id] = demand
 
                 # NX demand → OR-Tools supply: or_supply = -nx_demand.
                 # Only islands that get a 'demand' attribute on their NX node contribute
                 # a non-zero supply; all others default to 0 (NX nodes without 'demand').
+                # Output ports also have zero supply, so omitting their entries is exact:
+                # every consumer below reads missing nodes through node_supply_map.get(..., 0).
                 node_supply_map[island.unique_id] = -demand if has_nx_demand_attr else 0
-                # Output port has zero supply (no demand attr in NX)
-                node_supply_map[-island.unique_id] = 0
 
-                borders_target = any(has_real_target_team and b.team == target_team for b in island.border_islands)
-                borders_friendly = any(b.team == team for b in island.border_islands)
                 # if self.log_debug:
                 #     if (
                 #         island is target_general_island
@@ -595,29 +734,18 @@ class DirectOrToolsGraphBuilder(object):
 
         # Tests/test_ArmyTracker.py ArmyTrackerTests.test_should_not_create_phantom_visible_army:
         # Diagnose persistent INFEASIBLE status after fog-land builder fix. Log per-team supply/demand
-        # breakdown to identify if there are no enemy demand nodes or other imbalances.
-        friendly_demand_islands = []
-        enemy_demand_islands = []
-        neutral_demand_islands = []
-        for island in islands.all_tile_islands:
-            if island.unique_id in excluded_island_ids:
-                continue
-            if island.unique_id in demands:
-                demand = demands[island.unique_id]
-                if island.team == team:
-                    friendly_demand_islands.append((island.unique_id, demand, island.tile_count, island.sum_army))
-                elif has_real_target_team and island.team == target_team:
-                    enemy_demand_islands.append((island.unique_id, demand, island.tile_count, island.sum_army))
-                elif island.team == -1:
-                    neutral_demand_islands.append((island.unique_id, demand, island.tile_count, island.sum_army))
-        logbook.warning(
-            f'FLOW_INFEASIBLE_TEAM_BREAKDOWN team={team} target_team={target_team} '
-            f'friendly_demand_count={len(friendly_demand_islands)} friendly_demand_sum={sum(d for _, d, _, _ in friendly_demand_islands)} '
-            f'friendly_army_supply={friendly_army_supply} '
-            f'enemy_demand_count={len(enemy_demand_islands)} enemy_demand_sum={enemy_army_demand} '
-            f'neutral_demand_count={len(neutral_demand_islands)} neutral_demand_sum={sum(d for _, d, _, _ in neutral_demand_islands)} '
-            f'cumulative_demand={cumulative_demand}'
-        )
+        # breakdown to identify if there are no enemy demand nodes or other imbalances. The counts and
+        # sums are accumulated in the phase-1 pass above; rebuilding three per-island tuple lists here
+        # was pure diagnostic overhead and produced the same values.
+        if self.log_debug:
+            logbook.warning(
+                f'FLOW_INFEASIBLE_TEAM_BREAKDOWN team={team} target_team={target_team} '
+                f'friendly_demand_count={friendly_demand_count} friendly_demand_sum={friendly_demand_sum} '
+                f'friendly_army_supply={friendly_army_supply} '
+                f'enemy_demand_count={enemy_demand_count} enemy_demand_sum={enemy_army_demand} '
+                f'neutral_demand_count={neutral_demand_count} neutral_demand_sum={neutral_demand_sum} '
+                f'cumulative_demand={cumulative_demand}'
+            )
 
         # ----------------------------------------------------------------
         # Phase 2: border edges and neutral sinks (mirrors build_graph_data)
@@ -635,7 +763,7 @@ class DirectOrToolsGraphBuilder(object):
                     # Never create an edge into an unreachable neighbour island.
                     if movable_island.unique_id in excluded_island_ids:
                         continue
-                    if self._is_border_edge_blocked_by_threat_blocking_tiles(island, movable_island, threat_blocking_tiles):
+                    if threat_blocking_tiles and self._is_border_edge_blocked_by_threat_blocking_tiles(island, movable_island, threat_blocking_tiles):
                         logbook.warning(
                             f'FLOW_THREAT_BLOCKED_BORDER_EDGE removedDirectedArc=-{island.unique_id}->{movable_island.unique_id} '
                             f'sourceIsland={island.unique_id}(tile={island.tiles_by_army[0]},team={island.team},'
@@ -648,7 +776,7 @@ class DirectOrToolsGraphBuilder(object):
                     # ExternalOptionsTests.test_constrained_flow_paths_limit_only_outgoing_edges_from_path_islands:
                     # path-constrained islands must only emit flow along island transitions explicitly present
                     # in the supplied Path objects, while other islands may still emit edges into them.
-                    if self._is_border_edge_blocked_by_flow_path_constraints(island, movable_island, flow_path_constraints):
+                    if flow_path_constraints.constrained_source_island_ids and self._is_border_edge_blocked_by_flow_path_constraints(island, movable_island, flow_path_constraints):
                         if self.log_debug:
                             logbook.info(
                                 f'FLOW_PATH_CONSTRAINT_BLOCKED_BORDER_EDGE removedDirectedArc=-{island.unique_id}->{movable_island.unique_id} '
@@ -1136,136 +1264,105 @@ class DirectOrToolsGraphBuilder(object):
         # arcs, including the fakeNode + bridge arcs) MUST have net supply 0 -- otherwise the
         # min-cost-flow will be INFEASIBLE. This block recomputes weak components over the FULL
         # arc set and logs any component whose net supply is non-zero so the root cause is visible.
-        with perf_timer.begin_move_event('OrTools build phase3.6 feasibility verification'):
-            full_parent: typing.Dict[int, int] = {}
+        # Tests/test_Performance.py::PerformanceTests.test_should_pick_turn_150_move_within_budget:
+        # phase3.6 adds no arcs on a healthy feasible graph; its reachability/SCC verification is
+        # only needed once SimpleMinCostFlow proves INFEASIBLE. Build healthy graphs without it and
+        # let compute_flow lazily rebuild this exact graph with repairs enabled as a fallback.
+        if include_directed_repairs:
+            with perf_timer.begin_move_event('OrTools build phase3.6 feasibility verification'):
+                full_parent: typing.Dict[int, int] = {}
 
-            def _full_find(node_id: int) -> int:
-                root = node_id
-                while full_parent.get(root, root) != root:
-                    root = full_parent.get(root, root)
-                while full_parent.get(node_id, node_id) != root:
-                    nxt = full_parent.get(node_id, node_id)
-                    full_parent[node_id] = root
-                    node_id = nxt
-                return root
+                def _full_find(node_id: int) -> int:
+                    root = node_id
+                    while full_parent.get(root, root) != root:
+                        root = full_parent.get(root, root)
+                    while full_parent.get(node_id, node_id) != root:
+                        nxt = full_parent.get(node_id, node_id)
+                        full_parent[node_id] = root
+                        node_id = nxt
+                    return root
 
-            def _full_union(node_a: int, node_b: int) -> None:
-                root_a = _full_find(node_a)
-                root_b = _full_find(node_b)
-                if root_a != root_b:
-                    full_parent[root_b] = root_a
+                def _full_union(node_a: int, node_b: int) -> None:
+                    root_a = _full_find(node_a)
+                    root_b = _full_find(node_b)
+                    if root_a != root_b:
+                        full_parent[root_b] = root_a
 
-            for arc_idx in range(len(arc_starts)):
-                _full_union(arc_starts[arc_idx], arc_ends[arc_idx])
+                for arc_idx in range(len(arc_starts)):
+                    _full_union(arc_starts[arc_idx], arc_ends[arc_idx])
 
-            full_comp_members: typing.Dict[int, typing.List[int]] = defaultdict(list)
-            for node_id in all_node_ids:
-                full_comp_members[_full_find(node_id)].append(node_id)
+                full_comp_members: typing.Dict[int, typing.List[int]] = defaultdict(list)
+                for node_id in all_node_ids:
+                    full_comp_members[_full_find(node_id)].append(node_id)
 
-            global_net_supply = sum(node_supply_map.get(node_id, 0) for node_id in all_node_ids)
-            if global_net_supply != 0:
-                logbook.error(
-                    f'FLOW_FEASIBILITY_BUG global net supply != 0 (globalNetSupply={global_net_supply}). '
-                    f'The min-cost-flow graph is UNBALANCED and will be INFEASIBLE -- this is a graph-setup bug.'
-                )
-            for comp_root, member_nodes in full_comp_members.items():
-                net_supply = sum(node_supply_map.get(node_id, 0) for node_id in member_nodes)
-                if net_supply == 0:
-                    continue
-                supply_islands = []
-                for node_id in member_nodes:
-                    supply = node_supply_map.get(node_id, 0)
-                    if node_id > 0 and supply != 0 and node_id in islands.tile_islands_by_unique_id:
-                        isl = islands.tile_islands_by_unique_id[node_id]
-                        supply_islands.append(f'{node_id}(t{isl.team},{isl.tiles_by_army[0]},or_supply={supply})')
-                logbook.error(
-                    f'FLOW_FEASIBILITY_BUG weak component with non-zero net supply remains after repair: '
-                    f'root={comp_root} nodeCount={len(member_nodes)} netSupply={net_supply} '
-                    f'containsMainFakeNode={fake_node in member_nodes} '
-                    f'supplyIslands=[{", ".join(supply_islands[:48])}]'
-                )
+                global_net_supply = sum(node_supply_map.get(node_id, 0) for node_id in all_node_ids)
+                if global_net_supply != 0:
+                    logbook.error(
+                        f'FLOW_FEASIBILITY_BUG global net supply != 0 (globalNetSupply={global_net_supply}). '
+                        f'The min-cost-flow graph is UNBALANCED and will be INFEASIBLE -- this is a graph-setup bug.'
+                    )
+                for comp_root, member_nodes in full_comp_members.items():
+                    net_supply = sum(node_supply_map.get(node_id, 0) for node_id in member_nodes)
+                    if net_supply == 0:
+                        continue
+                    supply_islands = []
+                    for node_id in member_nodes:
+                        supply = node_supply_map.get(node_id, 0)
+                        if node_id > 0 and supply != 0 and node_id in islands.tile_islands_by_unique_id:
+                            isl = islands.tile_islands_by_unique_id[node_id]
+                            supply_islands.append(f'{node_id}(t{isl.team},{isl.tiles_by_army[0]},or_supply={supply})')
+                    logbook.error(
+                        f'FLOW_FEASIBILITY_BUG weak component with non-zero net supply remains after repair: '
+                        f'root={comp_root} nodeCount={len(member_nodes)} netSupply={net_supply} '
+                        f'containsMainFakeNode={fake_node in member_nodes} '
+                        f'supplyIslands=[{", ".join(supply_islands[:48])}]'
+                    )
 
-            # DIRECTED reachability check. A balanced, weakly-connected min-cost-flow is still
-            # INFEASIBLE if some sink (supply<0) cannot be reached from ANY source (supply>0) along
-            # DIRECTED arcs, or some source cannot reach ANY sink. This happens when threat-blocking
-            # removed a border edge in only one direction (the block check is directional), leaving a
-            # one-way border so flow physically cannot reach a demand island. Log every such node so
-            # the directional graph-setup bug is visible.
-            forward_adj: typing.Dict[int, typing.List[int]] = defaultdict(list)
-            reverse_adj: typing.Dict[int, typing.List[int]] = defaultdict(list)
-            for arc_idx in range(len(arc_starts)):
-                forward_adj[arc_starts[arc_idx]].append(arc_ends[arc_idx])
-                reverse_adj[arc_ends[arc_idx]].append(arc_starts[arc_idx])
-
-            def _directed_reach(adjacency_map: typing.Dict[int, typing.List[int]], seeds: typing.Iterable[int]) -> typing.Set[int]:
-                reached: typing.Set[int] = set()
-                queue: typing.Deque[int] = deque()
-                for seed in seeds:
-                    if seed not in reached:
-                        reached.add(seed)
-                        queue.append(seed)
-                while queue:
-                    node = queue.popleft()
-                    for neighbour in adjacency_map[node]:
-                        if neighbour not in reached:
-                            reached.add(neighbour)
-                            queue.append(neighbour)
-                return reached
-
-            source_nodes = [node_id for node_id in all_node_ids if node_supply_map.get(node_id, 0) > 0]
-            sink_nodes = [node_id for node_id in all_node_ids if node_supply_map.get(node_id, 0) < 0]
-            with perf_timer.begin_move_event('OrTools build phase3.6 directed reachability BFS repair'):
-                forward_reachable_from_sources = _directed_reach(forward_adj, source_nodes)
-                backward_reachable_from_sinks = _directed_reach(reverse_adj, sink_nodes)
-                real_forward_adj: typing.Dict[int, typing.List[int]] = defaultdict(list)
-                real_reverse_adj: typing.Dict[int, typing.List[int]] = defaultdict(list)
-                with perf_timer.begin_move_event('OrTools build phase3.6 real adjacency for SCC repair'):
-                    for arc_idx in range(len(arc_starts)):
-                        arc_start = arc_starts[arc_idx]
-                        arc_end = arc_ends[arc_idx]
-                        if abs(arc_start) in all_fake_node_ids or abs(arc_end) in all_fake_node_ids:
-                            continue
-                        real_forward_adj[arc_start].append(arc_end)
-                        real_reverse_adj[arc_end].append(arc_start)
-                    real_sink_nodes = [
-                        sink_node for sink_node in sink_nodes
-                        if abs(sink_node) not in all_fake_node_ids
-                    ]
-                    real_backward_reachable_from_sinks = _directed_reach(real_reverse_adj, real_sink_nodes)
-
-                # DIRECTED reachability REPAIR. Flow expansion must ALWAYS be feasible, so we repair
-                # rather than just diagnose. A balanced, weakly-connected graph is still INFEASIBLE if a
-                # sink (supply<0) cannot be reached from ANY source along DIRECTED arcs, or a source
-                # cannot reach ANY sink. This happens when threat-blocking removed a border edge in only
-                # one direction (the block check is directional), leaving a one-way border that traps an
-                # island's army. Repair: drain each trapped source's output to the fake node
-                # (-source -> fakeNode) and let the fake node fill each trapped sink directly
-                # (fakeNode -> +sink), at high cost so only the trapped army uses these arcs. The fake
-                # node can always push into the enemy general (a sink) and is fed by the drains, so every
-                # trapped source/sink becomes routable.
+                # Tests/test_FlowExpansion.py::FlowExpansionTests.test_should_not_throw_ortools_infeasible_on_flow_expansion:
+                # CONDENSATION-DAG min-cut directed repair. The previous repair only checked terminal
+                # SCCs with positive net supply plus simple forward reachability, which missed INITIAL
+                # (source) SCCs whose local supply could still reach their local sinks: on turn 309 of
+                # q8pwCTn96 the one-way threat-blocked border arcs -936->29 and -679->680 cut a whole
+                # pocket off from incoming flow (initial SCC, has_in=False, net=-2), so the graph
+                # still solved INFEASIBLE. Instead, contract every high-capacity strongly-connected
+                # component -- arcs whose capacity is at least the total required flow can never be a
+                # bottleneck, so they are exactly the arcs that make interior routing free -- and run
+                # a max-flow/min-cut on the condensation DAG: positive-net SCCs trapped on the wrong
+                # side of the cut get one high-cost drain arc to the fake node, negative-net SCCs
+                # starved on the wrong side get one high-cost inject arc from the fake node, iterating
+                # until the condensation carries all required supply. Because every high-capacity SCC
+                # is strongly connected with effectively unlimited interior capacity, saturating the
+                # condensation is sufficient for whole-graph feasibility.
                 DIRECTED_REPAIR_COST = 100000
-                directed_repair_sources: typing.List[int] = []
-                directed_repair_sinks: typing.List[int] = []
-                # Iterative Tarjan's SCC algorithm to avoid RecursionError on large FFA boards
-                # Tests/test_FlowExpansion.py::test_should_not_recursion_error_building_flow_graph_on_large_neutral_ffa_board
-                # Benchmarking shows iterative is ~27% faster than recursive
-                scc_index_by_node: typing.Dict[int, int] = {}
-                scc_lowlink_by_node: typing.Dict[int, int] = {}
-                scc_stack: typing.List[int] = []
-                scc_nodes_on_stack: typing.Set[int] = set()
-                scc_components: typing.List[typing.List[int]] = []
-                scc_next_index = 0
+                directed_repair_sources: list[int] = []
+                directed_repair_sinks: list[int] = []
+                bMap = intergeneral_analysis.bMap
+                total_required_flow = sum(supply for supply in node_supply_map.values() if supply > 0)
+                high_cap_threshold = max(total_required_flow, 1)
+                with perf_timer.begin_move_event('OrTools build phase3.6 condensation DAG min-cut repair'):
+                    high_cap_forward_adj: dict[int, list[int]] = defaultdict(list)
+                    for arc_idx in range(len(arc_starts)):
+                        if arc_caps[arc_idx] >= high_cap_threshold:
+                            high_cap_forward_adj[arc_starts[arc_idx]].append(arc_ends[arc_idx])
 
-                with perf_timer.begin_move_event('OrTools build phase3.6 SCC terminal surplus repair'):
-                    for start_node_id in real_forward_adj.keys() | real_reverse_adj.keys():
+                    # Iterative Tarjan's SCC algorithm over ALL nodes (so singleton nodes also get
+                    # SCC ids) on the high-capacity subgraph. Iterative to avoid RecursionError on
+                    # large FFA boards:
+                    # Tests/test_FlowExpansion.py::test_should_not_recursion_error_building_flow_graph_on_large_neutral_ffa_board
+                    scc_index_by_node: dict[int, int] = {}
+                    scc_lowlink_by_node: dict[int, int] = {}
+                    scc_stack: list[int] = []
+                    scc_nodes_on_stack: set[int] = set()
+                    scc_components: list[list[int]] = []
+                    scc_next_index = 0
+
+                    for start_node_id in all_node_ids:
                         if start_node_id in scc_index_by_node:
                             continue
 
-                        # Iterative Tarjan's SCC using explicit stack
-                        # Using separate parallel lists for better performance than tuple unpacking
-                        work_stack_nodes: typing.List[int] = [start_node_id]
-                        work_stack_indices: typing.List[int] = [0]
-                        work_stack_children: typing.List[typing.List[int]] = [[]]
+                        work_stack_nodes: list[int] = [start_node_id]
+                        work_stack_indices: list[int] = [0]
+                        work_stack_children: list[list[int]] = [[]]
 
                         while work_stack_nodes:
                             node_id = work_stack_nodes[-1]
@@ -1273,46 +1370,37 @@ class DirectOrToolsGraphBuilder(object):
                             children_visited = work_stack_children[-1]
 
                             if node_id not in scc_index_by_node:
-                                # Initial visit of node
                                 scc_index_by_node[node_id] = scc_next_index
                                 scc_lowlink_by_node[node_id] = scc_next_index
                                 scc_next_index += 1
                                 scc_stack.append(node_id)
                                 scc_nodes_on_stack.add(node_id)
 
-                            neighbors = real_forward_adj.get(node_id, [])
+                            neighbors = high_cap_forward_adj.get(node_id, [])
 
                             if neighbor_idx < len(neighbors):
-                                # Process next neighbor
                                 target_node_id = neighbors[neighbor_idx]
-                                # Increment neighbor index for next iteration
                                 work_stack_indices[-1] = neighbor_idx + 1
 
                                 if target_node_id not in scc_index_by_node:
-                                    # Tree edge - push child for processing
                                     children_visited.append(target_node_id)
                                     work_stack_nodes.append(target_node_id)
                                     work_stack_indices.append(0)
                                     work_stack_children.append([])
                                 elif target_node_id in scc_nodes_on_stack:
-                                    # Back edge to node on stack
                                     if scc_index_by_node[target_node_id] < scc_lowlink_by_node[node_id]:
                                         scc_lowlink_by_node[node_id] = scc_index_by_node[target_node_id]
                             else:
-                                # All neighbors processed
                                 work_stack_nodes.pop()
                                 work_stack_indices.pop()
                                 work_stack_children.pop()
 
-                                # Update lowlink from children that were visited in this DFS
                                 for child_node_id in children_visited:
                                     if scc_lowlink_by_node[child_node_id] < scc_lowlink_by_node[node_id]:
                                         scc_lowlink_by_node[node_id] = scc_lowlink_by_node[child_node_id]
 
-                                # Check if this is a root node (start of an SCC)
                                 if scc_lowlink_by_node[node_id] == scc_index_by_node[node_id]:
-                                    # Extract the SCC
-                                    component_nodes: typing.List[int] = []
+                                    component_nodes: list[int] = []
                                     while True:
                                         stack_node_id = scc_stack.pop()
                                         scc_nodes_on_stack.remove(stack_node_id)
@@ -1321,197 +1409,272 @@ class DirectOrToolsGraphBuilder(object):
                                             break
                                     scc_components.append(component_nodes)
 
-                    scc_id_by_node: typing.Dict[int, int] = {}
+                    scc_id_by_node: dict[int, int] = {}
                     for scc_id, component_nodes in enumerate(scc_components):
                         for node_id in component_nodes:
                             scc_id_by_node[node_id] = scc_id
-                    scc_has_outgoing_edge: typing.List[bool] = [False] * len(scc_components)
-                    for source_node_id, target_node_ids in real_forward_adj.items():
-                        source_scc_id = scc_id_by_node[source_node_id]
-                        for target_node_id in target_node_ids:
-                            if source_scc_id != scc_id_by_node[target_node_id]:
-                                scc_has_outgoing_edge[source_scc_id] = True
-
-                    for scc_id, component_nodes in enumerate(scc_components):
-                        if scc_has_outgoing_edge[scc_id]:
-                            continue
-                        scc_net_supply = sum(node_supply_map.get(node_id, 0) for node_id in component_nodes)
-                        if scc_net_supply <= 0:
-                            continue
-                        for source_node in component_nodes:
-                            if node_supply_map.get(source_node, 0) <= 0:
-                                continue
-                            if source_node in all_fake_node_ids:
-                                continue
-                            if source_node not in islands.tile_islands_by_unique_id:
-                                continue
-                            # Tests/test_ArmyTracker.py
-                            # ArmyTrackerTests.test_should_drop_crazy_broken_army and
-                            # ArmyTrackerTests.test_should_not_capture_fog_island_neutral_then_invent_infinite_army:
-                            # a closed real SCC with positive net supply cannot discharge all army through real
-                            # arcs regardless of unlimited edge capacities. Detect that terminal surplus SCC in
-                            # O(V+E) before solving and add a targeted high-cost drain only for its real sources.
-                            arc_starts.append(source_node)
-                            arc_ends.append(fake_node)
-                            arc_caps.append(100000)
-                            arc_costs.append(DIRECTED_REPAIR_COST)
-                            directed_repair_sources.append(source_node)
-                            directed_repair_source_island_ids.add(source_node)
-                for source_node in source_nodes:
-                    if source_node in all_fake_node_ids:
-                        continue
-                    if source_node in real_backward_reachable_from_sinks:
-                        continue
-                    # Tests/test_ArmyTracker.py
-                    # ArmyTrackerTests.test_should_drop_crazy_broken_army and
-                    # ArmyTrackerTests.test_should_not_capture_fog_island_neutral_then_invent_infinite_army:
-                    # detect source islands whose supply cannot reach any real demand through real arcs
-                    # before solving. This is a targeted O(V+E) directed reachability check, not an
-                    # all-source fake-node escape hatch and not a post-solver retry.
-                    arc_starts.append(source_node)
-                    arc_ends.append(fake_node)
-                    arc_caps.append(100000)
-                    arc_costs.append(DIRECTED_REPAIR_COST)
-                    directed_repair_sources.append(source_node)
-                    directed_repair_source_island_ids.add(source_node)
-                for sink_node in sink_nodes:
-                    if sink_node in forward_reachable_from_sources:
-                        continue
-                    if sink_node in all_fake_node_ids:
-                        continue
-                    arc_starts.append(fake_node)
-                    arc_ends.append(sink_node)
-                    arc_caps.append(100000)
-                    arc_costs.append(DIRECTED_REPAIR_COST)
-                    all_node_ids.add(sink_node)
-                    directed_repair_sinks.append(sink_node)
-                    directed_repair_sink_island_ids.add(sink_node)
-                for source_node in source_nodes:
-                    if source_node in backward_reachable_from_sinks:
-                        continue
-                    if source_node in all_fake_node_ids:
-                        continue
-                    arc_starts.append(-source_node)
-                    arc_ends.append(fake_node)
-                    arc_caps.append(100000)
-                    arc_costs.append(DIRECTED_REPAIR_COST)
-                    all_node_ids.add(-source_node)
-                    directed_repair_sources.append(source_node)
-                if directed_repair_sources or directed_repair_sinks:
-                    # Always-on log: directional one-way borders trapped some supply/demand and we
-                    # bridged the trapped nodes to the fake node to keep the flow feasible.
-                    logbook.warning(
-                        f'FLOW_DIRECTED_REPAIR bridged directionally-trapped nodes to fakeNode={fake_node}: '
-                        f'trappedSourceCount={len(directed_repair_sources)} trappedSinkCount={len(directed_repair_sinks)} '
-                        f'trappedSources={directed_repair_sources[:48]} trappedSinks={directed_repair_sinks[:48]}'
-                    )
-
-            # Definitive feasibility check: a balanced, reachable graph can STILL be INFEASIBLE if a
-            # finite-capacity cut cannot carry the required supply. Run a max-flow from a virtual
-            # super-source (-> every supply node, cap=supply) to a virtual super-sink (every demand node
-            # ->, cap=demand). If maxflow < total supply the graph is INFEASIBLE; we then log the min-cut
-            # (super-source side) so the exact saturated bottleneck arcs/islands are visible. This is the
-            # final verification that the connectivity/overflow/directed repairs above did their job.
-            if self.log_debug and global_net_supply == 0:
-                super_source = -987654321
-                super_sink = -987654322
-                residual: typing.Dict[int, typing.Dict[int, int]] = defaultdict(dict)
-
-                def _add_residual_arc(u: int, v: int, cap: int) -> None:
-                    residual[u][v] = residual[u].get(v, 0) + cap
-                    if u not in residual[v]:
-                        residual[v][u] = residual[v].get(u, 0)
-
-                def _bfs_augment() -> int:
-                    parent: typing.Dict[int, int] = {super_source: super_source}
-                    queue: typing.Deque[int] = deque((super_source,))
-                    while queue:
-                        node = queue.popleft()
-                        if node == super_sink:
-                            break
-                        for neighbour, cap in residual[node].items():
-                            if cap > 0 and neighbour not in parent:
-                                parent[neighbour] = node
-                                queue.append(neighbour)
-                    if super_sink not in parent:
-                        return 0
-                    bottleneck = None
-                    cursor = super_sink
-                    while cursor != super_source:
-                        prev = parent[cursor]
-                        edge_cap = residual[prev][cursor]
-                        bottleneck = edge_cap if bottleneck is None else min(bottleneck, edge_cap)
-                        cursor = prev
-                    cursor = super_sink
-                    while cursor != super_source:
-                        prev = parent[cursor]
-                        residual[prev][cursor] -= bottleneck
-                        residual[cursor][prev] = residual[cursor].get(prev, 0) + bottleneck
-                        cursor = prev
-                    return bottleneck
-
-                # Timed separately: the max-flow augmenting BFS loop is the most expensive part of the
-                # feasibility verification and runs on every flow graph build, so monitor its cost.
-                with perf_timer.begin_move_event('OrTools build phase3.6 max-flow feasibility BFS loop'):
+                    scc_count = len(scc_components)
+                    scc_net_supply: list[int] = [
+                        sum(node_supply_map.get(node_id, 0) for node_id in component_nodes)
+                        for component_nodes in scc_components
+                    ]
+                    fake_scc_id = scc_id_by_node[fake_node]
+                    # Aggregate every capacitated inter-SCC arc (including the capped saturation
+                    # arcs, which stayed exact inter-SCC edges by falling below high_cap_threshold).
+                    cond_edges: dict[tuple[int, int], int] = defaultdict(int)
                     for arc_idx in range(len(arc_starts)):
-                        _add_residual_arc(arc_starts[arc_idx], arc_ends[arc_idx], int(arc_caps[arc_idx]))
-                    total_required_flow = 0
-                    for node_id in all_node_ids:
-                        supply = node_supply_map.get(node_id, 0)
-                        if supply > 0:
-                            _add_residual_arc(super_source, node_id, supply)
-                            total_required_flow += supply
-                        elif supply < 0:
-                            _add_residual_arc(node_id, super_sink, -supply)
+                        if arc_caps[arc_idx] <= 0:
+                            continue
+                        start_scc = scc_id_by_node[arc_starts[arc_idx]]
+                        end_scc = scc_id_by_node[arc_ends[arc_idx]]
+                        if start_scc != end_scc:
+                            cond_edges[(start_scc, end_scc)] += int(arc_caps[arc_idx])
+                    total_scc_supply = sum(net for net in scc_net_supply if net > 0)
+                    repair_cap = max(100000, total_scc_supply)
 
-                    max_flow_value = 0
-                    augment = _bfs_augment()
-                    while augment > 0:
-                        max_flow_value += augment
+                    def _real_islands_in_scc(scc_id: int) -> list[TileIsland]:
+                        return [
+                            islands.tile_islands_by_unique_id[node_id]
+                            for node_id in scc_components[scc_id]
+                            if node_id > 0 and node_id in islands.tile_islands_by_unique_id
+                        ]
+
+                    def _pick_drain_anchor(scc_id: int) -> TileIsland | None:
+                        # Single-anchor pick: drain at the island closest to enemy land that really
+                        # borders the enemy, so interior friendly islands flow towards enemy land
+                        # along real non-obstacle borders instead of every source draining in place.
+                        return min(
+                            _real_islands_in_scc(scc_id),
+                            key=lambda isl: (
+                                0 if has_real_target_team and any(b.team == target_team for b in isl.border_islands) else 1,
+                                bMap.raw[isl.tiles_by_army[0].tile_index],
+                                isl.unique_id,
+                            ),
+                            default=None,
+                        )
+
+                    def _pick_inject_anchor(scc_id: int) -> TileIsland | None:
+                        # Single-anchor pick: inject at the friendly island closest to our general,
+                        # so the phantom inflow lands where real friendly army conceptually musters.
+                        return min(
+                            _real_islands_in_scc(scc_id),
+                            key=lambda isl: (
+                                0 if isl.team == team else 1,
+                                aMap.raw[isl.tiles_by_army[0].tile_index],
+                                bMap.raw[isl.tiles_by_army[0].tile_index],
+                                isl.unique_id,
+                            ),
+                            default=None,
+                        )
+
+                    def _apply_drain_repair(scc_id: int) -> bool:
+                        drain_anchor = _pick_drain_anchor(scc_id)
+                        if drain_anchor is None:
+                            return False
+                        # Tests/test_ArmyTracker.py
+                        # ArmyTrackerTests.test_should_drop_crazy_broken_army and
+                        # ArmyTrackerTests.test_should_not_capture_fog_island_neutral_then_invent_infinite_army:
+                        # a surplus-trapped SCC cannot discharge its army through real arcs regardless
+                        # of edge capacities; drain it to the fake node at high cost so only the
+                        # trapped army ever uses this arc.
+                        arc_starts.append(-drain_anchor.unique_id)
+                        arc_ends.append(fake_node)
+                        arc_caps.append(repair_cap)
+                        arc_costs.append(DIRECTED_REPAIR_COST)
+                        all_node_ids.add(-drain_anchor.unique_id)
+                        directed_repair_sources.append(drain_anchor.unique_id)
+                        directed_repair_source_island_ids.add(drain_anchor.unique_id)
+                        cond_edges[(scc_id, fake_scc_id)] += repair_cap
+                        return True
+
+                    def _apply_inject_repair(scc_id: int) -> bool:
+                        inject_anchor = _pick_inject_anchor(scc_id)
+                        if inject_anchor is None:
+                            return False
+                        arc_starts.append(fake_node)
+                        arc_ends.append(inject_anchor.unique_id)
+                        arc_caps.append(repair_cap)
+                        arc_costs.append(DIRECTED_REPAIR_COST)
+                        all_node_ids.add(inject_anchor.unique_id)
+                        directed_repair_sinks.append(inject_anchor.unique_id)
+                        directed_repair_sink_island_ids.add(inject_anchor.unique_id)
+                        cond_edges[(fake_scc_id, scc_id)] += repair_cap
+                        return True
+
+                    if global_net_supply == 0 and total_scc_supply > 0 and scc_count > 1:
+                        use_pure_python_maxflow = OrToolsSidecarClient.get_instance().is_using_pypy()
+                        max_flow_module = None if use_pure_python_maxflow else InProcOrToolsClient.get_instance()._get_max_flow_module()
+                        super_source = scc_count
+                        super_sink = scc_count + 1
+                        repaired_inject_sccs: set[int] = set()
+                        repaired_drain_sccs: set[int] = set()
+                        for _repair_iteration in range(scc_count + 2):
+                            if use_pure_python_maxflow:
+                                optimal_flow, cut_source_side = self._solve_condensation_max_flow_python(
+                                    cond_edges, scc_net_supply, scc_count, super_source, super_sink
+                                )
+                            else:
+                                smf = max_flow_module.SimpleMaxFlow()
+                                for (edge_start, edge_end), edge_cap in cond_edges.items():
+                                    if edge_cap > 0:
+                                        smf.add_arc_with_capacity(edge_start, edge_end, edge_cap)
+                                for scc_id in range(scc_count):
+                                    scc_net = scc_net_supply[scc_id]
+                                    if scc_net > 0:
+                                        smf.add_arc_with_capacity(super_source, scc_id, scc_net)
+                                    elif scc_net < 0:
+                                        smf.add_arc_with_capacity(scc_id, super_sink, -scc_net)
+                                max_flow_status = int(smf.solve(super_source, super_sink))
+                                if max_flow_status != int(smf.OPTIMAL):
+                                    raise RuntimeError(
+                                        f'OR-Tools SimpleMaxFlow returned non-optimal status {max_flow_status} '
+                                        f'while repairing the min-cost-flow condensation DAG'
+                                    )
+                                optimal_flow = int(smf.optimal_flow())
+                                cut_source_side = {int(node) for node in smf.get_source_side_min_cut()} - {super_source}
+                            if optimal_flow >= total_scc_supply:
+                                break
+                            added_arcs = 0
+                            if fake_scc_id in cut_source_side:
+                                # The fake node (the graph balancer) can reach the cut, so the
+                                # demand-starved SCCs beyond the cut just need an injection path.
+                                for scc_id in range(scc_count):
+                                    if scc_id in cut_source_side or scc_id == fake_scc_id:
+                                        continue
+                                    if scc_net_supply[scc_id] >= 0 or scc_id in repaired_inject_sccs:
+                                        continue
+                                    repaired_inject_sccs.add(scc_id)
+                                    if _apply_inject_repair(scc_id):
+                                        added_arcs += 1
+                            else:
+                                # The fake node is beyond the cut, so the surplus trapped inside the
+                                # cut can never drain to it; give each trapped surplus SCC a drain.
+                                for scc_id in range(scc_count):
+                                    if scc_id not in cut_source_side or scc_id == fake_scc_id:
+                                        continue
+                                    if scc_net_supply[scc_id] <= 0 or scc_id in repaired_drain_sccs:
+                                        continue
+                                    repaired_drain_sccs.add(scc_id)
+                                    if _apply_drain_repair(scc_id):
+                                        added_arcs += 1
+                            if added_arcs == 0:
+                                # Safety guard: never loop forever if the cut stops moving.
+                                break
+                    if directed_repair_sources or directed_repair_sinks:
+                        # Always-on log: directional one-way borders trapped some supply/demand and we
+                        # bridged the trapped nodes to the fake node to keep the flow feasible.
+                        logbook.warning(
+                            f'FLOW_DIRECTED_REPAIR bridged directionally-trapped nodes to fakeNode={fake_node}: '
+                            f'trappedSourceCount={len(directed_repair_sources)} trappedSinkCount={len(directed_repair_sinks)} '
+                            f'trappedSources={directed_repair_sources[:48]} trappedSinks={directed_repair_sinks[:48]}'
+                        )
+
+                # Definitive feasibility check: a balanced, reachable graph can STILL be INFEASIBLE if a
+                # finite-capacity cut cannot carry the required supply. Run a max-flow from a virtual
+                # super-source (-> every supply node, cap=supply) to a virtual super-sink (every demand node
+                # ->, cap=demand). If maxflow < total supply the graph is INFEASIBLE; we then log the min-cut
+                # (super-source side) so the exact saturated bottleneck arcs/islands are visible. This is the
+                # final verification that the connectivity/overflow/directed repairs above did their job.
+                if self.log_debug and global_net_supply == 0:
+                    super_source = -987654321
+                    super_sink = -987654322
+                    residual: typing.Dict[int, typing.Dict[int, int]] = defaultdict(dict)
+
+                    def _add_residual_arc(u: int, v: int, cap: int) -> None:
+                        residual[u][v] = residual[u].get(v, 0) + cap
+                        if u not in residual[v]:
+                            residual[v][u] = residual[v].get(u, 0)
+
+                    def _bfs_augment() -> int:
+                        parent: typing.Dict[int, int] = {super_source: super_source}
+                        queue: typing.Deque[int] = deque((super_source,))
+                        while queue:
+                            node = queue.popleft()
+                            if node == super_sink:
+                                break
+                            for neighbour, cap in residual[node].items():
+                                if cap > 0 and neighbour not in parent:
+                                    parent[neighbour] = node
+                                    queue.append(neighbour)
+                        if super_sink not in parent:
+                            return 0
+                        bottleneck = None
+                        cursor = super_sink
+                        while cursor != super_source:
+                            prev = parent[cursor]
+                            edge_cap = residual[prev][cursor]
+                            bottleneck = edge_cap if bottleneck is None else min(bottleneck, edge_cap)
+                            cursor = prev
+                        cursor = super_sink
+                        while cursor != super_source:
+                            prev = parent[cursor]
+                            residual[prev][cursor] -= bottleneck
+                            residual[cursor][prev] = residual[cursor].get(prev, 0) + bottleneck
+                            cursor = prev
+                        return bottleneck
+
+                    # Timed separately: the max-flow augmenting BFS loop is the most expensive part of the
+                    # feasibility verification and runs on every flow graph build, so monitor its cost.
+                    with perf_timer.begin_move_event('OrTools build phase3.6 max-flow feasibility BFS loop'):
+                        for arc_idx in range(len(arc_starts)):
+                            _add_residual_arc(arc_starts[arc_idx], arc_ends[arc_idx], int(arc_caps[arc_idx]))
+                        total_required_flow = 0
+                        for node_id in all_node_ids:
+                            supply = node_supply_map.get(node_id, 0)
+                            if supply > 0:
+                                _add_residual_arc(super_source, node_id, supply)
+                                total_required_flow += supply
+                            elif supply < 0:
+                                _add_residual_arc(node_id, super_sink, -supply)
+
+                        max_flow_value = 0
                         augment = _bfs_augment()
+                        while augment > 0:
+                            max_flow_value += augment
+                            augment = _bfs_augment()
 
-                if max_flow_value < total_required_flow:
-                    # Min cut = nodes still reachable from super_source in the residual graph.
-                    cut_reached: typing.Set[int] = set()
-                    cut_queue: typing.Deque[int] = deque((super_source,))
-                    cut_reached.add(super_source)
-                    while cut_queue:
-                        node = cut_queue.popleft()
-                        for neighbour, cap in residual[node].items():
-                            if cap > 0 and neighbour not in cut_reached:
-                                cut_reached.add(neighbour)
-                                cut_queue.append(neighbour)
-                    saturated_cut_arcs = []
-                    for arc_idx in range(len(arc_starts)):
-                        u = arc_starts[arc_idx]
-                        v = arc_ends[arc_idx]
-                        if u in cut_reached and v not in cut_reached:
-                            u_desc = u
-                            v_desc = v
-                            if abs(u) in islands.tile_islands_by_unique_id:
-                                u_isl = islands.tile_islands_by_unique_id[abs(u)]
-                                u_desc = f'{u}(t{u_isl.team},{u_isl.tiles_by_army[0]})'
-                            if abs(v) in islands.tile_islands_by_unique_id:
-                                v_isl = islands.tile_islands_by_unique_id[abs(v)]
-                                v_desc = f'{v}(t{v_isl.team},{v_isl.tiles_by_army[0]})'
-                            saturated_cut_arcs.append(f'{u_desc}->{v_desc}:cap{int(arc_caps[arc_idx])}')
-                    cut_source_nodes = []
-                    for node_id in cut_reached:
-                        supply = node_supply_map.get(node_id, 0)
-                        if supply <= 0:
-                            continue
-                        node_desc = str(node_id)
-                        if node_id in islands.tile_islands_by_unique_id:
-                            isl = islands.tile_islands_by_unique_id[node_id]
-                            node_desc = f'{node_id}(t{isl.team},{isl.tiles_by_army[0]},supply={supply})'
-                        cut_source_nodes.append(node_desc)
-                    logbook.error(
-                        f'FLOW_FEASIBILITY_BUG capacity cut cannot carry required supply: maxFlow={max_flow_value} '
-                        f'requiredFlow={total_required_flow} deficit={total_required_flow - max_flow_value} '
-                        f'cutSourceSideNodeCount={len(cut_reached)} mainFakeInCut={fake_node in cut_reached} '
-                        f'cutSources=[{", ".join(cut_source_nodes[:48])}] '
-                        f'saturatedCutArcs=[{", ".join(saturated_cut_arcs[:48])}]'
-                    )
+                    if max_flow_value < total_required_flow:
+                        # Min cut = nodes still reachable from super_source in the residual graph.
+                        cut_reached: typing.Set[int] = set()
+                        cut_queue: typing.Deque[int] = deque((super_source,))
+                        cut_reached.add(super_source)
+                        while cut_queue:
+                            node = cut_queue.popleft()
+                            for neighbour, cap in residual[node].items():
+                                if cap > 0 and neighbour not in cut_reached:
+                                    cut_reached.add(neighbour)
+                                    cut_queue.append(neighbour)
+                        saturated_cut_arcs = []
+                        for arc_idx in range(len(arc_starts)):
+                            u = arc_starts[arc_idx]
+                            v = arc_ends[arc_idx]
+                            if u in cut_reached and v not in cut_reached:
+                                u_desc = u
+                                v_desc = v
+                                if abs(u) in islands.tile_islands_by_unique_id:
+                                    u_isl = islands.tile_islands_by_unique_id[abs(u)]
+                                    u_desc = f'{u}(t{u_isl.team},{u_isl.tiles_by_army[0]})'
+                                if abs(v) in islands.tile_islands_by_unique_id:
+                                    v_isl = islands.tile_islands_by_unique_id[abs(v)]
+                                    v_desc = f'{v}(t{v_isl.team},{v_isl.tiles_by_army[0]})'
+                                saturated_cut_arcs.append(f'{u_desc}->{v_desc}:cap{int(arc_caps[arc_idx])}')
+                        cut_source_nodes = []
+                        for node_id in cut_reached:
+                            supply = node_supply_map.get(node_id, 0)
+                            if supply <= 0:
+                                continue
+                            node_desc = str(node_id)
+                            if node_id in islands.tile_islands_by_unique_id:
+                                isl = islands.tile_islands_by_unique_id[node_id]
+                                node_desc = f'{node_id}(t{isl.team},{isl.tiles_by_army[0]},supply={supply})'
+                            cut_source_nodes.append(node_desc)
+                        logbook.error(
+                            f'FLOW_FEASIBILITY_BUG capacity cut cannot carry required supply: maxFlow={max_flow_value} '
+                            f'requiredFlow={total_required_flow} deficit={total_required_flow - max_flow_value} '
+                            f'cutSourceSideNodeCount={len(cut_reached)} mainFakeInCut={fake_node in cut_reached} '
+                            f'cutSources=[{", ".join(cut_source_nodes[:48])}] '
+                            f'saturatedCutArcs=[{", ".join(saturated_cut_arcs[:48])}]'
+                        )
 
         # ----------------------------------------------------------------
         # Phase 4: build sorted node index arrays (mirrors NxToOrToolsConverter)
@@ -1541,7 +1704,27 @@ class DirectOrToolsGraphBuilder(object):
 
         with perf_timer.begin_move_event('OrTools build phase4 node index arrays'):
             all_node_ids.discard(0)
-            node_list = sorted(all_node_ids)
+
+            # Tests/test_Performance.py::PerformanceTests.test_should_pick_turn_150_move_within_budget:
+            # every island split edge +id -> -id currently has cost 0 (see the deliberate cost hack
+            # in phase 1) and capacity 100000, far above the total supply these graphs route. It is
+            # therefore a structurally transparent pair of nodes that doubles the solver graph to
+            # ~1400 nodes/~2800 arcs on this board. Contract each pair before indexing; conservation
+            # is unchanged, self-loop split arcs disappear, and border arcs become direct island
+            # transitions. compute_flow maps those transitions back to the legacy NX-shaped flow dict.
+            # Directed-repair fallback graphs can contain rare positive-input -> fake arcs added
+            # by phase3.6. Keep those rare graphs uncontracted so input/output conservation remains
+            # exactly inspectable; normal graphs only emit real border flow from output ports and are
+            # safe to contract.
+            contract_zero_cost_split_nodes = CONTRACT_ZERO_COST_SPLIT_NODES and not include_directed_repairs
+            canonical_node_id: typing.Dict[int, int] = {}
+            for node_id in all_node_ids:
+                if contract_zero_cost_split_nodes and node_id < 0 and -node_id in islands.tile_islands_by_unique_id:
+                    canonical_node_id[node_id] = -node_id
+                else:
+                    canonical_node_id[node_id] = node_id
+
+            node_list = sorted(set(canonical_node_id.values()))
             node_to_idx: typing.Dict[int, int] = {nid: i for i, nid in enumerate(node_list)}
             idx_to_node: typing.Dict[int, int] = {i: nid for i, nid in enumerate(node_list)}
 
@@ -1549,13 +1732,63 @@ class DirectOrToolsGraphBuilder(object):
             node_ids_arr = np.array(node_list, dtype=np.int64)
             node_supplies_arr = np.zeros(num_nodes, dtype=np.int64)
             for nid, supply in node_supply_map.items():
-                if nid in node_to_idx:
-                    node_supplies_arr[node_to_idx[nid]] = supply
+                canonical_nid = canonical_node_id.get(nid, nid)
+                if canonical_nid in node_to_idx:
+                    node_supplies_arr[node_to_idx[canonical_nid]] += supply
 
-            start_nodes = np.array([node_to_idx[s] for s in arc_starts], dtype=np.int64)
-            end_nodes   = np.array([node_to_idx[e] for e in arc_ends],   dtype=np.int64)
-            capacities  = np.array(arc_caps,  dtype=np.int64)
-            unit_costs  = np.array(arc_costs, dtype=np.int64)
+            if contract_zero_cost_split_nodes:
+                # Tests/test_Performance.py::PerformanceTests.test_should_pick_turn_150_move_within_budget_continuous:
+                # the normal contracted graph canonicalizes every negative output port to its positive
+                # island id. Do that conversion and the self-loop split-edge removal in numpy instead
+                # of a Python append loop over every arc; filtering preserves the original arc order.
+                arc_starts_arr = np.array(arc_starts, dtype=np.int64)
+                arc_ends_arr = np.array(arc_ends, dtype=np.int64)
+                island_ids_arr = np.array(sorted(islands.tile_islands_by_unique_id), dtype=np.int64)
+                start_is_output_port = arc_starts_arr < 0
+                end_is_output_port = arc_ends_arr < 0
+                start_can_contract = np.isin(-arc_starts_arr, island_ids_arr, assume_unique=True) if np.any(start_is_output_port) else np.zeros(len(arc_starts_arr), dtype=bool)
+                end_can_contract = np.isin(-arc_ends_arr, island_ids_arr, assume_unique=True) if np.any(end_is_output_port) else np.zeros(len(arc_ends_arr), dtype=bool)
+                canonical_starts_arr = np.where(start_is_output_port & start_can_contract, -arc_starts_arr, arc_starts_arr)
+                canonical_ends_arr = np.where(end_is_output_port & end_can_contract, -arc_ends_arr, arc_ends_arr)
+                keep_arc = canonical_starts_arr != canonical_ends_arr
+                canonical_starts_arr = canonical_starts_arr[keep_arc]
+                canonical_ends_arr = canonical_ends_arr[keep_arc]
+
+                start_nodes = np.searchsorted(node_ids_arr, canonical_starts_arr)
+                end_nodes = np.searchsorted(node_ids_arr, canonical_ends_arr)
+                if len(canonical_starts_arr) > 0:
+                    valid_starts = start_nodes < num_nodes
+                    valid_starts[valid_starts] &= node_ids_arr[start_nodes[valid_starts]] == canonical_starts_arr[valid_starts]
+                    if not np.all(valid_starts):
+                        missing = canonical_starts_arr[~valid_starts]
+                        raise KeyError(f'OrTools canonical arc start nodes missing from node index: {missing.tolist()}')
+                if len(canonical_ends_arr) > 0:
+                    valid_ends = end_nodes < num_nodes
+                    valid_ends[valid_ends] &= node_ids_arr[end_nodes[valid_ends]] == canonical_ends_arr[valid_ends]
+                    if not np.all(valid_ends):
+                        missing = canonical_ends_arr[~valid_ends]
+                        raise KeyError(f'OrTools canonical arc end nodes missing from node index: {missing.tolist()}')
+                capacities = np.array(arc_caps, dtype=np.int64)[keep_arc]
+                unit_costs = np.array(arc_costs, dtype=np.int64)[keep_arc]
+            else:
+                contracted_arc_starts: typing.List[int] = []
+                contracted_arc_ends: typing.List[int] = []
+                contracted_arc_caps: typing.List[int] = []
+                contracted_arc_costs: typing.List[int] = []
+                for arc_idx in range(len(arc_starts)):
+                    canonical_start = canonical_node_id.get(arc_starts[arc_idx], arc_starts[arc_idx])
+                    canonical_end = canonical_node_id.get(arc_ends[arc_idx], arc_ends[arc_idx])
+                    if canonical_start == canonical_end:
+                        continue
+                    contracted_arc_starts.append(node_to_idx[canonical_start])
+                    contracted_arc_ends.append(node_to_idx[canonical_end])
+                    contracted_arc_caps.append(arc_caps[arc_idx])
+                    contracted_arc_costs.append(arc_costs[arc_idx])
+
+                start_nodes = np.array(contracted_arc_starts, dtype=np.int64)
+                end_nodes   = np.array(contracted_arc_ends,   dtype=np.int64)
+                capacities  = np.array(contracted_arc_caps,  dtype=np.int64)
+                unit_costs  = np.array(contracted_arc_costs, dtype=np.int64)
 
         if self.log_debug:
             non_zero_supply = [(node_list[i], int(node_supplies_arr[i])) for i in range(num_nodes) if node_supplies_arr[i] != 0]
@@ -1598,6 +1831,8 @@ class DirectOrToolsGraphBuilder(object):
                 directed_repair_sink_island_ids=directed_repair_sink_island_ids,
                 overflow_dump_target_island_ids=overflow_dump_target_island_ids,
                 debug_fake_escape_arc_indexes=debug_fake_escape_arc_indexes,
+                includes_directed_repairs=include_directed_repairs,
+                contracts_zero_cost_split_nodes=contract_zero_cost_split_nodes,
             )
         result.friendly_army_supply = friendly_army_supply
         result.enemy_army_demand = enemy_army_demand
@@ -1616,6 +1851,76 @@ class DirectOrToolsGraphBuilder(object):
                 f'friendly_general_island={fr_general_island.unique_id} diag_supplies=[{" | ".join(diag_supplies)}]'
             )
         return result
+
+    def _solve_condensation_max_flow_python(
+        self,
+        cond_edges: dict[tuple[int, int], int],
+        scc_net_supply: list[int],
+        scc_count: int,
+        super_source: int,
+        super_sink: int,
+    ) -> tuple[int, set[int]]:
+        """Pure-python Edmonds-Karp max-flow over the condensation DAG.
+
+        Tests/test_FlowExpansion.py::FlowExpansionTests.test_should_not_throw_ortools_infeasible_on_flow_expansion:
+        only used when the PyPy sidecar configuration means ortools cannot be imported in
+        this process at all; the condensation graph is tiny (one node per high-capacity SCC)
+        so a simple BFS augmenting-path solver is more than fast enough. Returns the max-flow
+        value and the source-side min-cut node set (excluding super_source).
+        """
+        residual: dict[int, dict[int, int]] = defaultdict(lambda: defaultdict(int))
+
+        def _add_residual(u: int, v: int, cap: int) -> None:
+            residual[u][v] += cap
+            # Pre-create the reverse residual key so augmentation can always push flow back.
+            residual[v][u] += 0
+
+        for (edge_start, edge_end), edge_cap in cond_edges.items():
+            if edge_cap > 0:
+                _add_residual(edge_start, edge_end, edge_cap)
+        for scc_id in range(scc_count):
+            scc_net = scc_net_supply[scc_id]
+            if scc_net > 0:
+                _add_residual(super_source, scc_id, scc_net)
+            elif scc_net < 0:
+                _add_residual(scc_id, super_sink, -scc_net)
+
+        max_flow_value = 0
+        while True:
+            parent: dict[int, int] = {super_source: super_source}
+            queue: typing.Deque[int] = deque((super_source,))
+            while queue and super_sink not in parent:
+                node = queue.popleft()
+                for neighbour, cap in residual[node].items():
+                    if cap > 0 and neighbour not in parent:
+                        parent[neighbour] = node
+                        queue.append(neighbour)
+            if super_sink not in parent:
+                break
+            bottleneck: int | None = None
+            cursor = super_sink
+            while cursor != super_source:
+                prev = parent[cursor]
+                edge_cap = residual[prev][cursor]
+                bottleneck = edge_cap if bottleneck is None else min(bottleneck, edge_cap)
+                cursor = prev
+            cursor = super_sink
+            while cursor != super_source:
+                prev = parent[cursor]
+                residual[prev][cursor] -= bottleneck
+                residual[cursor][prev] += bottleneck
+                cursor = prev
+            max_flow_value += bottleneck
+
+        cut_reached: set[int] = {super_source}
+        cut_queue: typing.Deque[int] = deque((super_source,))
+        while cut_queue:
+            node = cut_queue.popleft()
+            for neighbour, cap in residual[node].items():
+                if cap > 0 and neighbour not in cut_reached:
+                    cut_reached.add(neighbour)
+                    cut_queue.append(neighbour)
+        return max_flow_value, cut_reached - {super_source}
 
     def _is_border_edge_blocked_by_threat_blocking_tiles(
         self,
@@ -1758,6 +2063,7 @@ class OrToolsFlowComputer(object):
         islands: 'TileIslandBuilder',
         graph_data: OrToolsGraphData,
         method: FlowGraphMethod = FlowGraphMethod.OrToolsSimpleMinCost,
+        directed_repair_graph_factory: Callable[[], OrToolsGraphData] | None = None,
     ) -> typing.Dict[int, typing.Dict[int, int]]:
         """
         Solve min-cost flow and return a flow dict matching the NX format.
@@ -1767,9 +2073,28 @@ class OrToolsFlowComputer(object):
         solve_scope_name = 'OrTools inproc.solve()' if use_inproc else 'OrTools sidecar.solve()'
         with self.perf_timer.begin_move_event(solve_scope_name):
             if use_inproc:
-                solve_result = self.inproc_client.solve(graph_data)
+                solve_attempt = self.inproc_client.solve_attempt(graph_data)
             else:
-                solve_result = self.sidecar_client.solve(graph_data)
+                solve_attempt = self.sidecar_client.solve_attempt(graph_data)
+
+        # Tests/test_Performance.py::PerformanceTests.test_should_pick_turn_150_move_within_budget:
+        # directed reachability/SCC repair arcs are provably unused whenever the unrepaired graph
+        # is feasible, so healthy turns skip that O(V+E) verification entirely. Only an actual
+        # INFEASIBLE status rebuilds the same inputs with the repair pass enabled. Status 3 is
+        # SimpleMinCostFlow.INFEASIBLE (stable OR-Tools enum, also documented above).
+        if solve_attempt.status == 3 and directed_repair_graph_factory is not None and not graph_data.includes_directed_repairs:
+            with self.perf_timer.begin_move_event('OrTools lazy directed repair graph rebuild'):
+                repaired_graph_data = directed_repair_graph_factory()
+                graph_data.copy_geometry_from(repaired_graph_data)
+            with self.perf_timer.begin_move_event(solve_scope_name):
+                if use_inproc:
+                    solve_attempt = self.inproc_client.solve_attempt(graph_data)
+                else:
+                    solve_attempt = self.sidecar_client.solve_attempt(graph_data)
+
+        if not solve_attempt.is_optimal:
+            raise OrToolsSolveError(solve_attempt.status)
+        solve_result = solve_attempt.to_result_or_raise()
 
         if self.log_debug:
             logbook.info(
@@ -1803,6 +2128,7 @@ class OrToolsFlowComputer(object):
                     root_input_supply_by_island[island_id] = -demand
 
             solution_flows = solve_result.flows
+            contracted_outgoing_flow_by_island: dict[int, int] = defaultdict(int)
 
             for arc_idx in range(len(solution_flows)):
                 flow_amount = int(solution_flows[arc_idx])
@@ -1819,6 +2145,8 @@ class OrToolsFlowComputer(object):
 
                 from_is_fake = abs(from_orig) in fake_nodes
                 to_is_fake = abs(to_orig) in fake_nodes
+                if graph_data.contracts_zero_cost_split_nodes and not from_is_fake and from_orig > 0:
+                    contracted_outgoing_flow_by_island[from_orig] += flow_amount
                 is_fake_saturation_arc = from_is_fake or to_is_fake
                 if arc_idx in graph_data.debug_fake_escape_arc_indexes:
                     if from_is_fake and not to_is_fake and to_orig > 0:
@@ -1882,7 +2210,14 @@ class OrToolsFlowComputer(object):
                     )
 
                 if not from_is_fake and not to_is_fake:
-                    flow_dict[from_orig][to_orig] = flow_dict[from_orig].get(to_orig, 0) + flow_amount
+                    if graph_data.contracts_zero_cost_split_nodes:
+                        # Contracted border arcs are +sourceIsland -> +targetIsland. Downstream flow
+                        # expansion is written against the NX split-node convention -sourceOutput ->
+                        # +targetInput, so translate only the externally visible flow representation;
+                        # the solved conservation constraints are unchanged.
+                        flow_dict[-from_orig][to_orig] = flow_dict[-from_orig].get(to_orig, 0) + flow_amount
+                    else:
+                        flow_dict[from_orig][to_orig] = flow_dict[from_orig].get(to_orig, 0) + flow_amount
                     continue
 
                 if from_is_fake and not to_is_fake and to_orig in graph_data.neutral_sinks:
@@ -1895,6 +2230,17 @@ class OrToolsFlowComputer(object):
 
                 if self.log_debug:
                     logbook.info(f'    ignored arc (fake-node handling)')
+
+            if graph_data.contracts_zero_cost_split_nodes:
+                # The removed +island -> -island split arc carries exactly all flow leaving the
+                # island's output port: input ports have no other outgoing arcs in normal graphs,
+                # so output conservation makes splitFlow == total contracted outgoing flow.
+                # Re-materialize those NX-shaped entries because build_flow_nodes_from_lookups
+                # uses them as each island's authoritative army_flow_received throughput.
+                for island_id, split_flow in contracted_outgoing_flow_by_island.items():
+                    if split_flow <= 0:
+                        continue
+                    flow_dict[island_id][-island_id] = flow_dict[island_id].get(-island_id, 0) + split_flow
 
             if self.log_debug:
                 diag_flow_dict = {}
@@ -2064,7 +2410,7 @@ class OrToolsFlowDirectionFinder(FlowDirectionFinderABC):
             with self.perf_timer.begin_move_event('OrTools build_graph_data inc_neut'):
                 self.ortools_graph_data = self.build_graph_data(islands, use_neutral_flow=True)
 
-    def build_graph_data(self, islands: 'TileIslandBuilder', use_neutral_flow: bool) -> OrToolsGraphData:
+    def build_graph_data(self, islands: 'TileIslandBuilder', use_neutral_flow: bool, include_directed_repairs: bool = False) -> OrToolsGraphData:
         if self._enemy_general is None:
             self._enemy_general = self._intergeneral_analysis.tileB
         enemy_general = self._enemy_general
@@ -2088,6 +2434,7 @@ class OrToolsFlowDirectionFinder(FlowDirectionFinderABC):
             self.threat_blocking_tiles,
             self.constrained_flow_paths,
             perf_timer=self.perf_timer,
+            include_directed_repairs=include_directed_repairs,
         )
 
     def build_graph_data__old(self, islands: 'TileIslandBuilder', use_neutral_flow: bool) -> OrToolsGraphData:
@@ -2104,9 +2451,19 @@ class OrToolsFlowDirectionFinder(FlowDirectionFinderABC):
         graph_data: OrToolsGraphData,
         method,
         render_on_exception: bool = True,
+        use_neutral_flow: bool = False,
     ) -> typing.Dict[int, typing.Dict[int, int]]:
         computer = OrToolsFlowComputer(self.perf_timer, self.log_debug)
-        return computer.compute_flow(islands, graph_data, method)
+
+        def rebuild_with_directed_repairs() -> OrToolsGraphData:
+            return self.build_graph_data(islands, use_neutral_flow=use_neutral_flow, include_directed_repairs=True)
+
+        return computer.compute_flow(
+            islands,
+            graph_data,
+            method,
+            directed_repair_graph_factory=rebuild_with_directed_repairs,
+        )
 
     def build_flow_graph(
         self,
@@ -2130,10 +2487,10 @@ class OrToolsFlowDirectionFinder(FlowDirectionFinderABC):
         graph_data_no_neut: OrToolsGraphData = self.ortools_graph_data_no_neut
 
         with self.perf_timer.begin_move_event('OrTools compute_flow_dict no_neut'):
-            no_neut_flow_dict = self.compute_flow_dict(islands, graph_data_no_neut, method)
+            no_neut_flow_dict = self.compute_flow_dict(islands, graph_data_no_neut, method, use_neutral_flow=False)
         if includeNeutralDemand:
             with self.perf_timer.begin_move_event('OrTools compute_flow_dict inc_neut'):
-                with_neut_flow_dict = self.compute_flow_dict(islands, graph_data_with_neut, method)
+                with_neut_flow_dict = self.compute_flow_dict(islands, graph_data_with_neut, method, use_neutral_flow=True)
 
         target_general_island = islands.tile_island_lookup.raw[self._enemy_general.tile_index]
 
@@ -2216,4 +2573,16 @@ class OrToolsFlowDirectionFinder(FlowDirectionFinderABC):
                 with_neut_graph_lookup,
             )
             result.debug_fake_escape_usage_by_island = dict(graph_data_no_neut.debug_fake_escape_usage_by_island)
+            # Tests/test_FlowExpansion.py::FlowExpansionTests.test_should_not_throw_ortools_infeasible_on_flow_expansion:
+            # surface the lazy phase-3.6 directed repair so FlowExpansion can emit the
+            # 'FE flow repair:' viewInfo line whenever an INFEASIBLE first solve forced
+            # fake-node drain/inject arcs into the graph.
+            result.infeasible_repair_source_islands = set(graph_data_no_neut.directed_repair_source_island_ids)
+            result.infeasible_repair_sink_islands = set(graph_data_no_neut.directed_repair_sink_island_ids)
+            if includeNeutralDemand:
+                result.infeasible_repair_source_islands |= graph_data_with_neut.directed_repair_source_island_ids
+                result.infeasible_repair_sink_islands |= graph_data_with_neut.directed_repair_sink_island_ids
+            result.infeasible_repair_triggered = bool(
+                result.infeasible_repair_source_islands or result.infeasible_repair_sink_islands
+            )
         return result

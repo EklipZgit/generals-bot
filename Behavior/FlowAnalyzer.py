@@ -128,6 +128,8 @@ class FlowAnalyzer:
         'timer',
         'tile_analysis_matrix',
         'efficiency_cutoff',
+        'gather_efficiency_samples_by_turn',
+        'gather_efficiency_history_start_turn',
         'target_player',
         'target_team_id',
         '_visit_stack',
@@ -143,6 +145,9 @@ class FlowAnalyzer:
     #: measured. One generals.io round is 50 turns.
     EFFICIENCY_WINDOW_TURNS: int = 50
 
+    GATHER_EFFICIENCY_WINDOW_KEY: str = 'bot_flow_gather_efficiency_window'
+    GATHER_EFFICIENCY_HISTORY_START_KEY: str = 'bot_flow_gather_efficiency_history_start'
+
     def __init__(
             self,
             map: MapBase,
@@ -156,6 +161,10 @@ class FlowAnalyzer:
         """One FlowAnalysisTileData per tile reached by the sink BFS; None (empty) for unreached tiles."""
         self.efficiency_cutoff: float = FlowAnalyzer.DEFAULT_EFFICIENCY_CUTOFF
         """Minimum next-round army a friendly conduit tile must reach to count as an efficient alternate gather route."""
+        self.gather_efficiency_samples_by_turn: dict[int, tuple[int, int]] = {}
+        """Per-turn (gather-size sum, gather-move count) samples inside the rolling efficiency window."""
+        self.gather_efficiency_history_start_turn: int = 0
+        """First turn for which continuous move history is known. Resume loads move this forward when prior history is absent."""
         self.target_player: int = -1
         self.target_team_id: int = -1
         self._visit_stack: list[FlowAnalysisTileData] = []
@@ -210,25 +219,89 @@ class FlowAnalyzer:
                 f'FLOW_ANALYZER t{self.map.turn} target={self.target_player} '
                 f'sinks={len(seeds)} entries={len(self._visit_stack)} cutoff={self.efficiency_cutoff:.2f}')
 
-    def update_efficiency_cutoff(self, move_history: dict[int, list[Move]], current_turn: int) -> None:
+    def dump_efficiency_window_state(self) -> list[str]:
+        """Serialize the exact rolling efficiency evidence, not just the derived cutoff."""
+        samples = ';'.join(
+            f'{turn}:{size_sum}:{count}'
+            for turn, (size_sum, count) in sorted(self.gather_efficiency_samples_by_turn.items()))
+        return [
+            f'{FlowAnalyzer.GATHER_EFFICIENCY_HISTORY_START_KEY}={self.gather_efficiency_history_start_turn}',
+            f'{FlowAnalyzer.GATHER_EFFICIENCY_WINDOW_KEY}={samples}',
+        ]
+
+    def load_efficiency_window_state(self, data: dict[str, str], resume_turn: int) -> None:
+        """
+        Restore rolling efficiency evidence. Legacy txtmaps only carry the scalar cutoff;
+        because their pre-resume move history is unknowable, exact sample collection starts at
+        the resume turn and the scalar remains frozen until a full replacement window exists.
+        """
+        self.gather_efficiency_samples_by_turn = {}
+        window_raw = data.get(FlowAnalyzer.GATHER_EFFICIENCY_WINDOW_KEY)
+        if window_raw is None:
+            self.gather_efficiency_history_start_turn = resume_turn
+            return
+
+        if window_raw:
+            for sample_raw in window_raw.split(';'):
+                parts = sample_raw.split(':')
+                if len(parts) != 3:
+                    raise AssertionError(f'invalid gather efficiency window sample {sample_raw}')
+                turn, size_sum, count = (int(part) for part in parts)
+                self.gather_efficiency_samples_by_turn[turn] = (size_sum, count)
+
+        start_raw = data.get(FlowAnalyzer.GATHER_EFFICIENCY_HISTORY_START_KEY)
+        # A missing start on an otherwise serialized window is treated conservatively as
+        # post-resume-only evidence rather than incorrectly trusting it as continuous history.
+        self.gather_efficiency_history_start_turn = (
+            int(start_raw) if start_raw is not None else resume_turn)
+
+    def _efficiency_history_covers_window(self, current_turn: int) -> bool:
+        """
+        True when the known sample history is authoritative for the rolling window. A normal
+        game starts at turn 0/1, so its early partial window is complete evidence; a mid-game
+        legacy resume only becomes authoritative after a full replacement window has elapsed.
+        """
+        if self.gather_efficiency_history_start_turn <= 1:
+            return True
+        return current_turn - self.gather_efficiency_history_start_turn >= FlowAnalyzer.EFFICIENCY_WINDOW_TURNS
+
+    def update_efficiency_cutoff(self, move_history: dict[int, list[Move | None]], current_turn: int) -> None:
         """
         ECONOMY_README.md 'Efficiency cutoff': the average size of tile we
         collected last round is the floor for an efficient gather conduit this
         round. Measured over a rolling EFFICIENCY_WINDOW_TURNS window of our own
         gather moves (moves onto already-friendly tiles); kept when no data.
         """
-        gather_sizes: list[int] = []
         window_start = max(0, current_turn - FlowAnalyzer.EFFICIENCY_WINDOW_TURNS)
         for turn, moves in move_history.items():
+            if turn < self.gather_efficiency_history_start_turn:
+                continue
             if turn < window_start or turn >= current_turn:
                 continue
+            gather_size_sum = 0
+            gather_count = 0
             for move in moves:
                 if move is None or move.non_friendly:
                     continue
                 # Move.army_moved is source.army - 1 at move time; the tile size collected was army_moved + 1.
-                gather_sizes.append(move.army_moved + 1)
-        if len(gather_sizes) > 0:
-            self.efficiency_cutoff = max(2.0, sum(gather_sizes) / len(gather_sizes))
+                gather_size_sum += move.army_moved + 1
+                gather_count += 1
+            self.gather_efficiency_samples_by_turn[turn] = (gather_size_sum, gather_count)
+
+        for turn in list(self.gather_efficiency_samples_by_turn.keys()):
+            if turn < window_start or turn >= current_turn:
+                del self.gather_efficiency_samples_by_turn[turn]
+
+        if not self._efficiency_history_covers_window(current_turn):
+            return
+
+        gather_size_sum = 0
+        gather_count = 0
+        for size_sum, count in self.gather_efficiency_samples_by_turn.values():
+            gather_size_sum += size_sum
+            gather_count += count
+        if gather_count > 0:
+            self.efficiency_cutoff = max(2.0, gather_size_sum / gather_count)
 
     def get_tile_data(self, tile: Tile) -> FlowAnalysisTileData | None:
         """The flow entry for `tile`, or None when the tile was not reached from the sinks."""

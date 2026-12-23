@@ -1,3 +1,4 @@
+﻿import random
 import unittest
 from Algorithms.TileIslandBuilder import TileIsland
 from BehaviorAlgorithms.Flow.FlowGraphModels import IslandFlowNode
@@ -474,5 +475,136 @@ class FlowExpansionTests(TestBase):
         self.assertNoFriendliesKilled(proofMap, proofGeneral)
 
 
+    def test_should_expand_sanely_till_end_of_round(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        # pin the shuffled adjacency order: WRP/distmap tie-breaks follow
+        # tile.adjacents order, randomized at map load unless seeded.
+        previousRandomState = random.getstate()
+        self.addCleanup(random.setstate, previousRandomState)
+        random.seed(0)
+        mapFile = 'GameContinuationEntries/should_quick_kill_wrp_hunt_after_enemy_takes_city___dXSTI1De9---1--184.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_quick_kill_wrp_hunt_after_enemy_takes_city___dXSTI1De9---1--184.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 184, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=184)
+
+        # Swap the 61-army launch stack at (15,10) down to 30 army on both true and vision maps:
+        # with only 30 army, WRP cannot safely clear most of the 7 candidates, so the bot must NOT
+        # commit a WCA/WRP dive and should instead play normal gather/expansion into 14,11->12,11->12,13.
+        armyDelta = map.GetTile(15, 10).army - 30
+        map.GetTile(15, 10).army = 30
+        rawMap.GetTile(15, 10).army = 30
+        map.players[general.player].standingArmy -= armyDelta
+        map.players[general.player].score -= armyDelta
+        rawMap.players[general.player].standingArmy -= armyDelta
+        rawMap.players[general.player].score -= armyDelta
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        simHost.queue_player_moves_str(enemyGeneral.player, '16,16->14,16->14,17  12,11->12,9')
+        bot = self.get_debug_render_bot(simHost, general.player)
+
+        self.begin_capturing_logging()
+        simHost.set_move_assertions([
+            ((15, 10), (14, 10)),
+            (14, 11),
+            (13, 11),
+            (12, 11),
+        ])
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=4)
+        self.assertNoFriendliesKilled(map, general)
+
+    def test_should_make_full_use_of_army(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_make_full_use_of_army___Nlre3Gi9F---0--132.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_make_full_use_of_army___Nlre3Gi9F---0--132.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 132, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=132)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 18 turns after turn 132
+        # simHost.queue_player_moves_str(general.player, '11,11->11,12->11,13z  11,12->9,12  14,12->13,12  9,13->9,11->7,11  11,13->11,9->10,9z  11,9->11,7  10,9->10,8  14,12->13,12')  # replay line for Human.exe
+        simHost.queue_player_moves_str(enemyGeneral.player, '11,13->12,13  3,6->4,6->4,8->5,8->5,12->6,12  7,4->8,4  5,3->6,3  5,4->5,5  11,8->11,7->10,7->10,8  6,11->4,11')  # replay moves: zzd_bot EK
+        # proof
+        # simHost.queue_player_moves_str(general.player, '11,11->11,9->7,9->7,7->6,7')
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        # The 32-army stack must spend its useful capture window pushing deep
+        # through enemy territory instead of wasting its mass recapturing the
+        # shallow line. Once that column reaches the end of its high-value
+        # contiguous enemy line, the general uses the remaining round-end moves
+        # to clean up the shallow salient. Pin every hop of both assignments.
+        simHost.set_move_assertions([
+            ((11, 11), (11, 10)),
+            (11, 9),
+            (10, 9),
+            (9, 9),
+            (8, 9),
+            (7, 9),
+            (7, 8),
+            (7, 7),
+            (6, 7),
+            (5, 7),
+            (5, 8),
+            (4, 8),
+            (4, 7),
+            ((14, 12), (13, 12)),
+            (13, 13),
+            (12, 13),
+            (11, 13),
+            (11, 12),
+        ], player=general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=18)
+        self.assertNoFriendliesKilled(map, general)
+
+
+    def test_should_not_throw_ortools_infeasible_on_flow_expansion(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_throw_ortools_infeasible_on_flow_expansion___q8pwCTn96---1--309.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_throw_ortools_infeasible_on_flow_expansion___q8pwCTn96---1--309.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 309, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=309)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 5 turns after turn 309
+        simHost.queue_player_moves_str(enemyGeneral.player, '15,3->12,3  9,0->9,2')  # replay moves: zzd_bot EK
+        # simHost.queue_player_moves_str(general.player, 'none  none  8,14->8,12  11,12->10,12')  # replay line for Human.exe
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        # Turn 309 is the turn the live game crashed with the OR-Tools SimpleMinCostFlow
+        # INFEASIBLE status and submitted None. Capture the bot's submitted move and the
+        # viewInfo lines while the t309 decision state is still live on the bot.
+        turn309_move = 'unset'
+        turn309_info_lines = []
+
+        def capture_turn309_state() -> None:
+            nonlocal turn309_move, turn309_info_lines
+            if simHost.sim.turn == 309 and turn309_move == 'unset':
+                turn309_move = simHost.sim.moves[general.player]
+                turn309_info_lines = list(bot.viewInfo.infoLines)
+
+        simHost.run_between_turns(capture_turn309_state)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=5)
+        self.assertNoFriendliesKilled(map, general)
+
+        self.assertNotEqual('unset', turn309_move, 'the turn-309 capture callback never fired')
+        self.assertIsNotNone(
+            turn309_move,
+            'the bot must submit a real move on turn 309 (in the live game the INFEASIBLE crash submitted None)')
+        self.assertTrue(
+            any(line.startswith('FE flow repair:') for line in turn309_info_lines),
+            f'expected an FE flow repair viewInfo line on turn 309, got: {turn309_info_lines}')
+
 # FlowExpansion baseline history
 # 0f 3p 0ig 26-12-08 post flow expand route optimization
+# 2f 6p 0ig 26-12-21 after capacity-bounding round-end capture valuations

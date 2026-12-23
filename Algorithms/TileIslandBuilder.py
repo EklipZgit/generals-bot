@@ -262,7 +262,11 @@ class TileIslandBuilder(object):
         """If True, any tile that borders a different teams territory will be a single-tile-island. Useful for algorithms that dont safely deal with skews along borders between islands."""
 
         self.log_debug: bool = DebugHelper.IS_DEBUG_OR_UNIT_TEST_MODE
-        self.use_debug_asserts: bool = True
+        # Tests/test_Performance.py::PerformanceTests.test_should_pick_turn_150_move_within_budget:
+        # full structural verification is an O(islands + borders) debug invariant pass that cost
+        # 15-25ms on large bonus-turn rebuilds. Keep it enabled in tests/debugging where island
+        # corruption regressions are caught, but do not pay that validation cost in live production.
+        self.use_debug_asserts: bool = DebugHelper.IS_DEBUG_OR_UNIT_TEST_MODE
 
     def _sort_island_collections(self):
         self.all_tile_islands.sort()
@@ -392,7 +396,7 @@ class TileIslandBuilder(object):
 
     def update_tile_islands(self, enemyGeneralExpectedLocation: Tile | None, mode: IslandBuildMode = IslandBuildMode.GroupByArmy):
         start = time.perf_counter()
-        shouldLogDebugUpdate = DebugHelper.IS_DEBUG_OR_UNIT_TEST_MODE
+        shouldLogDebugUpdate = self.log_debug
         if shouldLogDebugUpdate:
             logbook.info(f'update_tile_islands starting (turn={self.map.turn})')
 
@@ -834,7 +838,6 @@ class TileIslandBuilder(object):
                 logbook.info('update_tile_islands POST-UPDATE: all non-obstacle tiles have islands (no None)')
 
         if shouldLogDebugUpdate:
-            dbgStart = time.perf_counter()
             droppedIslands = [isl for isl in islandsBeforeUpdate if isl not in self.all_tile_islands]
             newIslands = [isl for isl in self.all_tile_islands if isl not in islandsBeforeUpdate]
             borderAdjustedIslands = [isl for isl in refreshIslands if isl in islandsBeforeUpdate and isl not in impactedLeafIslands]
@@ -847,9 +850,18 @@ class TileIslandBuilder(object):
                 + f'\n  border-adjusted ({len(borderAdjustedIslands)}): '
                 + ' | '.join(str(isl) for isl in borderAdjustedIslands)
             )
+
+        # Tests/test_Performance.py::PerformanceTests.test_should_pick_turn_150_move_within_budget:
+        # structural verification is controlled by use_debug_asserts, not by unittest mode or
+        # verbose island logging. The production-latency test explicitly disables both flags;
+        # running this O(islands + borders) invariant scan anyway made the test measure debug
+        # validation that live production no longer performs.
+        if self.use_debug_asserts:
+            dbgStart = time.perf_counter()
             self.debug_verify_all_islands(context='update_tile_islands', deletingIslandSet=impactedLeafIslands, mode=mode)
             dbgEnd2 = time.perf_counter()
-            logbook.info(f'update_tile_islands debug_verify_all_islands: {dbgEnd2 - dbgStart:.4f}s')
+            if shouldLogDebugUpdate:
+                logbook.info(f'update_tile_islands debug_verify_all_islands: {dbgEnd2 - dbgStart:.4f}s')
 
         # Update cached values for next turn's delta detection
         for tile in self.map.tiles_by_index:
@@ -1154,14 +1166,32 @@ class TileIslandBuilder(object):
                     f'is a different object than the island in all_tile_islands'
                 )
 
+        # Tests/test_Performance.py::PerformanceTests.test_should_pick_turn_150_move_within_budget:
+        # list.count() made these verification passes O(islands^2) through TileIsland.__eq__;
+        # unique_id equality is the same comparison, so count each index once and do O(1) lookups.
+        teamIslandCountsByIndex: typing.List[typing.Dict[int, int]] = []
+        for teamList in self.tile_islands_by_team_id:
+            teamCounts: typing.Dict[int, int] = {}
+            for indexedIsland in teamList:
+                teamCounts[indexedIsland.unique_id] = teamCounts.get(indexedIsland.unique_id, 0) + 1
+            teamIslandCountsByIndex.append(teamCounts)
+
+        playerIslandCountsByIndex: typing.List[typing.Dict[int, int]] = []
+        for playerList in self.tile_islands_by_player:
+            playerCounts: typing.Dict[int, int] = {}
+            for indexedIsland in playerList:
+                playerCounts[indexedIsland.unique_id] = playerCounts.get(indexedIsland.unique_id, 0) + 1
+            playerIslandCountsByIndex.append(playerCounts)
+
         # --- tile_islands_by_team_id: every island in all_tile_islands must appear exactly once ---
         for island in self.all_tile_islands:
             team = island.team
+            count = 0
             if team < 0:
-                teamList = self.tile_islands_by_team_id[-1] if -1 < len(self.tile_islands_by_team_id) else []
-            else:
-                teamList = self.tile_islands_by_team_id[team] if team < len(self.tile_islands_by_team_id) else []
-            count = teamList.count(island)
+                if len(teamIslandCountsByIndex) > 0:
+                    count = teamIslandCountsByIndex[-1].get(island.unique_id, 0)
+            elif team < len(teamIslandCountsByIndex):
+                count = teamIslandCountsByIndex[team].get(island.unique_id, 0)
             if count == 0:
                 allErrors.append(
                     f'[{context}:by_team_id team={team}] island {island.unique_id}/{island.name} '
@@ -1182,8 +1212,9 @@ class TileIslandBuilder(object):
             if stats is None:
                 continue
             for teammate in stats.teamPlayers:
-                playerList = self.tile_islands_by_player[teammate] if teammate < len(self.tile_islands_by_player) else []
-                count = playerList.count(island)
+                count = 0
+                if teammate < len(playerIslandCountsByIndex):
+                    count = playerIslandCountsByIndex[teammate].get(island.unique_id, 0)
                 if count == 0:
                     allErrors.append(
                         f'[{context}:by_player player={teammate}] island {island.unique_id}/{island.name} '

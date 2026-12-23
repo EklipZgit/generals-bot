@@ -1,17 +1,30 @@
 """Regression tests for viewer initialization and process-exit handling."""
+import io
 import queue
+import sys
 import time
 import unittest
 from collections import deque
+from contextlib import redirect_stderr
+from multiprocessing import get_context
+from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
 from multiprocessing.queues import Queue
 from typing import Any, cast
 from unittest import mock
 
+import logbook
+
 from base.client.map import MapBase
 from base.viewer import GeneralsViewer, MAX_RENDERED_BACKLOG_FRAMES
 from ViewInfo import ViewInfo
-from Viewer.ViewerProcessHost import ViewerHost
+from Viewer.ViewerProcessHost import ViewerHost, _run_main_viewer_loop
+
+if sys.platform == 'win32':
+    import _winapi
+
+# PROCESS_TERMINATE is the documented Windows access right 0x0001; _winapi does not export a named constant.
+_PROCESS_TERMINATE = 0x0001
 
 
 class FakeProcess:
@@ -235,6 +248,88 @@ class ViewerUpdateLoopTests(unittest.TestCase):
         self.assertGreater(gc_collect.call_count, 0, 'the cyclic per-frame map graph still needs generation-zero collection')
         for call in gc_collect.call_args_list:
             self.assertEqual((0,), call.args, 'viewer GC must never scan the full heap on the per-frame render path')
+
+
+def run_standalone_viewer_with_large_log() -> None:
+    """Run the viewer entrypoint with a log large enough to fill an unread pipe."""
+    message = 'viewer shutdown regression ' * 16384
+    stderr = io.StringIO()
+    with redirect_stderr(stderr), mock.patch('base.viewer.GeneralsViewer') as viewer:
+        viewer.return_value.run_main_viewer_loop.side_effect = lambda *_: logbook.info(message)
+        _run_main_viewer_loop(queue.Queue(), queue.Queue(), 'shutdown', None, None, False,
+                              True, True, False, False, None, 0.0)
+    if stderr.getvalue():
+        raise AssertionError('Standalone viewer logs leaked to stderr')
+
+
+def create_private_viewer_manager(ready: Connection) -> None:
+    """Report the PID of a real private ViewerHost manager and wait to be stopped."""
+    with mock.patch('Viewer.ViewerProcessHost.BYPASS_UI', False):
+        viewer = ViewerHost('shutdown')
+    ready.send(viewer.mgr._process.pid)
+    ready.recv()
+
+
+class ViewerHostShutdownTests(unittest.TestCase):
+    """Verify disposable viewer processes cannot survive test-runner termination."""
+
+    __slots__ = ()
+
+    def test_standalone_viewer_exits_with_no_log_subscriber(self) -> None:
+        """A standalone viewer must exit cleanly without writing its logs to the test output."""
+        ctx = get_context('spawn')
+        process = ctx.Process(target=run_standalone_viewer_with_large_log)
+        process.start()
+        try:
+            process.join(5.0)
+            self.assertEqual(
+                0,
+                process.exitcode,
+                'standalone viewer did not exit cleanly; unread logging output can block process shutdown')
+        finally:
+            if process.is_alive():
+                process.kill()
+            process.join()
+            process.close()
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows process-handle regression')
+    def test_private_manager_exits_when_owner_is_terminated(self) -> None:
+        """A private manager must exit when the owning test process is terminated."""
+        ctx = get_context('spawn')
+        ready, child_ready = ctx.Pipe()
+        owner = ctx.Process(target=create_private_viewer_manager, args=(child_ready,))
+        child_closed = False
+        manager_handle: int | None = None
+        try:
+            owner.start()
+            child_ready.close()
+            child_closed = True
+            self.assertTrue(ready.poll(5.0), 'private manager owner did not report its manager PID')
+            manager_pid = ready.recv()
+            manager_handle = _winapi.OpenProcess(
+                _winapi.SYNCHRONIZE | _PROCESS_TERMINATE,
+                False,
+                manager_pid)
+            owner.terminate()
+            owner.join(5.0)
+            self.assertIsNotNone(owner.exitcode, 'test owner process did not exit after termination')
+            self.assertEqual(
+                _winapi.WAIT_OBJECT_0,
+                _winapi.WaitForSingleObject(manager_handle, 3000),
+                'private viewer manager survived termination of its owning process')
+        finally:
+            if manager_handle is not None:
+                if _winapi.WaitForSingleObject(manager_handle, 0) != _winapi.WAIT_OBJECT_0:
+                    _winapi.TerminateProcess(manager_handle, 1)
+                    _winapi.WaitForSingleObject(manager_handle, 3000)
+                _winapi.CloseHandle(manager_handle)
+            if owner.is_alive():
+                owner.kill()
+            owner.join()
+            owner.close()
+            ready.close()
+            if not child_closed:
+                child_ready.close()
 
 
 if __name__ == "__main__":

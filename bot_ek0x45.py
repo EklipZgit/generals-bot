@@ -31,7 +31,7 @@ from BehaviorAlgorithms.FlowExpansion import ArmyFlowExpanderV2
 from BehaviorAlgorithms.ExpansionPlanPersistence import (
     PersistedExpansionPlanOption, ReinjectedPlanOption, advance_and_prune_cached_flow_options,
     classify_last_move)
-from BehaviorAlgorithms.FlowExpansionCaptureOptimizer import FlowExpansionCapturePlan
+from BehaviorAlgorithms.FlowExpansionCaptureOptimizer import FlowExpansionCapturePlan, calculate_schedule_terminal_unused_army
 # from ArmyEngine import ArmyEngine, ArmySimResult
 from Behavior.ArmyInterceptor import ArmyInterceptor, ArmyInterception, ThreatBlockInfo, InterceptionOptionInfo
 from Behavior.FlowAnalyzer import FlowAnalyzer
@@ -64,7 +64,7 @@ from BotModules import BotProbeHunt, BotWrpHuntRoute
 from BotModules import BotFfaEndgame
 from BotModules import BotGeneralSafety
 from BotModules import BotSplitRecapture
-from BotModules.BotExpansionOps import BotExpansionOps
+from BotModules.BotExpansionOps import BotExpansionOps, OpportunisticExpansionCandidate
 from BotModules.BotGatherOps import BotGatherOps
 from BotModules.BotKillTiming import BotKillTiming
 from BotModules.BotLifecycle import BotLifecycle
@@ -298,12 +298,16 @@ class EklipZBot(object):
         # - a dead route or a visibly reinforced general - says the attack is dead.
         self.committed_quick_kill: Path | None = None
         self.committed_quick_kill_cutoff: int = 0
+        self.committed_gather_kill_target: Tile | None = None
+        self.committed_gather_kill_player: int = -1
+        self.committed_gather_kill_arrival_turn: int = -1
         # Tests/test_AllIn.py::AllInTests.test_should_commit_wrp_hunt_when_enemy_cannot_defend:
         # keep the asynchronous undefendable-hunt job and per-turn throttle on the bot instance.
         self.stealth_hunt_job: StealthWrpJob | None = None
         self.stealth_hunt_target_player: int = -1
         self.stealth_hunt_last_evaluation_turn: int = -1
         self.stealth_hunt_last_evaluated_army: int = 0
+        self.stealth_hunt_last_evaluated_enemy_defense: int = -1
         self.stealth_hunt_excluded_start_tile_indexes: set[int] = set()
         self.stealth_hunt_render_path: Path | None = None
         self.last_stealth_route_defense_interrupt: StealthRouteDefenseInterrupt | None = None
@@ -336,6 +340,7 @@ class EklipZBot(object):
         self.intercept_plans: typing.Dict[Tile, ArmyInterception] = {}
         self.offense_evasion_options: list[OffensiveThreatOptionInfo] = []
         self.offense_evasion_sources_by_blocker: dict[Tile, set[Tile]] = {}
+        self.offense_pinned_blockers: dict[Tile, Tile] = {}
         self.offense_micro_results: dict[Tile, OffenseEvasionResult] = {}
 
         self.generalApproximations: typing.List[typing.Tuple[float, float, int, Tile | None]] = []
@@ -418,6 +423,9 @@ class EklipZBot(object):
         """
         This path should always be from the general to the opponents general.
         """
+
+        self.last_recalculate_player_paths_turn: int = -1
+        """Runtime-only same-turn dedupe for the expensive target/gather path rebuild."""
 
         self.defensive_spanning_tree: typing.Set[Tile] = set()
         """Main defensive spanning tree using cities_in_play (cities not further from enemy than our gen is)."""
@@ -1139,12 +1147,16 @@ class EklipZBot(object):
                             self._alt_en_gen_position_distances[player.index] = None
 
         self.tileIslandBuilder.intergeneral_analysis = self.board_analysis.intergeneral_analysis
-        if self._map.is_army_bonus_turn or self._should_recalc_tile_islands:
+        if self._should_recalc_tile_islands:
             with self.perf_timer.begin_move_event('TileIsland recalc'):
                 self.tileIslandBuilder.recalculate_tile_islands(self.targetPlayerExpectedGeneralLocation)
                 self._should_recalc_tile_islands = False
         else:
             # EXPANSION RELIES ON TILE ISLANDS BEING ACCURATE OR ELSE IT WILL DIVE INTO CORNERS WHERE IT ALREADY CUT OFF ITS RECAPTURE PATH BECAUSE IT THINKS IT CAN RECAPTURE USING THE TILES ITS COMING FROM
+            # Tests/test_Performance.py::PerformanceTests.test_should_pick_turn_150_move_within_budget:
+            # army-bonus turns only change army metadata uniformly after movement; the incremental updater
+            # already refreshes army-only islands in place and rebuilds any real ownership/shape changes,
+            # so a full O(map) island rebuild is unnecessary even on turn % 50 == 0.
             with self.perf_timer.begin_move_event('TileIsland update'):
                 self.tileIslandBuilder.update_tile_islands(self.targetPlayerExpectedGeneralLocation)
 
@@ -1155,13 +1167,17 @@ class EklipZBot(object):
         # Rebuild cached (including old txtmap) spans that were constructed without the general.
         if self._map.is_army_bonus_turn or self.defensive_spanning_tree is None or self.general not in self.defensive_spanning_tree:
             with self.perf_timer.begin_move_event('defensive spanning trees (early)'):
+                # Tests/test_Performance.py::PerformanceTests.test_should_pick_turn_150_move_within_budget_continuous:
+                # the two back-to-back tree builds use identical gather tiebreak inputs; build the
+                # matrix once rather than rescanning every friendly tile for the second tree.
+                gatherTiebreakMatrix = BotGatherOps.get_gather_tiebreak_matrix(self)
                 # Main spanning tree using cities_in_play (centralized defense)
                 self.defensive_spanning_tree = BotDefense._get_defensive_spanning_tree(
-                    self, set(), BotGatherOps.get_gather_tiebreak_matrix(self), use_cities_in_play_only=True, require_min_distance=True
+                    self, set(), gatherTiebreakMatrix, use_cities_in_play_only=True, require_min_distance=True
                 )
                 # Secondary spanning tree using ALL friendly cities (broader coverage)
                 self.friendly_city_spanning_tree = BotDefense._get_defensive_spanning_tree(
-                    self, set(), BotGatherOps.get_gather_tiebreak_matrix(self), use_cities_in_play_only=False
+                    self, set(), gatherTiebreakMatrix, use_cities_in_play_only=False
                 )
 
         # Tests/test_CityContestation.py::CityContestationTests.test_should_not_capture_cities_while_probe_hunting_in_losing_all_in:
@@ -1172,7 +1188,14 @@ class EklipZBot(object):
                                    or (self.is_all_in_army_advantage and not self.is_all_in_losing))
         if canAnalyzeWinConditions and (not self.is_lag_massive_map or self._map.turn < 3 or (self._map.turn + 5) % 5 == 0):
             with self.perf_timer.begin_move_event('WinConditionAnalyzer Analyze'):
-                self.win_condition_analyzer.analyze(self.targetPlayer, self.targetPlayerExpectedGeneralLocation, self.perf_timer, enemyAttackPath=self.enemy_attack_path)
+                # UnitTests/test_WinConditionDefenseFogCap.py::WinConditionDefenseFogCapTests.test_valid_general_positions_limit_target_defense_turns -
+                # the narrowed spawn-candidate list is already computed for hunting and must bound unseen-general defense time.
+                self.win_condition_analyzer.analyze(
+                    self.targetPlayer,
+                    self.targetPlayerExpectedGeneralLocation,
+                    self.perf_timer,
+                    enemyAttackPath=self.enemy_attack_path,
+                    validGeneralPositions=self.alt_en_gen_positions[self.targetPlayer])
 
             # Calculate fog risk using opponent tracker
             if self.targetPlayer != -1:
@@ -1410,6 +1433,7 @@ class EklipZBot(object):
         self.init_turn()
         self.offense_evasion_options.clear()
         self.offense_evasion_sources_by_blocker.clear()
+        self.offense_pinned_blockers.clear()
 
         self.tiles_pinged_by_teammate_this_turn = set()
         while self._tiles_pinged_by_teammate.qsize() > 0:
@@ -1453,7 +1477,11 @@ class EklipZBot(object):
                     # force reset the expansion plan so we recalculate from general.
                     self.city_expand_plan = None
 
-        if not is_lag_move and not self.is_lag_massive_map or self._map.turn < 3 or (self._map.turn + 2) % 5 == 0:
+        # Tests/test_Performance.py::PerformanceTests.test_should_pick_turn_150_move_within_budget:
+        # fog-seed/prediction correction can already rebuild these exact paths during move prep;
+        # the periodic refresh must not pay for a second identical rebuild later in the same turn.
+        if (self.last_recalculate_player_paths_turn != self._map.turn
+                and (not is_lag_move and not self.is_lag_massive_map or self._map.turn < 3 or (self._map.turn + 2) % 5 == 0)):
             with self.perf_timer.begin_move_event("recalculating player path"):
                 self.recalculate_player_paths()
 
@@ -1646,10 +1674,16 @@ class EklipZBot(object):
                     and not BotFfaKillGather.is_committed(self)
                     and not generalSafetyReserving
                     and not ffaEndgameCityPriority
-                    and (ffaForcedTarget == -1 or killMove.dest.player == ffaForcedTarget)):
+                    and (ffaForcedTarget == -1 or killMove.dest.player == ffaForcedTarget
+                     or self.committed_gather_kill_player == ffaForcedTarget)):
                 return killMove
 
         defenseCriticalTileSet = set()
+        for pinnedBlocker, pinningSource in self.offense_pinned_blockers.items():
+            if pinningSource not in defenseCriticalTileSet:
+                logbook.info(f'DEFENSE_NEG_ADD source=offense_pin tile={pinningSource} pinnedBlocker={pinnedBlocker}')
+                defenseCriticalTileSet.add(pinningSource)
+
         if self.teammate_general is not None and self.teammate_general.player in self._map.teammates:
             for army in self.armyTracker.armies.values():
                 if army.player in self._map.teammates:
@@ -1708,7 +1742,8 @@ class EklipZBot(object):
                 and not BotFfaKillGather.is_committed(self)
                 and not generalSafetyReserving
                 and not ffaEndgameCityPriority
-                and (ffaForcedTarget == -1 or killMove.dest.player == ffaForcedTarget)):
+                and (ffaForcedTarget == -1 or killMove.dest.player == ffaForcedTarget
+                     or self.committed_gather_kill_player == ffaForcedTarget)):
             return killMove
 
         # if not self.isAllIn() and (threat.turns > -1 and self.dangerAnalyzer.anyThreat):
@@ -1717,6 +1752,10 @@ class EklipZBot(object):
         if not BotStateQueries.is_all_in(self) and (not is_lag_move and not self.is_lag_massive_map or self._map.turn < 3 or (self._map.turn + 2) % 5 == 0):
             with self.perf_timer.begin_move_event('ENEMY Expansion quick check'):
                 self.enemy_expansion_plan = BotExpansionOps.build_enemy_expansion_plan(self, timeLimit=0.007, pathColor=(255, 150, 130))
+                # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_capture_en_tiles_and_or_all_in_enemy_gen_position:
+                # earlier turn prep can cache the expansion matrix before this turn's enemy
+                # expansion plan exists; invalidate that cache so its fresh capture bonuses apply.
+                self._expansion_value_matrix = None
 
         self.intercept_plans = BotDefense.build_intercept_plans(self, defenseCriticalTileSet)
         for i, interceptPlan in enumerate(self.intercept_plans.values()):
@@ -2106,13 +2145,16 @@ class EklipZBot(object):
         # This later calculation incorporates defenseCriticalTileSet and expansion plan blocking tiles
         if self._map.is_army_bonus_turn or self.defensive_spanning_tree is None:
             with self.perf_timer.begin_move_event('defensive spanning trees with defense critical'):
+                # Tests/test_Performance.py::PerformanceTests.test_should_pick_turn_150_move_within_budget_continuous:
+                # same-turn/back-to-back exact input reuse, as in the early defensive tree build.
+                gatherTiebreakMatrix = BotGatherOps.get_gather_tiebreak_matrix(self)
                 # Main spanning tree using cities_in_play (centralized defense)
                 self.defensive_spanning_tree = BotDefense._get_defensive_spanning_tree(
-                    self, defenseCriticalTileSet, BotGatherOps.get_gather_tiebreak_matrix(self), use_cities_in_play_only=True, require_min_distance=True
+                    self, defenseCriticalTileSet, gatherTiebreakMatrix, use_cities_in_play_only=True, require_min_distance=True
                 )
                 # Secondary spanning tree using ALL friendly cities (broader coverage)
                 self.friendly_city_spanning_tree = BotDefense._get_defensive_spanning_tree(
-                    self, defenseCriticalTileSet, BotGatherOps.get_gather_tiebreak_matrix(self), use_cities_in_play_only=False
+                    self, defenseCriticalTileSet, gatherTiebreakMatrix, use_cities_in_play_only=False
                 )
 
                 self.viewInfo.add_targeted_tiles_with_legend(self.defensive_spanning_tree, 'DefenseTree', TargetStyle.WHITE, radiusReduction=-1)
@@ -2354,7 +2396,9 @@ class EklipZBot(object):
                     self.info(f'FAILED FORCE_FAR_GATHERS min {minTurns}t max {maxTurns}t ideal {roughTurns}t, actual {gcp}')
 
         if not self.is_weird_custom and not ffaKillGatherCommitted and not generalSafetyReserving:
-            second = BotExpansionOps.make_second_25_move(self)
+            second = BotExpansionOps.make_second_25_move(
+                self,
+                BotGeneralSafety.offense_negatives(self, defenseCriticalTileSet))
             if second:
                 return second
 
@@ -2533,6 +2577,24 @@ class EklipZBot(object):
                         return None
                     if targetCity.isNeutral:
                         self.cityAnalyzer.last_targeted_neut_city = targetCity
+                    # Tests/test_CityGather.py::CityGatherTests.test_should_take_city_when_close_to_general_and_allowed_and_clearly_up_and_contesting_enemy:
+                    # a short high-value city route whose first hop is friendly setup is a committed
+                    # multi-move plan, not an opportunistic leaf. Preserve the post-move remainder in
+                    # curPath when it meets the same army-use bound as other committed expansion routes
+                    # so unrelated leaf expansion cannot orphan the capture halfway through.
+                    if 1 < selectedCityOption.length < 5 and selectedCityOption.econValue / selectedCityOption.length >= 1.0:
+                        moveList = selectedCityOption.get_move_list()
+                        if len(moveList) == selectedCityOption.length and all(moveInPlan is not None for moveInPlan in moveList):
+                            unusedArmy = calculate_schedule_terminal_unused_army(
+                                typing.cast(typing.Sequence[Move], moveList),
+                                self._map.player_index,
+                                self._map,
+                                lambda tile: tile.army,
+                            )
+                            maxUnusedArmy = self.player.standingArmy / 60 + 1
+                            if unusedArmy is not None and unusedArmy <= maxUnusedArmy:
+                                candidate = OpportunisticExpansionCandidate(selectedCityOption, move, True)
+                                return BotExpansionOps.commit_opportunistic_expansion_plan(self, candidate)
                     return move
 
         # with self.perf_timer.begin_move_event(f'capture_cities'):
@@ -2728,7 +2790,6 @@ class EklipZBot(object):
         # NOTE NOTHING PAST THIS POINT CAN TAKE ANY EXTRA TIME
 
         if self.expansion_plan and self.expansion_plan.selected_option:
-            deferred = []
             deferring = False
             if self.expansion_plan.turns_used < self._map.remainingCycleTurns - 1:
                 deferring = True
@@ -2751,44 +2812,64 @@ class EklipZBot(object):
                 return optionMove
 
             selectedOption = self.expansion_plan.selected_option
-            move = get_currently_legal_fallback_move(selectedOption)
-            if move is not None:
-                # A selected LaunchPlanOption is only a ready fallback candidate once its
-                # launch_turn has arrived AND live timing is inside the launch split; an
-                # ineligible launch must not execute early through this shortcut.
+
+            # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_not_waffle_about_need_to_kill_tiles:
+            # non-launch fallback execution is opportunistic mid-gather expansion and must use
+            # the shared leaf-or-committed-route eligibility rule before a candidate is chosen.
+            # LaunchPlanOption remains exempt because it already has launch-turn gating and
+            # commit_launch/curPath execution semantics.
+            def execute_opportunistic_candidate(candidate: OpportunisticExpansionCandidate) -> Move:
+                if candidate.requires_commit:
+                    return BotExpansionOps.commit_opportunistic_expansion_plan(self, candidate)
+                return candidate.move
+
+            if isinstance(selectedOption, LaunchPlanOption):
+                move = get_currently_legal_fallback_move(selectedOption)
                 selectedOptionReady = (
-                    not isinstance(selectedOption, LaunchPlanOption)
-                    or (selectedOption.launch_turn <= self._map.turn
-                        and self.timings.in_launch_split(self._map.turn)))
-                if (selectedOptionReady
+                    selectedOption.launch_turn <= self._map.turn
+                    and self.timings.in_launch_split(self._map.turn))
+                if (move is not None and selectedOptionReady
                         and move.source.player == self._map.player_index and move.source.army > 1
                         and BotPathingUtils.is_move_safe_valid(self, move)):
                     self.info(f'Fallback to selected expansion plan opt {selectedOption}: {move}')
-                    if isinstance(selectedOption, LaunchPlanOption):
-                        return BotExpansionOps.commit_launch(self, selectedOption, move)
-                    return move
-                logbook.info(
-                    f'Skipping stale selected expansion plan opt {selectedOption}: {move} '
-                    f'sourcePlayer={move.source.player} sourceArmy={move.source.army} '
-                    f'destPlayer={move.dest.player} destArmy={move.dest.army}')
+                    return BotExpansionOps.commit_launch(self, selectedOption, move)
+                if move is not None:
+                    logbook.info(
+                        f'Skipping stale selected expansion plan opt {selectedOption}: {move} '
+                        f'sourcePlayer={move.source.player} sourceArmy={move.source.army} '
+                        f'destPlayer={move.dest.player} destArmy={move.dest.army}')
+            else:
+                selectedCandidate = BotExpansionOps.get_opportunistic_expansion_candidate(
+                    self, selectedOption, offenseNegativeTileSet)
+                if selectedCandidate is not None:
+                    self.info(f'Fallback to selected expansion plan opt {selectedOption}: {selectedCandidate.move}')
+                    return execute_opportunistic_candidate(selectedCandidate)
+                move = get_currently_legal_fallback_move(selectedOption)
+                if move is not None:
+                    logbook.info(
+                        f'Skipping stale selected expansion plan opt {selectedOption}: {move} '
+                        f'sourcePlayer={move.source.player} sourceArmy={move.source.army} '
+                        f'destPlayer={move.dest.player} destArmy={move.dest.army}')
 
 
+            deferredCandidates: list[OpportunisticExpansionCandidate] = []
             for opt in self.expansion_plan.all_paths:
                 # Launch routes never execute as bare fallback moves; only an eligible
                 # selected_option above may commit via commit_launch.
                 if isinstance(opt, LaunchPlanOption):
                     continue
-                move = get_currently_legal_fallback_move(opt)
-                if move is not None and move.source.player == self._map.player_index and move.source.army > 1:
+                candidate = BotExpansionOps.get_opportunistic_expansion_candidate(
+                    self, opt, offenseNegativeTileSet)
+                if candidate is not None:
                     if deferring and SearchUtils.any_where(opt.tileList, lambda t: t.player == self._map.player_index and (t.isGeneral or t.isCity)):
                         self.info(f'Deferred exp opt {opt} due to gen/city movement')
-                        deferred.append(move)
+                        deferredCandidates.append(candidate)
                     else:
-                        self.info(f'Fallback Fallback move using expansion plan opt {opt}: {move}')
-                        return move
-            if deferred:
-                self.info(f'Playing deferred opt {deferred[0]} because no non-deferred found')
-                return deferred[0]
+                        self.info(f'Fallback Fallback move using expansion plan opt {opt}: {candidate.move}')
+                        return execute_opportunistic_candidate(candidate)
+            if deferredCandidates:
+                self.info(f'Playing deferred opt {deferredCandidates[0].move} because no non-deferred found')
+                return execute_opportunistic_candidate(deferredCandidates[0])
 
             # Tests/test_Expansion.py::ExpansionTests.test_should_not_defer_usable_launch_into_round_end:
             # every non-launch move source has now failed: quickExpand, quick-capture, the main
@@ -3158,6 +3239,9 @@ class EklipZBot(object):
         # a committed kill attack against the old target is meaningless for the new one.
         self.committed_quick_kill = None
         self.committed_quick_kill_cutoff = 0
+        self.committed_gather_kill_target = None
+        self.committed_gather_kill_player = -1
+        self.committed_gather_kill_arrival_turn = -1
 
 
     # STEP2: Stay in EklipZBotV2.py or move to a dedicated resume/debug module late. This restores broad bot/runtime state across trackers, timings, paths, and debug serialization.
@@ -3203,7 +3287,8 @@ class EklipZBot(object):
 
             # self.undiscovered_priorities = None
 
-            self.shortest_path_to_target_player = BotTargeting.get_path_to_target_player(self, isAllIn=BotStateQueries.is_all_in(self), cutLength=None, fromTile=self.general)
+            targetPathCache = {}
+            self.shortest_path_to_target_player = BotTargeting.get_path_to_target_player(self, isAllIn=BotStateQueries.is_all_in(self), cutLength=None, fromTile=self.general, pathCache=targetPathCache)
             logbook.info(f'DEBUG: shortest_path_to_target_player {self.shortest_path_to_target_player}')
             if self.shortest_path_to_target_player is None:
                 self.shortest_path_to_target_player = Path()
@@ -3212,7 +3297,11 @@ class EklipZBot(object):
 
             self.enemy_attack_path = BotDefense.get_enemy_probable_attack_path(self, self.targetPlayer)
 
-            self.target_player_gather_path = BotTargeting.get_path_to_target_player(self, isAllIn=BotStateQueries.is_all_in(self), cutLength=None)
+            # Tests/test_Performance.py::PerformanceTests.test_should_pick_turn_150_move_within_budget:
+            # the shortest-path call above has just rebuilt intergeneral_analysis for this exact board state;
+            # get_enemy_probable_attack_path only reads that analysis, so rebuilding it again here is a
+            # duplicate 5-8ms breadth-first scan with identical inputs.
+            self.target_player_gather_path = BotTargeting.get_path_to_target_player(self, isAllIn=BotStateQueries.is_all_in(self), cutLength=None, rebuild_analysis=False, pathCache=targetPathCache)
             if self.target_player_gather_path is None:
                 self.target_player_gather_path = self.shortest_path_to_target_player
 
@@ -3247,6 +3336,8 @@ class EklipZBot(object):
 
         with self.perf_timer.begin_move_event('calculating is_player_spawn_cramped'):
             self.force_city_take = BotTargeting.is_player_spawn_cramped(self, spawnDist) and self._map.turn > 150
+
+        self.last_recalculate_player_paths_turn = self._map.turn
 
     # STEP2: Stay in EklipZBotV2.py or move very late to BotStateQueries as a tiny tracker accessor. Frequently used convenience wrapper over ArmyTracker.
     def get_army_at(self, tile: Tile, no_expected_path: bool = False):

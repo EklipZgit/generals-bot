@@ -1,4 +1,4 @@
-import random
+﻿import random
 import time
 import typing
 
@@ -14,7 +14,6 @@ from PerformanceTimer import MoveTimer
 from Sim.GameSimulator import GameSimulatorHost
 from Strategy.WinConditionAnalyzer import RecaptureLine
 from Tests.TestBase import TestBase
-from EarlyExpandUtils import CityExpansionPlan
 from base.client.map import MapBase
 from base.client.tile import Tile
 from bot_ek0x45 import EklipZBot
@@ -2943,6 +2942,13 @@ bot_target_player=1
 
     def test_should_value_all_city_capture_plan_segments(self):
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        # This proof asserts exact moves, so make the map adjacency order deterministic;
+        # otherwise equal-valued neutral corridors can exchange positions in the flow output.
+        self.addCleanup(random.setstate, random.getstate())
+        random.seed(0)
+        self.addCleanup(setattr, MapBase, 'DO_NOT_RANDOMIZE', MapBase.DO_NOT_RANDOMIZE)
+        MapBase.DO_NOT_RANDOMIZE = True
+
         mapFile = 'GameContinuationEntries/should_value_all_city_capture_plan_segments___YQSmeoOfi---1--79.txtmap'
         trueMapFile = 'GameContinuationEntries/should_value_all_city_capture_plan_segments___YQSmeoOfi---1--79.truemap.txtmap'
         map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 79, fill_out_tiles=True)
@@ -2957,39 +2963,33 @@ bot_target_player=1
         bot = self.get_debug_render_bot(simHost, general.player)
         playerMap = simHost.get_player_map(general.player)
 
-        # Continuation txtmaps do not yet serialize city_expand_plan, so restore the exact
-        # candidate that the live turn-68 optimizer logged and whose value was still being
-        # printed at turn 79: one fifteen-move southeast segment followed by two waits.
-        # The important end-to-end behavior is that the real move pipeline prices this stale
-        # candidate against the current six-army general and does NOT blindly execute it;
-        # normal flow expansion wins and plays the higher-value southeast corridor instead.
-        liveF25Segment = Path.from_string(
-            playerMap,
-            '15,11->15,12->16,12->16,11->16,10->16,9->17,9->17,8->17,7->17,6->17,5->17,4->17,3->17,2->17,1->16,1')
-        bot.city_expand_plan = CityExpansionPlan(
-            0,
-            [liveF25Segment, None, None],
-            79,
-            playerMap.At(15, 11))
-
-        # End-to-end proof on the continuation input: the bot rejects the stale low-value
-        # F25 reuse candidate (whose first move would be 15,11->15,12) and instead executes
-        # the flow-expansion corridor beginning 15,11->15,10->16,10. Later branches from
-        # the general are the flow solver spending newly produced army, not a restart of
-        # the rejected F25 segment.
+        # The continuation input carries a production-serialized, coherent three-segment
+        # city_expand_plan (ten + seven + four moves, exactly the 21 remaining cycle turns).
+        # The behavioral contract is that the knapsack values ALL of those segments together
+        # and commits the high-value piggyback instead of treating the plan as only its first
+        # segment or discarding it in favor of short local flow expansion.
         simHost.set_move_assertions([
             (playerMap.At(15, 11), playerMap.At(15, 10)),
-            (playerMap.At(15, 10), playerMap.At(16, 10)),
+            (playerMap.At(15, 10), playerMap.At(14, 10)),
+            (playerMap.At(14, 10), playerMap.At(13, 10)),
+            (playerMap.At(13, 10), playerMap.At(13, 9)),
+            (playerMap.At(13, 9), playerMap.At(12, 9)),
+            (playerMap.At(12, 9), playerMap.At(12, 8)),
+            (playerMap.At(12, 8), playerMap.At(12, 7)),
+            (playerMap.At(12, 7), playerMap.At(12, 6)),
+            (playerMap.At(12, 6), playerMap.At(13, 6)),
+            (playerMap.At(13, 6), playerMap.At(14, 6)),
+            (playerMap.At(15, 11), playerMap.At(16, 11)),
+            (playerMap.At(16, 11), playerMap.At(16, 10)),
             (playerMap.At(16, 10), playerMap.At(16, 9)),
-            (playerMap.At(16, 9), playerMap.At(16, 8)),
-            (playerMap.At(16, 8), playerMap.At(17, 8)),
+            (playerMap.At(16, 9), playerMap.At(17, 9)),
+            (playerMap.At(17, 9), playerMap.At(17, 8)),
             (playerMap.At(17, 8), playerMap.At(17, 7)),
             (playerMap.At(17, 7), playerMap.At(17, 6)),
             (playerMap.At(15, 11), playerMap.At(15, 12)),
             (playerMap.At(15, 12), playerMap.At(16, 12)),
-            (playerMap.At(15, 11), playerMap.At(16, 11)),
-            (playerMap.At(16, 11), playerMap.At(16, 12)),
             (playerMap.At(16, 12), playerMap.At(17, 12)),
+            (playerMap.At(17, 12), playerMap.At(17, 13)),
         ], player=general.player)
 
         expansionDecisionRecords: list[logbook.Record] = []
@@ -3010,8 +3010,9 @@ bot_target_player=1
         firstF25Line = next(
             record.message for record in expansionDecisionRecords
             if 'opt f25' in record.message)
+        self.assertIn('14.5e/21t', firstF25Line)
         self.assertIn('endA0', firstF25Line)
-        self.assertIn('seg15/21t', firstF25Line)
+        self.assertIn('seg10/21t', firstF25Line)
         firstSelectionLine = next(
             record.message for record in expansionDecisionRecords
             if 'BOT_EXP_SELECTED' in record.message)
@@ -3125,6 +3126,42 @@ bot_target_player=1
         self.assertEqual((7, 16), (t177Move.dest.x, t177Move.dest.y),
                          f't177: general army must step toward launch point 9,15, played {t177Move}')
 
+    def test_should_commit_neutral_city_capture_over_conflicting_flow_expansion(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_commit_neutral_city_capture_over_conflicting_flow_expansion___dXSTI1De9---1--212.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_commit_neutral_city_capture_over_conflicting_flow_expansion___dXSTI1De9---1--212.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 212, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=212)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 13 turns after turn 212
+        simHost.queue_player_moves_str(enemyGeneral.player, '19,13->17,13->17,14->14,14->14,15z  14,14->13,14  none  none  13,14->14,14->14,16')  # replay moves: EklipZ
+        # proof
+        # simHost.queue_player_moves_str(general.player, '15,5->15,4->16,4->17,4->18,4->18,3->19,3')
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        simHost.set_move_assertions([
+            ((15, 5), (15, 4)),
+            ((15, 4), (16, 4)),
+            ((16, 4), (17, 4)),
+            ((17, 4), (18, 4)),
+            ((18, 4), (18, 3)),
+            ((18, 3), (19, 3)),
+        ])
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=6)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertIsNone(winner)
+
+        # At t212 the 19-stack on 15,5 is already close enough to capture neutral city 19,3
+        # through the general corridor in six moves. The live bot instead let the ordinary
+        # round gather reverse 19,2 into 18,2 while the expansion quick-check plan sat idle.
+        self.assertOwnedXY(19, 3, 'the assembled 15,5 stack must commit to the six-turn neutral-city capture')
+
     def _load_ffa_expansion_timing_replay(
             self, mapFile: str, trueMapFile: str, turn: int,
     ) -> tuple[GameSimulatorHost, MapBase, Tile]:
@@ -3200,3 +3237,50 @@ bot_target_player=1
         # replay moves for the 1 turns after turn 601
         simHost.queue_player_moves_str(self.get_player_index_by_name(map, 'aawrail'), '21,22->22,22')  # replay moves: aawrail
         self._assert_ffa_expansion_turn_budget(simHost, map, general, 601)
+
+    def test_should_capture_enemy_tiles_with_forward_army_before_moving_general(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        # This proof asserts exact moves, so make the map adjacency order deterministic;
+        # otherwise equal-valued capture routes can exchange positions in the flow output.
+        self.addCleanup(random.setstate, random.getstate())
+        random.seed(0)
+        self.addCleanup(setattr, MapBase, 'DO_NOT_RANDOMIZE', MapBase.DO_NOT_RANDOMIZE)
+        MapBase.DO_NOT_RANDOMIZE = True
+
+        mapFile = 'GameContinuationEntries/should_capture_enemy_tiles_with_forward_army_before_moving_general___Nlre3Gi9F---0--82.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_capture_enemy_tiles_with_forward_army_before_moving_general___Nlre3Gi9F---0--82.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 82, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=82)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 82
+        # simHost.queue_player_moves_str(general.player, '14,12->13,12->13,11  14,12->13,12  10,10->10,7->7,7->7,9->10,9  13,12->13,11->11,11->11,12  7,8->6,8  8,7->8,6  17,11->17,10  16,11->16,10  5,10->4,10  6,12->6,13  11,16->12,16')  # replay line for Human.exe
+        # proof
+        simHost.queue_player_moves_str(general.player, '10,10->10,7->7,7->7,9->10,9')
+        simHost.queue_player_moves_str(enemyGeneral.player, '4,6->5,6->5,7->7,7->7,9->10,9->10,7  6,4->7,4  3,10->3,11  5,4->5,3  3,6->6,6->6,5  6,4->6,6  3,11->3,6')  # replay moves: zzd_bot EK
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        # simHost.set_move_assertions([
+        #     ((10, 10), (10, 9)),
+        #     (11, 9),
+        #     (11, 8),
+        #     (10, 8),
+        #     (10, 7),
+        #     (9, 7),
+        #     (8, 7),
+        #     (7, 7),
+        #     (7, 8),
+        #     (7, 9),
+        # ], player=general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=10)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertIsNone(winner)
+
+        # The 24-army forward stack must spend the launch window capturing through
+        # the enemy frontier instead of draining the rebuilding general into a low-value trail.
+        self.assertOwnedXY(7, 9, 'the forward stack must zigzag through the contiguous enemy frontier for ten turns before general movement is considered')

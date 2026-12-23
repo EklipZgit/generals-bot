@@ -108,112 +108,6 @@ class ArmyInterceptionV2UnitTests(TestBase):
             ),
             require_single_kill_threat=True)
 
-    def test_should_cache_directed_threat_gate_within_friendly_wave(
-        self,
-    ) -> None:
-        """The call-local directed-edge gate cache must not change output."""
-        map_file = (
-            'GameContinuationEntries/'
-            'should_see_city_as_forward_from_central_point___'
-            'HgAyaVTVa---1--307.txtmap')
-        map, general, enemy_general = self.load_map_and_generals(
-            map_file,
-            307,
-            fill_out_tiles=True)
-        computed = self._compute_v2_wave_inputs(
-            ArmyInterceptionV2Scenario(
-                map=map,
-                general=general,
-                enemy_general=enemy_general,
-                enemy_tile=map.At(7, 14),
-            ))
-        v2 = computed.interceptor.v2
-
-        gate_results: list[tuple[tuple[int, int], bool]] = []
-        real_gate = ArmyInterceptorV2._threat_progress_gate_accepts
-
-        def counting_gate(
-            self_arg: ArmyInterceptorV2,
-            tile: Tile,
-            next_tile: Tile,
-            next_threat_dist: int,
-            cur_dist_tuple: tuple[float, float] | None,
-            positions_by_turn: list[tuple[float, float] | None],
-            num_positions: int,
-            grid: list[list[Tile]],
-            euclid_dist: Callable[[float, float, float, float], float],
-        ) -> bool:
-            result = real_gate(
-                self_arg,
-                tile,
-                next_tile,
-                next_threat_dist,
-                cur_dist_tuple,
-                positions_by_turn,
-                num_positions,
-                grid,
-                euclid_dist)
-            gate_results.append(
-                ((tile.tile_index, next_tile.tile_index), result))
-            return result
-
-        with mock.patch.object(
-            ArmyInterceptorV2,
-            '_threat_progress_gate_accepts',
-            counting_gate):
-            cached_reach = v2.build_friendly_multi_source_matrix(
-                computed.v1_plan,
-                computed.threat_reach,
-                computed.choke_search_depths,
-                computed.positions_by_turn)
-            first_call_results = list(gate_results)
-            gate_results.clear()
-            cached_reach_again = v2.build_friendly_multi_source_matrix(
-                computed.v1_plan,
-                computed.threat_reach,
-                computed.choke_search_depths,
-                computed.positions_by_turn)
-            second_call_results = list(gate_results)
-            gate_results.clear()
-            uncached_reach = v2.build_friendly_multi_source_matrix(
-                computed.v1_plan,
-                computed.threat_reach,
-                computed.choke_search_depths,
-                computed.positions_by_turn,
-                _cache_threat_gate=False)
-            uncached_results = list(gate_results)
-
-        self.assertEqual(
-            self._friendly_wave_signature(cached_reach, v2),
-            self._friendly_wave_signature(uncached_reach, v2))
-        self.assertEqual(
-            self._friendly_wave_signature(cached_reach, v2),
-            self._friendly_wave_signature(cached_reach_again, v2))
-        first_call_edges = [edge for edge, _ in first_call_results]
-        second_call_edges = [edge for edge, _ in second_call_results]
-        uncached_edges = [edge for edge, _ in uncached_results]
-        # Each directed edge is evaluated at most once per call.
-        self.assertEqual(
-            len(first_call_edges),
-            len(set(first_call_edges)))
-        # The cache is call-local: a fresh call recomputes the same
-        # directed-edge set rather than reusing a persisted cache.
-        self.assertEqual(len(first_call_edges), len(second_call_edges))
-        self.assertGreater(len(first_call_edges), 0)
-        self.assertGreater(len(uncached_edges), 0)
-        self.assertLess(len(first_call_edges), len(uncached_edges))
-        # A rejected edge the uncached wave evaluates more than once is
-        # computed exactly once when cached.
-        uncached_edge_counts = Counter(uncached_edges)
-        repeated_rejected_edges = {
-            edge
-            for edge, accepted in uncached_results
-            if not accepted and uncached_edge_counts[edge] > 1}
-        self.assertTrue(repeated_rejected_edges)
-        cached_edge_counts = Counter(first_call_edges)
-        for edge in repeated_rejected_edges:
-            self.assertEqual(1, cached_edge_counts[edge])
-
     def test_should_prepare_fallback_paths_lazily_in_v1_order(self) -> None:
         """Fallback paths materialize on demand in V1 record order.
 
@@ -462,8 +356,12 @@ class ArmyInterceptionV2UnitTests(TestBase):
             self.assertEqual(14, v1_result.worst_case_intercept_turn)
             self.assertEqual(-8, v1_result.turns_left)
         with self.subTest(engine='v2_native'):
+            threat_data = next(
+                data
+                for data in context.threat_eval_data
+                if data.threat is threat)
             v2_result = interceptor.v2._native_collision_sim(
-                context, proof_tiles)
+                context, threat_data, proof_tiles)
             self.assertEqual(647, v2_result.friendly_army_at_intercept)
             self.assertEqual(
                 617, v2_result.enemy_physical_army_at_intercept)

@@ -46,10 +46,15 @@ baseline taken BEFORE your change:
 .\.venv\Scripts\python.exe RunUnittestBaseline.py --target Tests.test_AllIn --name allin_after_fix
 ```
 
-- Writes `<name>_raw.txt` (full output) + `<name>_summary.txt` (stable PASS/FAIL/ERROR lines)
-  under `C:\cascade-debug-output\generals-bot`. Sets PYTHONPATH + bypass_ui itself.
-- Diff the summaries by test NAME — subtests repeat names; dedupe.
-- For quick ad-hoc diffs of a raw unittest log:
+- Writes `<name>_raw.txt` (full output) + `<name>_summary.txt` under
+  `C:\cascade-debug-output\generals-bot`. Sets PYTHONPATH + bypass_ui itself.
+- `<name>_summary.txt` records both test methods and individual `self.subTest(...)`
+  iterations as `PASS`/`FAIL`/`ERROR`/`SKIP` nodes, with duplicate subtest names
+  stably disambiguated. It also includes `BASELINE_COUNTS=` plus `METHOD_*` and
+  `SUBTEST_*` breakdowns, so diffing summaries catches individual subtest regressions.
+- Never subtract raw unittest footer counts on files using subtests: `Ran N` counts
+  methods only, while `failures`/`errors` include individual subtest iterations.
+- For quick ad-hoc diffs of a raw unittest log without subtests:
 
 ```python
 import re

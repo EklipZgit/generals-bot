@@ -15,9 +15,15 @@ from BehaviorAlgorithms.ExpansionPlanPersistence import (
     advance_and_prune_cached_flow_options,
     deserialize_persisted_options,
     serialize_persisted_options)
+from EarlyExpandUtils import (
+    CityExpansionPlan,
+    deserialize_city_expansion_plan,
+    serialize_city_expansion_plan)
 from Models import Move
 from Path import Path
 from PerformanceTimer import PerformanceTimer
+from Sim.GameSimulator import GameSimulatorHost
+from BotModules.BotRendering import BotRendering
 from Tests.TestBase import TestBase
 from base.client.map import MapBase, Tile
 
@@ -46,7 +52,8 @@ class _PlanTile:
             isCity: bool = False,
             isGeneral: bool = False,
             army: int = 1,
-            isNeutral: bool = False):
+            isNeutral: bool = False,
+            isTempFogPrediction: bool = False):
         self.coords = (0, 0)
         self.visible = visible
         self.player = player
@@ -55,6 +62,7 @@ class _PlanTile:
         self.isGeneral = isGeneral
         self.army = army
         self.isNeutral = isNeutral
+        self.isTempFogPrediction = isTempFogPrediction
         self.adjacents = []
 
 
@@ -239,6 +247,65 @@ class BotExpansionOpsUnitTests(unittest.TestCase):
 
         self.assertIs(higher_vt, selected)
 
+    def test_uncertainty_treats_observed_fog_enemy_like_visible_enemy(self):
+        source = _PlanTile()
+        visible_enemy = _PlanTile(visible=True, player=1, discovered=True)
+        observed_fog_enemy = _PlanTile(visible=False, player=1, discovered=True)
+        undiscovered_prediction = _PlanTile(
+            visible=False,
+            player=1,
+            discovered=False,
+            isTempFogPrediction=True)
+        discovered_prediction = _PlanTile(
+            visible=False,
+            player=1,
+            discovered=True,
+            isTempFogPrediction=True)
+
+        def rate(tile: _PlanTile) -> float:
+            return BotExpansionOpsModule.ExpandUtils._get_uncertainty_capture_rating(
+                [0],
+                _PlanOption("rating_probe", 1.0, length=1, tile_list=[source, tile]))
+
+        visible_rating = rate(visible_enemy)
+        observed_fog_rating = rate(observed_fog_enemy)
+        undiscovered_prediction_rating = rate(undiscovered_prediction)
+        discovered_prediction_rating = rate(discovered_prediction)
+
+        self.assertEqual(visible_rating, observed_fog_rating)
+        self.assertGreater(observed_fog_rating, undiscovered_prediction_rating)
+        self.assertEqual(undiscovered_prediction_rating, discovered_prediction_rating)
+
+    def test_selector_prioritizes_observed_enemy_over_temp_fog_prediction(self):
+        source = _PlanTile()
+        observed_plan = _PlanOption(
+            "observed_enemy",
+            2.0,
+            length=2,
+            tile_list=[
+                source,
+                _PlanTile(visible=False, player=1, discovered=True)])
+        predicted_plan = _PlanOption(
+            "predicted_enemy",
+            2.0,
+            length=2,
+            tile_list=[
+                source,
+                _PlanTile(visible=False, player=1, discovered=False, isTempFogPrediction=True)])
+
+        selected = BotExpansionOpsModule.ExpandUtils.find_optimal_expansion_path_to_move_first(
+            None,
+            [observed_plan, predicted_plan],
+            set(),
+            set(),
+            lambda p, originalNegativeTiles: p.econValue,
+            remainingTurns=5,
+            searchingPlayer=0,
+            friendlyPlayers=[0],
+            territoryMap=None)
+
+        self.assertIs(observed_plan, selected)
+
     def test_iterative_flow_only_passes_flow_outputs_to_expandutils_selector(self):
         _FakeFlowExpander.instances.clear()
         raw_intercept = _InterceptPlan("raw_intercept", -0.4, tile_list=[_PlanTile(), _PlanTile()])
@@ -332,8 +399,7 @@ class BotExpansionOpsUnitTests(unittest.TestCase):
 
     def test_iterative_flow_passes_defensive_corridor_as_constrained_flow_paths(self) -> None:
         """build_expansion_plan must hand the corridor to the flow expander as constrainedFlowPaths
-        and the corridor's first nonfriendly frontier tile to the round-plan selector as
-        preferredCaptureTarget (UnitTests/test_ExpansionCorridorPriority.py)."""
+        without any corridor-specific round-plan selection preference."""
         # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_attack_early_without_gather_repetition
         # and UnitTests/test_BotExpansionOps.py::BotExpansionOpsDefensiveFlowPathTests: while a
         # likely-kill-push corridor is active, build_expansion_plan must hand the directional
@@ -341,10 +407,10 @@ class BotExpansionOpsUnitTests(unittest.TestCase):
         # off the threatened home corridor. This asserts the wiring end-to-end through the real
         # build_expansion_plan call, not just that the helper exists.
         _FakeFlowExpander.instances.clear()
-        capturedPreferredCaptureTargets: list[_PlanTile | None] = []
+        capturedRoundPlanKwargs: list[dict] = []
 
         def get_round_plan_with_expansion(map: MapBase, **kwargs) -> BotExpansionOpsModule.ExpandUtils.RoundPlan:
-            capturedPreferredCaptureTargets.append(kwargs.get('preferredCaptureTarget'))
+            capturedRoundPlanKwargs.append(kwargs)
             return BotExpansionOpsModule.ExpandUtils.RoundPlan(
                 0,
                 0,
@@ -472,11 +538,8 @@ class BotExpansionOpsUnitTests(unittest.TestCase):
         self.assertEqual(
             [(3, 0), (2, 0), (2, 1)],
             [(t.coords[0], t.coords[1]) for t in corridorPath.tileList])
-        # The selector must also receive the corridor's first nonfriendly frontier tile
-        # (the path tail) as preferredCaptureTarget so corridor-attacking gather plans
-        # outrank higher econ/turn flank plans (see UnitTests/test_ExpansionCorridorPriority.py).
-        self.assertEqual(1, len(capturedPreferredCaptureTargets))
-        self.assertIs(hostileEndpointTile, capturedPreferredCaptureTargets[0])
+        self.assertEqual(1, len(capturedRoundPlanKwargs))
+        self.assertNotIn('preferredCaptureTarget', capturedRoundPlanKwargs[0])
 
     def test_expandutils_skips_flow_option_with_no_first_move(self):
         no_move_flow_plan = _PlanOption(
@@ -1225,7 +1288,97 @@ player_index=1
         self.assertIn((-enemy_near_island, off_corridor_friendly_island), arcs)
 
 
+class CityExpansionPlanSerializationUnitTests(TestBase):
+    def test_city_expand_plan_round_trips_through_rendered_txtmap(self):
+        """BotRendering must emit the plan and BotSerialization must restore it without advancing turns."""
+        mapFile = 'GameContinuationEntries/should_value_all_city_capture_plan_segments___YQSmeoOfi---1--79.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_value_all_city_capture_plan_segments___YQSmeoOfi---1--79.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 79, fill_out_tiles=True)
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=79)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        bot = self.get_debug_render_bot(simHost, general.player)
+        first = Path.from_string(bot._map, '15,11->15,12->16,12')
+        second = Path.from_string(bot._map, '15,11->15,10->16,10')
+        bot.city_expand_plan = CityExpansionPlan(
+            12.4,
+            [first, None, second],
+            79,
+            bot._map.At(15, 11))
+
+        dumped = BotRendering.dump_turn_data_to_string(bot)
+        resumeData: dict[str, str] = {}
+        for line in dumped.split('\n'):
+            if '=' not in line:
+                continue
+            key, value = line.split('=', 1)
+            resumeData[key] = value
+
+        self.assertIn('bot_city_expand_plan', resumeData)
+        rawMap.resume_data.update(resumeData)
+        reloadHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        reloadBot = self.get_debug_render_bot(reloadHost, general.player)
+        restored = reloadBot.city_expand_plan
+
+        self.assertIsNotNone(restored)
+        self.assertAlmostEqual(12.4, restored.tile_captures)
+        self.assertEqual(79, restored.launch_turn)
+        self.assertEqual((15, 11), (restored.core_tile.x, restored.core_tile.y))
+        self.assertEqual(3, len(restored.plan_paths))
+        self.assertEqual('15,11->15,12->16,12', restored.plan_paths[0].to_move_string())
+        self.assertIsNone(restored.plan_paths[1])
+        self.assertEqual('15,11->15,10->16,10', restored.plan_paths[2].to_move_string())
+
+
 class ExpansionPlanPersistenceUnitTests(unittest.TestCase):
+    def _build_city_plan_codec_map(self) -> MapBase:
+        width = 4
+        height = 3
+        rows: list[list[Tile]] = []
+        for y in range(height):
+            row: list[Tile] = []
+            for x in range(width):
+                row.append(Tile(x, y, tileIndex=y * width + x))
+            rows.append(row)
+        return MapBase(0, None, ['a', 'b'], 0, rows, '')
+
+    def test_city_expand_plan_codec_round_trips_waits_paths_halves_and_metadata(self):
+        """city_expand_plan is cross-turn state; the txtmap codec must preserve exact segment structure."""
+        codec_map = self._build_city_plan_codec_map()
+        first = Path()
+        first.add_next(codec_map.GetTile(1, 1))
+        first.add_next(codec_map.GetTile(2, 1), move_half=True)
+        first.add_next(codec_map.GetTile(2, 2))
+        second = Path()
+        second.add_next(codec_map.GetTile(0, 1))
+        second.add_next(codec_map.GetTile(0, 2))
+        plan = CityExpansionPlan(12.4, [None, first, None, second], 79, codec_map.GetTile(1, 1))
+
+        raw = serialize_city_expansion_plan(plan)
+        restored = deserialize_city_expansion_plan(codec_map, raw)
+
+        self.assertIsNotNone(restored)
+        self.assertAlmostEqual(12.4, restored.tile_captures)
+        self.assertEqual(79, restored.launch_turn)
+        self.assertIs(codec_map.GetTile(1, 1), restored.core_tile)
+        self.assertEqual(4, len(restored.plan_paths))
+        self.assertIsNone(restored.plan_paths[0])
+        self.assertIsNone(restored.plan_paths[2])
+        self.assertEqual(first.to_move_string(), restored.plan_paths[1].to_move_string())
+        self.assertEqual(second.to_move_string(), restored.plan_paths[3].to_move_string())
+        self.assertEqual(
+            [node.move_half for node in first],
+            [node.move_half for node in restored.plan_paths[1]])
+
+    def test_city_expand_plan_codec_empty_and_malformed_input(self):
+        """Missing state stays absent, while malformed serialized state fails loudly."""
+        codec_map = self._build_city_plan_codec_map()
+        self.assertEqual('', serialize_city_expansion_plan(None))
+        self.assertIsNone(deserialize_city_expansion_plan(codec_map, ''))
+        with self.assertRaises(ValueError):
+            deserialize_city_expansion_plan(codec_map, 'not,a,valid,header')
+
     def test_persisted_option_codec_round_trips_all_fields(self):
         """serialize -> deserialize preserves moves, rough tiles, value, length, turn, halves, segments."""
         opt = PersistedExpansionPlanOption(

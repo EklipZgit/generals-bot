@@ -36,6 +36,7 @@ from Interfaces.TilePlanInterface import PathMove
 from Strategy.GeneralTradeEvaluator import GeneralTradeSide, GeneralTradeEvaluation, evaluate_general_trade as _eval_general_trade_pure
 from StrategyModels import ExpansionPotential
 from ViewInfo import PathColorer, TargetStyle
+from Models.GatherTreeNode import GatherTreeNode
 from Models.Move import Move
 from base import Colors
 from base.client.map import Tile, Player
@@ -137,6 +138,55 @@ class BotCombatOps:
                     return result, dive, chance
 
         blocker_tiles = '|'.join(f'{army.tile.x},{army.tile.y}' for army in blockers)
+        demoted_options = 0
+        if result.options:
+            # Tests/test_BotBehavior.py::test_should_not_expand_backwards_when_army_is_kill_threat_to_inbound_enemy:
+            # Evasion options inherit is_kill_threat from the screened QK wholesale, and
+            # damage_prevented then doubles their econValue under the premise that the enemy
+            # must spend moves answering the threat. A route that cannot even reach the enemy
+            # general before our own projected death is neither: the enemy can ignore it and
+            # keep attacking, so demote it to its raw capture econ instead of letting it
+            # masquerade as a lethal alternative to the rejected dive.
+            if turns_to_death is not None:
+                for option in result.options:
+                    if not option.is_kill_threat:
+                        continue
+                    remaining = bot._map.get_distance_between(option.path.tileList[-1], option.target_pivot_tile)
+                    optimistic_kill_turns = option.turns + option.requiredDelay + remaining
+                    if optimistic_kill_turns >= turns_to_death:
+                        logbook.info(
+                            f'demoting evasion kill threat {option.str_no_vals()}: '
+                            f'optimistic kill {optimistic_kill_turns}t >= death {turns_to_death}t'
+                        )
+                        option.is_kill_threat = False
+                        option.damage_prevented = 0.0
+                        option.recalculate_values()
+                        demoted_options += 1
+
+        has_viable_evasion = any(option.is_kill_threat for option in result.options)
+        if (not has_viable_evasion
+                and threat is not None
+                and threat.threatType == ThreatType.Kill
+                and threat.path.tail.tile == bot.general
+                and turns_to_death is not None
+                and len(blockers) == 1
+                and blockers[0].tile == threat.path.start.tile
+                and attack.length + attack.requiredDelay < turns_to_death
+                and source not in threat.path.tileSet
+                and source.army >= threat.threatValue):
+            blocker = blockers[0]
+            bot.offense_pinned_blockers[blocker.tile] = source
+            bot.viewInfo.add_info_line(f'PINNED {blocker.tile} BY {source} (Orange / Green boxes)')
+            bot.viewInfo.add_tile_box(source, Colors.P_GREEN)
+            bot.viewInfo.add_tile_box(blocker.tile, Colors.ORANGE)
+            logbook.info(
+                f'OFFENSE_PIN blocker={blocker.tile} source={source} '
+                f'raceTurns={attack.length + attack.requiredDelay} turnsToDeath={turns_to_death} '
+                f'sourceArmy={source.army} threatValue={threat.threatValue} blockerValue={blocker.value} '
+                f'demotedOptions={demoted_options}'
+            )
+            return result, None, 0.0
+
         if result.options:
             # Tests/test_OffenseAnalyzer.py::test_should_keep_forcing_after_enemy_blocker_enters_fog
             # Carry the concrete capture corridor (attack = ogQuickKill) on each option so a
@@ -148,8 +198,9 @@ class BotCombatOps:
                 option.forcing_intercept_paths = forcing_paths
             best = max(result.options, key=lambda option: (option.econValue / option.turns, option.econValue))
             bot.offense_evasion_options.extend(result.options)
-            for army in blockers:
-                bot.offense_evasion_sources_by_blocker.setdefault(army.tile, set()).add(source)
+            if has_viable_evasion:
+                for army in blockers:
+                    bot.offense_evasion_sources_by_blocker.setdefault(army.tile, set()).add(source)
             bot.viewInfo.add_info_line(
                 f'skipping QK because {blocker_tiles} can int. Found {best.econValue:.1f}v/{best.turns}t ({best.econValue / best.turns:.2f}vt) OA'
             )
@@ -176,6 +227,296 @@ class BotCombatOps:
             fogReachTurns=fog_reach_turns)
 
     @staticmethod
+    def _select_two_candidate_kill_target(
+        bot: EklipZBot,
+        candidates: typing.Sequence[Tile],
+        referenceTile: Tile,
+    ) -> typing.Tuple[Tile, int]:
+        """Choose the two-candidate hunt target minimizing worst-case search delay."""
+        if len(candidates) != 2:
+            raise ValueError('two-candidate kill target selection requires exactly two candidates')
+        c1, c2 = candidates[0], candidates[1]
+        d1 = bot._map.get_distance_between(referenceTile, c1)
+        d2 = bot._map.get_distance_between(referenceTile, c2)
+        near, far = (c1, c2) if d1 <= d2 else (c2, c1)
+        dNear, dFar = (d1, d2) if d1 <= d2 else (d2, d1)
+        pairDist = bot._map.get_distance_between(near, far)
+
+        # UnitTests/test_GatherKillAndTwoCandidateHunt.py::GatherKillAndTwoCandidateHuntTests.test_select_two_candidate_kill_target -
+        # when the farther candidate lies exactly through the nearer one, the attack reveals both for zero extra turns.
+        if pairDist < UNREACHABLE and dFar == dNear + pairDist:
+            return far, 0
+        return near, pairDist if pairDist < UNREACHABLE else 2
+
+    # Tests/test_WinConditionAnalyzer.py::WinConditionAnalyzerTests.test_should_launch_max_army_kill_when_enemy_city_capture_leaves_general_weak -
+    # a gather-kill leaf is only worth moving when its army-per-turn beats the defender's marginal tile plus net city income.
+    @staticmethod
+    def _get_gather_kill_min_leaf_army_per_turn(
+            bot: EklipZBot,
+            enPlayer: int,
+            gatherNodes: typing.Sequence[GatherTreeNode]) -> float:
+        """Return the defender marginal army-per-turn threshold for gather-kill leaf pruning."""
+        enTileGatherPerTurn = 0
+        stats = bot.opponent_tracker.get_current_cycle_stats_by_player(enPlayer)
+        players = stats.players if stats is not None else [enPlayer]
+        for pIdx in players:
+            queue = bot.opponent_tracker.get_player_gather_queue(pIdx)
+            if queue.gatherable_length > 0:
+                enTileGatherPerTurn = max(enTileGatherPerTurn, max(0, queue.cur_max_tile_size - 1))
+
+        enScores = bot.opponent_tracker.get_current_team_scores_by_player(enPlayer)
+        enCities = enScores.cityCount if enScores is not None else 1
+        ourCitiesInTree = sum(
+            1
+            for node in GatherTreeNode.iterate_tree_nodes(gatherNodes)
+            if (node.tile.isCity or node.tile.isGeneral)
+            and bot._map.is_player_on_team_with(node.tile.player, bot.general.player))
+        netEnCityPerTurn = 0.5 * (enCities - ourCitiesInTree)
+        return max(0.0, enTileGatherPerTurn + netEnCityPerTurn)
+
+    # Tests/test_WinConditionAnalyzer.py::WinConditionAnalyzerTests.test_should_launch_max_army_kill_when_enemy_city_capture_leaves_general_weak and
+    # UnitTests/test_GatherKillAndTwoCandidateHunt.py::GatherKillAndTwoCandidateHuntTests.test_guaranteed_gather_kill_launches_when_safe -
+    # single-stack quick-kill searches cannot represent a whole-board max-army launch. Once the enemy general is narrow enough,
+    # evaluate the concrete gather forest against worst-case fog+visible defense and commit only when the kill is certain.
+    @staticmethod
+    def _check_for_guaranteed_gather_kill(
+            bot: EklipZBot,
+            enPlayer: int,
+            enemyGeneral: Tile,
+            altEnGenPositions: typing.Sequence[Tile],
+            threat: ThreatObj | None,
+            threatIsGeneralKill: bool,
+            curExtraTurn: int) -> typing.Tuple[Move | None, Path | None, float]:
+        """Return the first move of a committed max-army gather-kill when it is guaranteed and safe."""
+        if enemyGeneral.isGeneral and enemyGeneral.player == enPlayer:
+            killTarget, extraSearchTurns = enemyGeneral, 0
+        elif len(altEnGenPositions) == 1:
+            killTarget, extraSearchTurns = altEnGenPositions[0], 0
+        elif len(altEnGenPositions) == 2:
+            killTarget, extraSearchTurns = BotCombatOps._select_two_candidate_kill_target(bot, altEnGenPositions, bot.general)
+        else:
+            return None, None, 0.0
+
+        isCommitted = (
+            bot.committed_gather_kill_player == enPlayer
+            and bot.committed_gather_kill_target is not None
+            and bot.committed_gather_kill_arrival_turn > bot._map.turn)
+        if isCommitted:
+            if enemyGeneral.isGeneral and enemyGeneral.player == enPlayer:
+                killTarget = enemyGeneral
+            elif bot.committed_gather_kill_target in altEnGenPositions:
+                killTarget = bot.committed_gather_kill_target
+            maxKillTurns = bot.committed_gather_kill_arrival_turn - bot._map.turn
+        else:
+            interGenDistForFilter = bot._map.get_distance_between(bot.general, killTarget)
+            if interGenDistForFilter <= 0 or interGenDistForFilter >= UNREACHABLE:
+                return None, None, 0.0
+            if bot._map.turn < 50 or interGenDistForFilter > 22:
+                return None, None, 0.0
+            ourStanding = bot._map.players[bot.general.player].standingArmy
+            enStanding = bot._map.players[enPlayer].standingArmy
+            if ourStanding < 25 or ourStanding <= enStanding * 1.25:
+                return None, None, 0.0
+            maxKillTurns = min(22, max(16, interGenDistForFilter + 4))
+
+        interGenDist = bot._map.get_distance_between(bot.general, killTarget)
+        if interGenDist <= 0 or interGenDist >= UNREACHABLE:
+            return None, None, 0.0
+
+        skipTiles = None
+        if not bot._map.is_walled_city_game and not bot._map.is_low_cost_city_game:
+            skipTiles = {
+                tile for tile in bot._map.get_all_tiles()
+                if tile.isCity and not tile.discovered and tile != killTarget
+            }
+
+        bMap = bot.board_analysis.intergeneral_analysis.bMap
+
+        def build_plan(negTiles: typing.Set[Tile] | None):
+            val, usedTurns, gatherNodes = Gather.knapsack_max_gather_with_values(
+                bot._map,
+                [killTarget],
+                maxKillTurns,
+                negativeTiles=negTiles,
+                skipTiles=skipTiles,
+                searchingPlayer=bot.general.player,
+                distPriorityMap=bMap,
+                includeGatherTreeNodesThatGatherNegative=False,
+                incrementBackward=False,
+                useTrueValueGathered=True,
+                cutoffTime=time.perf_counter() + 0.03,
+                shouldLog=False,
+                fastMode=False)
+            if val <= 0 or usedTurns <= 0 or not gatherNodes:
+                return None
+
+            minLeafArmyPerTurn = BotCombatOps._get_gather_kill_min_leaf_army_per_turn(bot, enPlayer, gatherNodes)
+
+            def invalidMoveFunc(node: GatherTreeNode) -> bool:
+                return node.tile.army <= 1 or node.tile.player != bot.general.player
+
+            def untilFunc(node: GatherTreeNode, prioObj: typing.Tuple, turnsLeft: int, curValue: int) -> bool:
+                if node.gatherTurns <= 0 or turnsLeft - node.gatherTurns <= 0:
+                    return True
+                return (node.value / node.gatherTurns) > minLeafArmyPerTurn
+
+            def pruneOrderFunc(node: GatherTreeNode, curObj: typing.Tuple | None) -> typing.Tuple:
+                if node.gatherTurns <= 0 or node.trunkDistance <= 0:
+                    return -1, -1, -1
+                return node.value / node.gatherTurns, node.trunkValue / node.trunkDistance, node.trunkDistance
+
+            prunedTurns, prunedVal, gatherNodes = Gather.prune_mst_until(
+                gatherNodes,
+                untilFunc=untilFunc,
+                pruneOrderFunc=pruneOrderFunc,
+                invalidMoveFunc=invalidMoveFunc,
+                pruneBranches=True,
+                noLog=True)
+            if prunedTurns <= 0 or prunedVal <= 0 or not gatherNodes:
+                return None
+            plan = GatherCapturePlan.build_from_root_nodes(
+                bot._map,
+                gatherNodes,
+                negativeTiles=negTiles,
+                searchingPlayer=bot.general.player,
+                onlyCalculateFriendlyArmy=False,
+                priorityMatrix=None,
+                includeGatherPriorityAsEconValues=False,
+                includeCapturePriorityAsEconValues=False,
+                cloneNodes=False)
+            return gatherNodes, plan
+
+        def evaluate_plan(negTiles: typing.Set[Tile] | None):
+            built = build_plan(negTiles)
+            if built is None:
+                return None, 'no plan'
+            gatherNodes, plan = built
+            attackTurns = plan.length + extraSearchTurns
+            fogDefAll = max(0, bot.opponent_tracker.get_approximate_fog_army_risk(enPlayer, cityLimit=None, inTurns=attackTurns))
+            visDefTurns, visDefVal = bot.win_condition_analyzer.get_dynamic_turns_visible_defense_against(
+                [killTarget],
+                attackTurns,
+                asPlayer=enPlayer,
+                timeLimit=0.015)
+            enDef = fogDefAll
+            if visDefTurns > 0:
+                remFogDef = max(0, bot.opponent_tracker.get_approximate_fog_army_risk(
+                    enPlayer,
+                    cityLimit=None,
+                    inTurns=max(0, attackTurns - visDefTurns)))
+                enDef = max(enDef, visDefVal + remFogDef)
+            requiredOffense = enDef + 2 if isCommitted else enDef + max(6, int(enDef * 0.25))
+            if plan.gathered_army < requiredOffense:
+                return None, f'{plan.gathered_army}v<{requiredOffense}d'
+            return (gatherNodes, plan, attackTurns, enDef), None
+
+        def abort_if_committed(reason: str) -> None:
+            if isCommitted:
+                bot.committed_gather_kill_target = None
+                bot.committed_gather_kill_player = -1
+                bot.committed_gather_kill_arrival_turn = -1
+                bot.viewInfo.add_info_line(f'QK GATHER ABORT p{enPlayer} {reason}')
+
+        evaluated, failureReason = evaluate_plan(set())
+        if evaluated is None:
+            abort_if_committed(failureReason)
+            return None, None, 0.0
+
+        gatherNodes, plan, attackTurns, enDef = evaluated
+        if threatIsGeneralKill and threat is not None and attackTurns >= threat.turns + 1 + curExtraTurn:
+            return None, None, 0.0
+
+        def is_general_safe(usesOurGeneral: bool, attackTurns: int) -> bool:
+            remainingGenArmy = 1 if usesOurGeneral else bot.general.army
+            for tile in bot._map.get_all_tiles():
+                if not tile.visible or tile.army < 4:
+                    continue
+                otherP = tile.player
+                if (otherP < 0 or otherP == bot.general.player
+                        or bot._map.is_player_on_team_with(bot.general.player, otherP)):
+                    continue
+                otherPlayer = bot._map.players[otherP]
+                if otherPlayer.dead:
+                    continue
+                distToGeneral = bot._map.get_distance_between(tile, bot.general)
+                if (distToGeneral < attackTurns
+                        and tile.army - distToGeneral > remainingGenArmy + distToGeneral // 2):
+                    return False
+
+            if not usesOurGeneral:
+                return True
+
+            for otherPlayer in bot._map.players:
+                otherP = otherPlayer.index
+                if (otherP == bot.general.player or otherPlayer.dead
+                        or bot._map.is_player_on_team_with(bot.general.player, otherP)):
+                    continue
+                safetyPadding = 0
+                if otherP == enPlayer:
+                    minDist = interGenDist
+                    safetyPadding = 4
+                else:
+                    counterSources: typing.List[Tile] = []
+                    if (otherPlayer.general is not None and otherPlayer.general.visible
+                            and otherPlayer.general.isGeneral and otherPlayer.general.player == otherP):
+                        counterSources.append(otherPlayer.general)
+                    counterSources.extend(bot.alt_en_gen_positions[otherP])
+                    counterSources.extend(otherPlayer.tiles)
+                    if not counterSources:
+                        continue
+                    minDist = min(bot._map.get_distance_between(tile, bot.general) for tile in counterSources)
+                if minDist < attackTurns:
+                    counterFog = max(0, bot.opponent_tracker.get_approximate_fog_army_risk(
+                        otherP,
+                        cityLimit=None,
+                        inTurns=max(0, attackTurns - minDist)))
+                    if counterFog > remainingGenArmy + minDist // 2 + safetyPadding:
+                        return False
+            return True
+
+        if not is_general_safe(bot.general in plan.tileSet, attackTurns):
+            retryAccepted = False
+            if bot.general in plan.tileSet:
+                retryEvaluated, _ = evaluate_plan({bot.general})
+                if retryEvaluated is not None:
+                    retryGatherNodes, retryPlan, retryAttackTurns, retryEnDef = retryEvaluated
+                    if is_general_safe(bot.general in retryPlan.tileSet, retryAttackTurns):
+                        gatherNodes, plan, attackTurns, enDef = retryGatherNodes, retryPlan, retryAttackTurns, retryEnDef
+                        retryAccepted = True
+            if not retryAccepted:
+                abort_if_committed('gen unsafe')
+                return None, None, 0.0
+
+        # Tests/test_WinConditionAnalyzer.py::WinConditionAnalyzerTests.test_should_launch_max_army_kill_when_enemy_city_capture_leaves_general_weak -
+        # symmetric corridor branches often tie exactly; tile_index keeps the committed execution order deterministic
+        # without changing gather-plan membership or economic priority.
+        baseLeafValueFunc = BotGatherOps.get_tree_move_default_value_func(bot)
+
+        def gatherKillLeafValueFunc(currentTile: Tile, currentPriorityObject: typing.Tuple | None):
+            basePriorityObject = currentPriorityObject[:-1] if currentPriorityObject is not None else None
+            basePriority = baseLeafValueFunc(currentTile, basePriorityObject)
+            if basePriority is None:
+                return None
+            return (*basePriority, -currentTile.tile_index)
+
+        move = BotGatherOps.get_tree_move_default(bot, gatherNodes, valueFunc=gatherKillLeafValueFunc)
+        if move is None or not BotPathingUtils.is_move_safe_valid(bot, move):
+            return None, None, 0.0
+
+        bot.committed_gather_kill_target = killTarget
+        bot.committed_gather_kill_player = enPlayer
+        newArrival = bot._map.turn + plan.length
+        bot.committed_gather_kill_arrival_turn = (
+            min(bot.committed_gather_kill_arrival_turn, newArrival) if isCommitted else newArrival)
+        bot.viewInfo.add_targeted_tile(killTarget, TargetStyle.RED, radiusReduction=0)
+        bot.viewInfo.add_info_line(f'QK GATHER KILL p{enPlayer} {plan.gathered_army}v>{enDef}d {plan.length}t')
+        logbook.info(
+            f'QK GATHER KILL p{enPlayer} target={killTarget} gathered={plan.gathered_army} '
+            f'enDef={enDef} attackTurns={attackTurns} planTurns={plan.length} extraSearchTurns={extraSearchTurns} move={move}')
+        bot.gatherNodes = gatherNodes
+        return move, None, 1.0
+
+    @staticmethod
     def check_for_king_kills_and_races(bot: EklipZBot, threat: ThreatObj | None, force: bool = False) -> typing.Tuple[Move | None, Path | None, float]:
         kingKillPath = None
         kingKillChance = 0.0
@@ -193,6 +534,24 @@ class BotCombatOps:
         threatIsGeneralKill = threat is not None and threat.threatType == ThreatType.Kill and threat.path.tail.tile.isGeneral
 
         ffaUnattackablePlayers = BotStateQueries.get_ffa_unattackable_players(bot)
+
+        # Tests/test_WinConditionAnalyzer.py::WinConditionAnalyzerTests.test_should_launch_max_army_kill_when_enemy_city_capture_leaves_general_weak -
+        # commitment is only valid while the target lives and the promised arrival is still in the future.
+        committedPlayer = bot.committed_gather_kill_player
+        if committedPlayer >= 0:
+            clearCommittedGatherKill = bot.committed_gather_kill_arrival_turn <= bot._map.turn
+            if committedPlayer < len(bot._map.players):
+                committedPlayerObj = bot._map.players[committedPlayer]
+                clearCommittedGatherKill = (
+                    clearCommittedGatherKill
+                    or committedPlayerObj.dead
+                    or bot._map.is_player_on_team_with(bot.general.player, committedPlayer))
+            else:
+                clearCommittedGatherKill = True
+            if clearCommittedGatherKill:
+                bot.committed_gather_kill_target = None
+                bot.committed_gather_kill_player = -1
+                bot.committed_gather_kill_arrival_turn = -1
 
         enemyGeneral: Tile
         for enemyGeneral in bot.largeTilesNearEnemyKings.keys():
@@ -721,6 +1080,19 @@ class BotCombatOps:
                         bot.info(f"A* Killpath! {enemyGeneral.toString()},  {bestPath.toString()}")
                         move = Move(bestPath.start.tile, bestPath.start.next.tile)
                         return move, path, killChance
+
+            # Tests/test_WinConditionAnalyzer.py::WinConditionAnalyzerTests.test_should_launch_max_army_kill_when_enemy_city_capture_leaves_general_weak -
+            # only spend the expensive max-army gather evaluation after every direct single-stack kill search failed.
+            gatherKillMove, _, gatherKillChance = BotCombatOps._check_for_guaranteed_gather_kill(
+                bot,
+                enPlayer,
+                enemyGeneral,
+                altEnGenPositions,
+                threat,
+                threatIsGeneralKill,
+                curExtraTurn)
+            if gatherKillMove is not None:
+                return gatherKillMove, None, gatherKillChance
 
         return None, kingKillPath, kingKillChance
 

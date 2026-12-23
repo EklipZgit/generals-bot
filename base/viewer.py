@@ -731,6 +731,9 @@ class GeneralsViewer(object):
 
             self.draw_offense_analysis()
 
+            for tile, color, width in self._viewInfo.tile_boxes:
+                self.draw_square(tile, width, color[0], color[1], color[2], 255, self.square_inner_2)
+
             if self._viewInfo.targetingArmy is not None:
                 self.draw_square(self._viewInfo.targetingArmy.tile, 2, 25, 25, 25, 200, self.square_inner_3)
 

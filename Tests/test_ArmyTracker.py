@@ -4250,12 +4250,26 @@ a1   b1   b1   bG1
             f'hypothesis value inflation beyond the real emergent army: {snapshots[-8:]}')
 
     def test_should_not_route_fog_army_through_newly_visible_non_one(self) -> None:
-        self._assert_fog_source_respects_general_reserve(fogCityBudget=None)
+        playerMap, bot = self._assert_fog_source_respects_general_reserve(fogCityBudget=None)
+        enemyPlayer = playerMap.GetTile(11, 2).player
+        for x, y in ((10, 2), (9, 2), (10, 1), (10, 0), (9, 0), (11, 0), (9, 3)):
+            with self.subTest(spent=(x, y)):
+                fogTile = playerMap.GetTile(x, y)
+                self.assertFalse(fogTile.visible)
+                self.assertEqual(enemyPlayer, fogTile.player)
+                self.assertEqual(1, fogTile.army)
+        for x, y in ((14, 6), (15, 6), (14, 7), (15, 7)):
+            with self.subTest(unspent=(x, y)):
+                fogTile = playerMap.GetTile(x, y)
+                self.assertFalse(fogTile.visible)
+                self.assertEqual(enemyPlayer, fogTile.player)
+                self.assertGreater(fogTile.army, 1)
+        self.assertIn('Fog source fallback: nearby land to 1s', bot.viewInfo.infoLines)
 
     def test_should_drain_general_when_fog_city_budget_cannot_cover_it(self) -> None:
         self._assert_fog_source_respects_general_reserve(fogCityBudget=10)
 
-    def _assert_fog_source_respects_general_reserve(self, fogCityBudget: int | None) -> None:
+    def _assert_fog_source_respects_general_reserve(self, fogCityBudget: int | None) -> tuple[MapBase, EklipZBot]:
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
         mapFile = 'GameContinuationEntries/should_not_route_fog_army_through_newly_visible_non_one___pN2DJQgkH---1--288.txtmap'
         trueMapFile = 'GameContinuationEntries/should_not_route_fog_army_through_newly_visible_non_one___pN2DJQgkH---1--288.truemap.txtmap'
@@ -4279,6 +4293,17 @@ a1   b1   b1   bG1
         initialGeneralArmy = playerMap.GetTile(13, 1).army
         self.assertEqual(22, initialGeneralArmy)
 
+        rightSideSpentCandidates = set()
+        enemyCityIndicesBefore = set()
+        if fogCityBudget is None:
+            rightSideSpentCandidates = {
+                t for t in playerMap.get_all_tiles()
+                if t.isTempFogPrediction and not t.visible and t.player == enemyGeneral.player
+                and not t.isCity and not t.isGeneral and t.x > 11 and t.army == 1}
+            enemyCityIndicesBefore = {
+                t.tile_index for t in playerMap.get_all_tiles()
+                if t.player == enemyGeneral.player and t.isCity}
+
         self.begin_capturing_logging()
         simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=1)
         self.assertNoFriendliesKilled(map, general)
@@ -4300,6 +4325,89 @@ a1   b1   b1   bG1
         if fogCityBudget is None:
             self.assertGreaterEqual(remainingCityArmy, initialGeneralArmy)
             self.assertGreater(fogGeneral.army, 1)
+            self.assertGreater(playerMap.GetTile(15, 1).army, 1)
+            self.assertIn('Fog city/gen source veto: 12,2 has 3', bot.viewInfo.infoLines)
+            self.assertTrue(any(
+                t.army > 1 and not t.visible and t.player == enemyGeneral.player
+                and not t.isCity and not t.isGeneral
+                for t in rightSideSpentCandidates),
+                'no predicted fog 1 right of the emergence absorbed the spent excess')
+            enemyCityIndicesAfter = {
+                t.tile_index for t in playerMap.get_all_tiles()
+                if t.player == enemyGeneral.player and t.isCity}
+            self.assertEqual(enemyCityIndicesBefore, enemyCityIndicesAfter)
         else:
             self.assertLess(remainingCityArmy, initialGeneralArmy)
             self.assertEqual(1, fogGeneral.army)  # no movable army remains
+        return playerMap, bot
+
+    def test_should_initialize_expected_paths_when_army_emerges_from_fog(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_initialize_expected_paths_when_army_emerges_from_fog___Nlre3Gi9F---0--70.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_initialize_expected_paths_when_army_emerges_from_fog___Nlre3Gi9F---0--70.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 70, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=70)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 1 turns after turn 70
+        # simHost.queue_player_moves_str(general.player, '5,11->5,10')  # replay line for Human.exe
+        simHost.queue_player_moves_str(enemyGeneral.player, '10,8->10,9')  # replay moves: zzd_bot EK
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=1)
+        self.assertNoFriendliesKilled(map, general)
+
+        emergedTile = playerMap.GetTile(10, 9)
+        self.assertEqual(71, playerMap.turn)
+        self.assertTrue(emergedTile.visible)
+        self.assertEqual(enemyGeneral.player, emergedTile.player)
+        self.assertEqual(24, emergedTile.army)
+        self.assertIn(emergedTile, bot.armyTracker.armies)
+        emergedArmy = bot.armyTracker.armies[emergedTile]
+        self.assertEqual(70, emergedArmy.last_moved_turn,
+            'the visible +23 emergence is the enemy move 10,8->10,9 and must not be treated as an ancient stationary stack')
+        self.assertEqual(71, emergedArmy.last_seen_turn)
+        self.assertGreater(len(emergedArmy.expectedPaths), 0,
+            'a newly visible movable enemy stack must immediately have expected paths for threat and interception evaluation')
+        for path in emergedArmy.expectedPaths:
+            self.assertIsNotNone(path)
+            self.assertGreater(path.length, 0)
+            self.assertEqual(emergedTile, path.start.tile)
+
+    def test_should_drop_fog_armies_when_enemy_fog_pool_exhausted(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_drop_fog_armies_when_enemy_fog_pool_exhausted___11FBS2Cq_---0--223.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_drop_fog_armies_when_enemy_fog_pool_exhausted___11FBS2Cq_---0--223.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 223, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=223)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 3 turns after turn 223
+        # simHost.queue_player_moves_str(general.player, '8,8->8,7  1,6->1,5  11,5->11,4')  # replay line for Human.exe
+        simHost.queue_player_moves_str(enemyGeneral.player, '1,1->1,0')  # replay moves: sto_qwq_orz
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=1)
+        self.assertNoFriendliesKilled(map, general)
+
+        self.assertEqual(224, playerMap.turn)
+        remainingFogArmies = [
+            army for army in bot.armyTracker.armies.values()
+            if not army.scrapped
+            and army.player == enemyGeneral.player
+            and not army.tile.visible
+            and not army.tile.isCity
+            and not army.tile.isGeneral
+        ]
+        self.assertEqual([], remainingFogArmies)
+        for x, y in ((1, 2), (2, 0), (1, 3), (0, 4)):
+            with self.subTest(tile=(x, y)):
+                self.assertLessEqual(playerMap.GetTile(x, y).army, 2)

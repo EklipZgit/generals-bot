@@ -322,9 +322,10 @@ class CityAnalyzerTests(TestBase):
         contested = map.GetTile(11, 10)
         score = analyzer.city_scores[contested]
         self.assertGreater(score.loop_exploitability, 100, 'the 11,10 loop is horrific (gen pair alone: 4*16 - 9 = 55, x3 weighted)')
-        self.assertGreater(score.loop_exploitability_factor, 4.0, 'exploitability 165 -> factor 197/32 ~= 6.16')
-        self.assertGreater(score.distance_from_player_general, 30, 'true dist 9 inflated ~6x')
-        self.assertGreater(score.general_distances_ratio, 2.0, 'ratio must read as much closer to enemy than to us')
+        self.assertGreater(score.loop_exploitability_factor, 3.0, 'exploitability 165 -> factor 229/64 ~= 3.58')
+        self.assertEqual(9, score.distance_from_player_general, 'distance scoring keeps the true general distance')
+        self.assertLess(score.raw_general_distances_ratio, 1.0, 'the raw ratio uses only true distances')
+        self.assertGreater(score.general_distances_ratio, 2.0, 'loop-inflated ratio must read as much closer to enemy than to us')
 
     def test_loop_exploitability__cache_reuse_and_invalidation(self):
         # loop analysis is expensive-ish (~1ms/city); it must only recompute when map pathability

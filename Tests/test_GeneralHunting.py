@@ -3,6 +3,7 @@ import time
 import typing
 
 from Algorithms import WatchmanRouteUtils
+from BotModules.BotTargeting import BotTargeting
 from Path import Path
 from Sim.GameSimulator import GameSimulatorHost
 from TestBase import TestBase
@@ -330,7 +331,7 @@ class GeneralPredictionTests(TestBase):
 
         # chance = bot.get_kill_race_chance(path, enGenProbabilityCutoff=0.0, turnsToDeath=10, cutoffKillArmy=6, againstPlayer=enemyGeneral.player)
 
-        toReveal = bot.get_target_player_possible_general_location_tiles_sorted(elimNearbyRange=0, player=enemyGeneral.player, cutoffEmergenceRatio=0.0, includeCities=False)
+        toReveal = BotTargeting.get_target_player_possible_general_location_tiles_sorted(bot, elimNearbyRange=0, player=enemyGeneral.player, cutoffEmergenceRatio=0.0, includeCities=False)
         revealedCount, maxKillTurns, minKillTurns, avgKillTurns, rawKillDistByTileMatrix, bestRevealedPath = WatchmanRouteUtils.get_revealed_count_and_max_kill_turns_and_positive_path(playerMap, path, toReveal, cutoffKillArmy=9)
         self.assertEqual(10, maxKillTurns, 'having to doubleback from the left means it takes 10t to reach bottom. Not 8...')
 
@@ -468,3 +469,99 @@ class GeneralPredictionTests(TestBase):
             (19, 19),
             appliedMoves[0][0],
             'the first move must launch the hunting spearhead at (19,19) into the fog sweep')
+
+    def test_should_quick_kill_wrp_hunt_after_enemy_takes_city(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        # pin the shuffled adjacency order: WRP/distmap tie-breaks follow
+        # tile.adjacents order, randomized at map load unless seeded.
+        previousRandomState = random.getstate()
+        self.addCleanup(random.setstate, previousRandomState)
+        random.seed(0)
+        mapFile = 'GameContinuationEntries/should_quick_kill_wrp_hunt_after_enemy_takes_city___dXSTI1De9---1--184.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_quick_kill_wrp_hunt_after_enemy_takes_city___dXSTI1De9---1--184.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 184, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=184)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 184
+        simHost.queue_player_moves_str(enemyGeneral.player, '16,16->14,16->14,18->12,18  8,16->12,16  11,17->12,17  9,18->12,18->12,14  none  11,13->12,13  10,14->12,14->12,13  13,16->14,16  15,16->14,16')  # replay moves: EklipZ
+        # simHost.queue_player_moves_str(general.player, '15,10->14,10->14,11->12,11->12,14->14,14->14,16->14,15  7,6->8,6  14,15->14,14->12,14  11,10->11,9  10,10->10,9  11,9->11,8  12,9->12,8  11,8->11,6->14,6')  # replay line for Human.exe
+        # proof
+        # simHost.queue_player_moves_str(general.player, '15,10->14,10->14,18->11,18->11,17->6,17')
+        bot = self.get_debug_render_bot(simHost, general.player)
+        # the exact live t182 hysteresis memory: t184 must break it because EklipZ's city
+        # capture collapsed fog defense 53 -> 7 even though our stack only grew 58 -> 61.
+        bot.stealth_hunt_last_evaluation_turn = 182
+        bot.stealth_hunt_last_evaluated_army = 58
+        bot.stealth_hunt_last_evaluated_enemy_defense = 53
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        # the 15-step WRP route off the b61 at (15,10): straight down the x=14 column,
+        # then into the bottom-right candidate pocket where EklipZ's general sits.
+        simHost.set_move_assertions([
+            ((15, 10), (14, 10)),
+            (14, 11),
+            (14, 12),
+            (14, 13),
+            (14, 14),
+            (14, 15),
+            (14, 16),
+            (13, 16),
+            (12, 16),
+            (12, 17),
+            (12, 18),
+        ])
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=11)
+        self.assertNoFriendliesKilled(map, general)
+
+        self.assertOwned(general.player, enemyGeneral)
+        self.assertEqual(general.player, winner)
+
+    def test_should_not_wrp_dive_after_enemy_takes_city_when_stack_only_30(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        # pin the shuffled adjacency order: WRP/distmap tie-breaks follow
+        # tile.adjacents order, randomized at map load unless seeded.
+        previousRandomState = random.getstate()
+        self.addCleanup(random.setstate, previousRandomState)
+        random.seed(0)
+        mapFile = 'GameContinuationEntries/should_quick_kill_wrp_hunt_after_enemy_takes_city___dXSTI1De9---1--184.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_quick_kill_wrp_hunt_after_enemy_takes_city___dXSTI1De9---1--184.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 184, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=184)
+
+        # Swap the 61-army launch stack at (15,10) down to 30 army on both true and vision maps:
+        # with only 30 army, WRP cannot safely clear most of the 7 candidates, so the bot must NOT
+        # commit a WCA/WRP dive and should instead play normal gather/expansion into 14,11->12,11->12,13.
+        armyDelta = map.GetTile(15, 10).army - 30
+        map.GetTile(15, 10).army = 30
+        rawMap.GetTile(15, 10).army = 30
+        map.players[general.player].standingArmy -= armyDelta
+        map.players[general.player].score -= armyDelta
+        rawMap.players[general.player].standingArmy -= armyDelta
+        rawMap.players[general.player].score -= armyDelta
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        simHost.queue_player_moves_str(enemyGeneral.player, '16,16->14,16->14,18->12,18  8,16->12,16  11,17->12,17  9,18->12,18->12,14  none  11,13->12,13  10,14->12,14->12,13  13,16->14,16  15,16->14,16')  # replay moves: EklipZ
+        bot = self.get_debug_render_bot(simHost, general.player)
+        bot.stealth_hunt_last_evaluation_turn = 182
+        bot.stealth_hunt_last_evaluated_army = 30
+        bot.stealth_hunt_last_evaluated_enemy_defense = 53
+
+        def assert_no_wca_dive():
+            self.assertIsNone(
+                bot.stealth_all_in,
+                f'turn {map.turn}: must not commit a WCA/WRP dive with only a 30-army launch stack')
+
+        simHost.run_between_turns(assert_no_wca_dive)
+        self.begin_capturing_logging()
+        # no per-turn move assertions here: the correct non-dive moves (15,10->14,10->14,11->12,11)
+        # are not what expansion currently picks, and fixing that move choice is a separate
+        # problem - this test only pins that the bot does NOT commit a WCA/WRP dive with 30 army.
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=4)
+        self.assertNoFriendliesKilled(map, general)
+        assert_no_wca_dive()

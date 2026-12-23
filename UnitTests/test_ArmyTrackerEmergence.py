@@ -2,9 +2,11 @@ from unittest.mock import patch
 
 from Army import Army
 from ArmyTracker import ArmyTracker
+from BoardAnalyzer import BoardAnalyzer
+from Strategy.OpponentTracker import OpponentTracker
 from TestBase import TestBase
 from base.client.map import MapBase
-from base.client.tile import Tile
+from base.client.tile import Tile, TILE_OBSTACLE
 
 
 class ArmyTrackerEmergenceDepthTests(TestBase):
@@ -41,6 +43,85 @@ gTiles=1
 """
         map, _ = self.load_map_and_general_from_string(rawMap, turn=200, player_index=0)
         return map, ArmyTracker(map)
+
+    def test_fog_source_only_infers_hidden_city_when_mobile_pool_is_short(self) -> None:
+        """An adjacent hidden obstacle can explain a reveal only if city army is needed."""
+        rawMap = """|   |   |   |   |   |   |
+aG1 a1  O   b10 b3  bG1
+a1  a1  a1  b1  b1  b1
+|   |   |   |   |   |   |
+aTiles=5
+bTiles=6
+"""
+        for mobileFogArmy, expectedCity in ((9, False), (8, True)):
+            with self.subTest(mobileFogArmy=mobileFogArmy):
+                map, general = self.load_map_and_general_from_string(rawMap, turn=201, player_index=0)
+                enemy = map.players[map.At(5, 0).player]
+                enemy.cityCount = 2
+                opponentTracker = OpponentTracker(map)
+                opponentTracker.get_current_cycle_stats_by_player(enemy.index).approximate_fog_army_available_total = mobileFogArmy
+                tracker = ArmyTracker(map, opponentTracker=opponentTracker)
+                analysis = BoardAnalyzer(map, general)
+                enemyGen = enemy.general if enemy.general is not None else map.At(5, 0)
+                analysis.rebuild_intergeneral_analysis(enemyGen, possibleSpawns=None)
+                tracker._boardAnalysis = analysis
+                city = map.At(2, 0)
+                emerged = map.At(3, 0)
+                contradicted = map.At(4, 0)
+                # 'O' loads as an observatory (mountain); the fallback under test needs a
+                # genuine undiscovered obstacle, so put the cell into that state directly.
+                city.tile = TILE_OBSTACLE
+                city.isMountain = False
+                city.isObservatory = False
+                city.discovered = False
+                city._recalc_derived()
+                for neighbor in emerged.movable:
+                    neighbor.visible = neighbor != city
+                self.assertTrue(city.isUndiscoveredObstacle)
+
+                tracker._place_unresolved_fog_source(enemy.index, emerged, 9, contradicted, contradicted)
+
+                self.assertEqual(expectedCity, city.isCity)
+                if expectedCity:
+                    self.assertEqual(enemy.index, city.player)
+
+    def test_fog_land_flood_only_crosses_newly_visible_trail(self) -> None:
+        """Spent-fog flood crosses hidden own land but only fresh trail-1 visible tiles."""
+        # The mountain keeps the far-side 1 out of the emergence's connected flood:
+        # any own hidden land adjacent to the reveal is connected by definition, so a
+        # recipient must sit behind impassable ground to stay a valid swap target.
+        rawMap = """|   |   |   |   |   |   |
+b5  b2  b10 M   b1  aG1
+|   |   |   |   |   |   |
+aTiles=1
+bTiles=4
+"""
+        for turn, corridorArmy, gainedSight, canCross in (
+            (205, 2, True, True), (206, 2, True, False), (205, 3, True, False),
+            (205, 1, False, False), (206, 1, True, True),
+        ):
+            with self.subTest(turn=turn, corridorArmy=corridorArmy, gainedSight=gainedSight):
+                map, _ = self.load_map_and_general_from_string(rawMap, turn=turn, player_index=0)
+                tracker = ArmyTracker(map)
+                donor, corridor, emerged, recipient = (map.At(x, 0) for x in (0, 1, 2, 4))
+                # donor is speculative hidden fog land; recipient is a formerly-seen
+                # fogged ordinary 1 on the far side of the emergence.
+                donor.isTempFogPrediction = True
+                donor.discovered = False
+                donor.visible = False
+                recipient.visible = False
+                corridor.visible = True
+                emerged.visible = True
+                corridor.army = corridorArmy
+                corridor.delta.gainedSight = gainedSight
+                tracker._unresolved_fog_land_directions[emerged] = corridor
+                initial = sorted((donor.army, recipient.army))
+
+                tracker._redistribute_unresolved_fog_land(emerged.player)
+
+                self.assertEqual(1 if canCross else 5, donor.army)
+                self.assertEqual(initial, sorted((donor.army, recipient.army)))
+                self.assertEqual(corridorArmy, corridor.army)
 
     def test_fog_source_rejects_newly_visible_non_one_corridor(self) -> None:
         """The only path to a known fog source needs a visible departure trail."""
@@ -409,3 +490,71 @@ gTiles=1
         self._fog_army(tracker, tiles[1], 5, 8, 198)
 
         self.assertEqual(14, tracker.get_recently_tracked_fog_army_amount(5))
+
+
+class ArmyTrackerFogPoolDepletionTests(TestBase):
+    """Fast unit coverage for retiring tracked fog armies when the enemy mobile fog pool is spent."""
+    __slots__ = ()
+
+    def test_large_emergence_with_depleted_pool_drops_all_fog_armies(self) -> None:
+        rawMap = """|  |  |  |  |  |
+aG1a1 b10b9 bG1
+a1 b7 b5 b20b1 
+|  |  |  |  |  |
+aTiles=3
+bTiles=7
+"""
+        map, _ = self.load_map_and_general_from_string(rawMap, turn=201, player_index=0)
+        enemy = map.players[map.At(4, 0).player]
+        for player in map.players:
+            player.tiles = [t for t in map.get_all_tiles() if t.player == player.index]
+            player.tileCount = len(player.tiles)
+            player.score = sum(t.army for t in player.tiles)
+
+        opponentTracker = OpponentTracker(map)
+        opponentTracker.get_current_cycle_stats_by_player(enemy.index).approximate_fog_army_available_total = 2
+        tracker = ArmyTracker(map, opponentTracker=opponentTracker)
+
+        firstFogTile = map.At(2, 0)
+        secondFogTile = map.At(3, 0)
+        independentFogTile = map.At(2, 1)
+        visibleTile = map.At(3, 1)
+        for tile in (firstFogTile, secondFogTile, independentFogTile):
+            tile.visible = False
+        visibleTile.visible = True
+
+        firstFogArmy = Army(firstFogTile)
+        firstFogArmy.player = enemy.index
+        firstFogArmy.value = 9
+        firstFogArmy.last_seen_turn = 196
+        secondFogArmy = Army(secondFogTile)
+        secondFogArmy.player = enemy.index
+        secondFogArmy.value = 8
+        secondFogArmy.last_seen_turn = 196
+        firstFogArmy.entangledArmies.append(secondFogArmy)
+        secondFogArmy.entangledArmies.append(firstFogArmy)
+        independentFogArmy = Army(independentFogTile)
+        independentFogArmy.player = enemy.index
+        independentFogArmy.value = 4
+        independentFogArmy.last_seen_turn = 196
+        visibleArmy = Army(visibleTile)
+        visibleArmy.player = enemy.index
+        visibleArmy.value = 19
+        visibleArmy.last_seen_turn = map.turn
+        tracker.armies[firstFogTile] = firstFogArmy
+        tracker.armies[secondFogTile] = secondFogArmy
+        tracker.armies[independentFogTile] = independentFogArmy
+        tracker.armies[visibleTile] = visibleArmy
+        tracker._fog_emergence_players_this_turn.add(enemy.index)
+
+        tracker.verify_player_tile_and_army_counts_valid()
+
+        self.assertNotIn(firstFogTile, tracker.armies)
+        self.assertNotIn(secondFogTile, tracker.armies)
+        self.assertNotIn(independentFogTile, tracker.armies)
+        self.assertEqual(1, firstFogTile.army)
+        self.assertEqual(1, secondFogTile.army)
+        self.assertEqual(1, independentFogTile.army)
+        self.assertIs(visibleArmy, tracker.armies[visibleTile])
+        self.assertFalse(visibleArmy.scrapped)
+        self.assertEqual(20, visibleTile.army)

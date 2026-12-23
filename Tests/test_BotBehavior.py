@@ -3885,6 +3885,356 @@ whoever has less extra troops will always get ahead
         self.assertOwned(general.player, map.At(19, 11))
 
 
+    def test_should_not_waffle_about_need_to_kill_tiles(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_waffle_about_need_to_kill_tiles___Nlre3Gi9F---0--67.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_waffle_about_need_to_kill_tiles___Nlre3Gi9F---0--67.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 67, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=67)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 67
+        # simHost.queue_player_moves_str(general.player, '11,11->11,12->11,10  5,11->5,10  12,11->12,10  14,12->14,13->14,12  9,11->7,11  14,12->13,12->13,11->12,11->12,10->10,10  14,12->13,12->13,11  14,12->13,12  10,10->10,7->7,7->7,8')  # replay line for Human.exe
+        simHost.queue_player_moves_str(enemyGeneral.player, '8,7->10,7->10,10->11,10->11,12->9,12->9,11->6,11  3,6->5,6->5,7->7,7->7,9->10,9->10,8')  # replay moves: zzd_bot EK
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        # proof: commit to the southern expansion path instead of reversing it.
+        # simHost.queue_player_moves_str(general.player, '11,11->11,13->12,13->12,14')
+        # proof: consolidate first, then attack the visible needToKill tile.
+        # simHost.queue_player_moves_str(general.player, '11,12->11,11  11,11->11,10')
+
+        expansionRoute: list[tuple[tuple[int, int], tuple[int, int]]] = [
+            ((11, 11), (11, 12)),
+            ((11, 12), (11, 13)),
+            ((11, 13), (12, 13)),
+            ((12, 13), (12, 14)),
+        ]
+        consolidateAttackRoute: list[tuple[tuple[int, int], tuple[int, int]]] = [
+            ((11, 12), (11, 11)),
+            ((11, 11), (11, 10)),
+        ]
+        acceptedRoutes = {
+            'expansion': expansionRoute,
+            'consolidate_attack': consolidateAttackRoute,
+        }
+        submittedMoves: list[tuple[tuple[int, int], tuple[int, int]]] = []
+        completedRouteNames: set[str] = set()
+        eliminatedRouteNames: set[str] = set()
+        lastAssertedTurn = -1
+
+        def assert_committed_route() -> None:
+            """Require the opening moves to commit to either correct line on the exact diverging turn."""
+            nonlocal lastAssertedTurn
+            if len(completedRouteNames) > 0 or simHost.sim.turn == lastAssertedTurn:
+                return
+            lastAssertedTurn = simHost.sim.turn
+            move = simHost.sim.moves[general.player]
+            if move is None:
+                raise AssertionError(
+                    f'turn {simHost.sim.turn}: expected a committed needToKill or expansion move, got none')
+            actualMove = ((move.source.x, move.source.y), (move.dest.x, move.dest.y))
+            submittedMoves.append(actualMove)
+            moveIndex = len(submittedMoves) - 1
+            for routeName, route in acceptedRoutes.items():
+                if routeName in completedRouteNames or routeName in eliminatedRouteNames:
+                    continue
+                if moveIndex >= len(route) or route[moveIndex] != actualMove:
+                    eliminatedRouteNames.add(routeName)
+                elif moveIndex == len(route) - 1:
+                    completedRouteNames.add(routeName)
+
+            hasViableRoute = len(completedRouteNames) > 0 or any(
+                routeName not in eliminatedRouteNames for routeName in acceptedRoutes)
+            if not hasViableRoute:
+                actualStr = f'{actualMove[0][0]},{actualMove[0][1]}->{actualMove[1][0]},{actualMove[1][1]}'
+                raise AssertionError(
+                    f'turn {simHost.sim.turn}: {actualStr} waffles; expected either '
+                    '11,11->11,13->12,13->12,14 or 11,12->11,11 then 11,11->11,10')
+
+        simHost.run_between_turns(assert_committed_route)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=4)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertTrue(completedRouteNames, 'the bot must complete one of the two correct opening lines')
+        if 'expansion' in completedRouteNames:
+            self.assertOwnedXY(12, 14, 'the committed expansion line should capture through 12,14')
+        if 'consolidate_attack' in completedRouteNames:
+            self.assertOwnedXY(11, 10, 'the consolidate-first line should capture the visible enemy tile')
+
+
 # BotBehavior baseline history
 # 101f, 70p, 16s
 # 75f 76p 22ig 26-11-12 scoped gather scoring flag-on rerun
+
+    def test_should_not_expand_backwards_when_army_is_kill_threat_to_inbound_enemy(self):
+        """The visible 39 at 6,4 pins the visible inbound enemy 31 at 4,4: attacking into
+        it is suicide (39 beats 31 in the mutual collision), and if the enemy instead
+        retreats out of position the corridor stack has a live dive on their general.
+        Neither branch may ever open with the replayed backwards 6,4->7,4 retreat, and in
+        both branches the correct first moves are small development moves (or the also-fine
+        6,4->5,4 corridor step) while the enemy burns their moves dealing with the threat."""
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_expand_backwards_when_army_is_kill_threat_to_inbound_enemy___11FBS2Cq_---0--137.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_expand_backwards_when_army_is_kill_threat_to_inbound_enemy___11FBS2Cq_---0--137.truemap.txtmap'
+
+        # replay moves for the 25 turns after turn 137
+        # simHost.queue_player_moves_str(general.player, '6,4->7,4  13,7->14,7  7,4->3,4->4,4->4,5  5,3->4,3  9,10->9,8  9,10->9,9  9,8->8,8  14,7->13,7  8,8->6,8->6,9  8,2->7,2  none  6,9->6,10->4,10  13,10->13,9  4,10->3,10  11,7->10,7')  # replay line for Human.exe
+        # replay enemy line, for reference only - the live enemy walked the corridor unopposed because the bot retreated:
+        # simHost.queue_player_moves_str(enemyGeneral.player, 'none  4,4->6,4  none  none  none  4,6->4,5  none  4,5->4,4  none  none  1,1->1,3->3,3  none  6,1->7,1  6,0->7,0  5,10->6,10  4,9->5,9  2,11->2,12  0,11->0,12  1,11->1,10  none  2,10->1,10')  # replay moves: sto_qwq_orz
+
+        for enPathName, enPath, frProof, moveAssertions, turns in [
+            # The enemy visibly flees down column 4. The correct response is to keep
+            # developing for two turns while they commit, then dive their general up the
+            # corridor once they are visibly out of position to intercept: the dive column
+            # is untouched, and their 31 is turns away from defending 1,1.
+            ('enemy_retreats_we_dive_after_two_delays',
+             '4,4->4,7',
+             '13,7->14,7  none  6,4->5,4->5,3->4,3->3,3->2,3->2,2->1,2->1,1',
+             [
+                 # turn 137: identical in both branches (no enemy info has diverged yet).
+                 # 13,7->14,7 is the best development; 6,4->5,4 is also fine.
+                 ([(13, 7), (6, 4)], [(14, 7), (5, 4)]),
+                 None,  # turn 138: second delay move, exact development target unpinned
+                 # turn 139: the enemy is visibly at 4,6, two moves from the corridor -
+                 # the dive starts now (or started one turn early on the aggressive read).
+                 ([(6, 4), (5, 4)], [(5, 4), (5, 3)]),
+                 (5, 3),
+                 (4, 3),
+                 (3, 3),
+                 (2, 3),
+                 (2, 2),
+                 (1, 2),
+                 (1, 1),
+             ],
+             10),
+            # The enemy walks straight into the corridor wall: 4,4->5,4 merges their 2,
+            # then 5,4->6,4 suicides the whole invasion force into the 39. The correct
+            # response is to let them burn those moves - develop elsewhere with the small
+            # stacks, then capture the now-undefended enemy tiles with the ~8 left over.
+            ('enemy_suicides_into_corridor_wall',
+             '4,4->6,4',
+             '13,7->14,7  none  none  none  6,4->5,4->4,4',
+             [
+                 ([(13, 7), (6, 4)], [(14, 7), (5, 4)]),
+                 None,  # turn 138: the enemy suicide lands this turn; we keep developing
+                 # turn 139+: never a backwards move with the corridor remnant. Exact
+                 # development line unpinned until the flow-expansion hole is fixed.
+                 None,
+                 None,
+                 None,
+             ],
+             8),
+        ]:
+            with self.subTest(enPath=enPathName):
+                map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 137, fill_out_tiles=True)
+                rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=137)
+
+                self.enable_search_time_limits_and_disable_debug_asserts()
+                enemyPlayer = enemyGeneral.player
+                simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+                simHost.queue_player_moves_str(enemyPlayer, enPath)
+                # proof, but these are the moves we should be asserting get played roughly.
+                # simHost.queue_player_moves_str(general.player, frProof)
+                bot = self.get_debug_render_bot(simHost, general.player)
+                playerMap = simHost.get_player_map(general.player)
+
+                simHost.set_move_assertions(moveAssertions)
+
+                self.begin_capturing_logging()
+                winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=turns)
+                self.assertNoFriendliesKilled(map, general)
+
+                # neither 5,4 nor 6,4 may end up enemy-owned in either branch: the corridor
+                # stack is the wall the enemy threat cannot profitably pass.
+                self.assertNotEqual(enemyPlayer, playerMap.GetTile(6, 4).player, 'enemy walked through the corridor the 39 abandoned')
+                self.assertNotEqual(enemyPlayer, playerMap.GetTile(5, 4).player, 'enemy walked through the corridor the 39 abandoned')
+
+                if enPathName == 'enemy_retreats_we_dive_after_two_delays':
+                    self.assertEqual(general.player, winner, 'the dive on the out-of-position enemy general should win the game')
+                else:
+                    self.assertIsNone(winner)
+                    self.assertOwnedXY(5, 4, 'corridor remnant should own 5,4 after crushing the enemy suicide')
+                    self.assertOwnedXY(4, 4, 'corridor remnant should push into undefended enemy tiles after crushing the suicide')
+                    self.assertTileDifferentialGreaterThan(0, simHost, 'should crush the enemy suicide and expand westward into a tile lead')
+
+    def test_should_keep_capping_enemy_tiles(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        # This proof asserts exact moves, so make the map adjacency order deterministic;
+        # otherwise equal-valued capture routes can exchange positions in the flow output.
+        self.addCleanup(random.setstate, random.getstate())
+        random.seed(0)
+        self.addCleanup(setattr, MapBase, 'DO_NOT_RANDOMIZE', MapBase.DO_NOT_RANDOMIZE)
+        MapBase.DO_NOT_RANDOMIZE = True
+
+        mapFile = 'GameContinuationEntries/should_keep_capping_enemy_tiles___Nlre3Gi9F---0--87.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_keep_capping_enemy_tiles___Nlre3Gi9F---0--87.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 87, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=87)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # Counterfactual continuation of the turn-82 Nlre3Gi9F replay: the enemy still follows
+        # the replay line, shifted forward to the enemy 10 already being on 7,8 at turn 87.
+        simHost.queue_player_moves_str(enemyGeneral.player, '7,8->7,9->10,9->10,7  6,4->7,4  3,10->3,11  5,4->5,3  3,6->6,6->6,5  6,4->6,6  3,11->3,6')  # replay moves: zzd_bot EK
+        # proof: keep chaining the forward stack through the enemy tiles trailing their moving 10,
+        # then use the general stack to finish the contiguous enemy-tile capture line toward 9,12.
+        # simHost.queue_player_moves_str(general.player, '8,7->7,7->7,9->10,9  14,12->13,12->13,11->11,11->11,12->9,12')  # proof
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        simHost.set_move_assertions([
+            ((8, 7), (7, 7)),
+            (7, 8),
+            (7, 9),
+            (8, 9),
+            (9, 9),
+            (10, 9),
+            ((14, 12), (13, 12)),
+            (13, 11),
+            (12, 11),
+            (11, 11),
+            (11, 12),
+            (10, 12),
+            (9, 12),
+        ], player=general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=13)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertIsNone(winner)
+        self.assertOwnedXY(10, 9, 'the forward stack should keep capturing the contiguous enemy trail instead of expanding backwards')
+        self.assertOwnedXY(9, 12, 'the general stack should finish the contiguous enemy-tile capture line at 9,12')
+
+    def test_should_capture_en_tiles_and_or_all_in_enemy_gen_position(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_capture_en_tiles_and_or_all_in_enemy_gen_position___NlFVDBSXi---1--137.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_capture_en_tiles_and_or_all_in_enemy_gen_position___NlFVDBSXi---1--137.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 137, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=137)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 17 turns after turn 137
+        # simHost.queue_player_moves_str(enemyGeneral.player, '4,7->8,7->8,8->9,8->9,9->11,9->11,10  6,5->7,5  3,10->3,11  4,3->5,3  5,6->6,6  0,10->0,7')  # replay moves: zzd_bot EK
+        simHost.queue_player_moves_str(enemyGeneral.player, '4,7->4,9->14,9->14,7->16,7')  # replay moves: zzd_bot EK
+        # simHost.queue_player_moves_str(general.player, '7,5->8,5->8,7  none  7,9->7,8  12,5->12,4  8,9->9,9  7,8->7,7  12,4->12,2  15,9->16,9  10,11->9,11  15,10->16,10  12,2->12,1  11,14->10,14  6,9->5,9->5,10')  # replay line for Human.exe
+        # proof
+        # simHost.queue_player_moves_str(general.player, '7,5->3,5->3,4->2,4->2,3')  # replay line for Human.exe
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        simHost.set_move_assertions([
+            ((7, 5), (6, 5)),
+        ], player=general.player)
+
+        def assert_pre_turn_150_moves_capture():
+            if simHost.sim.turn >= 150:
+                return
+            move = simHost.sim.moves[general.player]
+            self.assertIsNotNone(move, f'turn {simHost.sim.turn}: bot should keep capturing before turn 150')
+            destTile = map.GetTile(move.dest.x, move.dest.y)
+            sourceTile = map.GetTile(move.source.x, move.source.y)
+            self.assertNotEqual(
+                general.player,
+                destTile.player,
+                f'turn {simHost.sim.turn}: {move.source.x},{move.source.y}->{move.dest.x},{move.dest.y} moves onto friendly tile instead of capturing')
+            self.assertGreater(
+                move.army_moved,
+                destTile.army,
+                f'turn {simHost.sim.turn}: {sourceTile} sends {move.army_moved} into {destTile}')
+
+        simHost.run_between_turns(assert_pre_turn_150_moves_capture)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=17)
+        self.assertNoFriendliesKilled(map, general)
+
+        self.assertTileDifferentialGreaterThan(5, simHost, 'its not fucking rocket science')
+
+    def test_should_not_spend_blocking_stack_expanding_toward_ambiguous_enemy_army(self):
+        """
+        Turn 386 of live 1v1 q8pwCTn96. The enemy's 85-army stack sits on 8,4 deep in
+        enemy land with two reasonable intentions:
+          A) capture-threat: 8,4->8,5->13,5->13,9->12,9->12,16->7,16 - sweeps up our
+             econ tiles while keeping a kill threat on our general at 7,16.
+          B) beeline: 8,4->8,10->7,10->7,16 - straight down our side into the general.
+        On t386 the bot had a block on 8,11 ('blocking defensive 8,11 from moving to
+        7,11|8,12|9,11|8,10') yet still expanded 8,11->8,10 toward the incoming army.
+        While the intention is ambiguous the bot should spend other expansion moves
+        and hold the blocking stack; once the enemy reveals its line it should answer
+        accordingly (counter-capture toward the enemy general on the capture line,
+        consolidate/defend on the beeline).
+        """
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_spend_blocking_stack_expanding_toward_ambiguous_enemy_army___q8pwCTn96---1--386.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_spend_blocking_stack_expanding_toward_ambiguous_enemy_army___q8pwCTn96---1--386.truemap.txtmap'
+
+        for enPathName, enPath in [
+            ('beeline_to_general', '8,4->8,10->7,10->7,16'),
+            ('capture_chain_then_general', '8,4->8,5->13,5->13,9->12,9->12,16->7,16'),
+            # replay moves for reference (zzd_bot EK):
+            # '8,4->8,11->7,11->7,12->5,12->5,13->4,13->4,12  4,13->4,12->7,12  16,7->15,7->15,5  16,6->16,5->15,5->15,4  16,11->16,12  3,5->3,6  15,4->15,3->12,3'
+        ]:
+            with self.subTest(enPath=enPathName):
+                map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 386, fill_out_tiles=True)
+
+                rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=386)
+
+                self.enable_search_time_limits_and_disable_debug_asserts()
+                simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+                simHost.queue_player_moves_str(enemyGeneral.player, enPath)
+                # proof, but these are the moves we should be asserting get played roughly.
+                # simHost.queue_player_moves_str(general.player, '8,11->8,8  11,4->10,4  5,12->6,12  10,17->10,16  5,13->4,13  10,16->9,16  4,13->4,12  9,16->7,16  4,12->4,10  13,7->14,7  13,6->12,6  7,16->7,15  12,6->12,7  17,15->14,15  5,15->7,15->7,12  14,15->14,16->12,16  13,17->12,17')
+
+                bot = self.get_debug_render_bot(simHost, general.player)
+                playerMap = simHost.get_player_map(general.player)
+
+                self.begin_capturing_logging()
+                winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=15)
+                self.assertNoFriendliesKilled(map, general)
+
+                moves = [turnMoves[general.player] for turnMoves in simHost.sim.moves_history]
+
+                def is_block_tile(tile) -> bool:
+                    return tile is not None and tile.x == 8 and tile.y == 11
+
+                def is_north_push_dest(tile) -> bool:
+                    return tile is not None and tile.x == 8 and tile.y == 10
+
+                # On the first decision the enemy has not even moved off 8,4 yet -
+                # its intention is completely ambiguous, so there is no good reason
+                # to spend the blocking stack; it should play other expansion moves.
+                if moves:
+                    move = moves[0]
+                    if move is not None:
+                        self.assertFalse(
+                            is_block_tile(move.source),
+                            f't386 ({enPathName}): moved blocking stack {move} while enemy intention still ambiguous')
+
+                if enPathName == 'beeline_to_general':
+                    # The enemy is coming straight down the 8-column then west onto
+                    # column 7 into our general; advancing the blocking stack to
+                    # 8,10 or 7,11 walks it into the oncoming army's path where it
+                    # gets recaptured/intercepted for nothing.
+                    corridorDests = {(8, 10), (7, 11)}
+                    for i, move in enumerate(moves):
+                        if move is not None and move.dest is not None:
+                            self.assertFalse(
+                                is_block_tile(move.source) and (move.dest.x, move.dest.y) in corridorDests,
+                                f't{386 + i} ({enPathName}): expanded blocking stack {move} into beelining enemy army')
+                else:
+                    # Once the 8,5->9,5 capture reveals the enemy veered onto the
+                    # capture-chain line, column 8 north of the stack is safe to
+                    # counter-capture toward the enemy general - the push should come.
+                    pushedNorth = any(
+                        move is not None and is_block_tile(move.source) and is_north_push_dest(move.dest)
+                        for move in moves[1:10])
+                    self.assertTrue(
+                        pushedNorth,
+                        f'{enPathName}: bot never counter-pushed the blocking stack north after the capture line revealed itself')

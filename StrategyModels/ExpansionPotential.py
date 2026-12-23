@@ -19,10 +19,18 @@ class ExpansionPotential(object):
             allOptions: typing.List[TilePlanInterface],
             cumulativeEconVal: float,
             turn: int,
+            enCityTilesCaptured: int = 0,
+            neutCityTilesCaptured: int = 0,
+            enemyCaptureValueEquivalents: int | None = None,
     ):
         self.turns_used: int = turnsUsed
         self.en_tiles_captured: int = enTilesCaptured
         self.neut_tiles_captured: int = neutTilesCaptured
+        # UnitTests/test_ExpandUtilsCaptureCounts.py::ExpandUtilsCaptureCountsTests.test_value_override_does_not_invent_enemy_tile_captures:
+        # city captures are included in en/neut tiles captured and broken out here for accurate reporting.
+        self.en_city_tiles_captured: int = enCityTilesCaptured
+        self.neut_city_tiles_captured: int = neutCityTilesCaptured
+        self.enemy_capture_value_equivalents: int = enTilesCaptured if enemyCaptureValueEquivalents is None else enemyCaptureValueEquivalents
         self.selected_option: TilePlanInterface = selectedOption
         self.all_paths: typing.List[TilePlanInterface] = allOptions
         self.plan_tiles: typing.Set[Tile] = set()

@@ -223,6 +223,42 @@ class GatherCaptureGroupKnapsackerLinearConstraintSolverTests(unittest.TestCase)
         # marginal nets 1.0 - 2*0.45 = 0.10 -> round(0.2) = 0, floored to 1
         self.assertEqual([1, 2], coefficients)
 
+    def test_freed_turn_objective__pricing_baselines_supply_shortest_alternative(self) -> None:
+        """Metadata-only rejected options still baseline survivors' coefficients."""
+        options = [
+            GenericTilePlanOption(item='long', length=3, tileSet={self._tile(1)}, econValue=3.0, army_source_key=42, army_spent=10.0),
+            GenericTilePlanOption(item='other-source', length=2, tileSet={self._tile(2)}, econValue=2.0, army_source_key=43, army_spent=10.0),
+        ]
+        metadata_only = [
+            GenericTilePlanOption(item='rejected-short', length=1, tileSet={self._tile(3)}, econValue=0.09, army_source_key=42, army_spent=10.0),
+        ]
+
+        without_baseline = _get_tile_plan_option_objective_values(options, value_multiple=100, freed_turn_price=0.45)
+        with_baseline = _get_tile_plan_option_objective_values(options, value_multiple=100, freed_turn_price=0.45, pricing_baselines=metadata_only)
+
+        # Without the rejected 1-turn same-source baseline 'long' pays no excess
+        # charge (300); with it 'long' pays 2 excess turns (3.0 - 0.9 = 2.1 -> 210).
+        self.assertEqual([300, 200], without_baseline)
+        self.assertEqual([210, 200], with_baseline)
+
+    def test_build_tile_plan_option_conflict_constraints__mutex_group_adds_exclusion(self) -> None:
+        """Options sharing a mutex_group are mutually exclusive even with disjoint tiles."""
+        options = [
+            GenericTilePlanOption(item='variant-a', length=2, tileSet={self._tile(1)}, econValue=5.0, mutex_group=7),
+            GenericTilePlanOption(item='variant-b', length=2, tileSet={self._tile(2)}, econValue=6.0, mutex_group=7),
+            GenericTilePlanOption(item='free', length=2, tileSet={self._tile(3)}, econValue=4.0),
+        ]
+
+        constraints = build_tile_plan_option_conflict_constraints(options)
+
+        self.assertIn([0, 1], constraints.mutually_exclusive_option_indices_by_tile)
+
+        result = solve_tile_plan_options_with_cp_sat(options, turn_budget=4, value_multiple=100)
+
+        # Budget 4 fits any pair, but the mutex forbids choosing both variants;
+        # the solver must pick variant-b + free (10.0) over variant-a + free (9.0).
+        self.assertEqual([1, 2], sorted(result.chosen_indices))
+
     def test_solve_tile_plan_options_with_cp_sat__finds_absolute_max_under_capacity_and_tile_conflicts(self) -> None:
         options = self._build_conflicting_options()
 

@@ -204,7 +204,7 @@ function Invoke-ReplayTrueMapDump {
         [Parameter(Mandatory = $true)]
         [int]$PlayerIndex,
 
-        [int]$MovesTurns = 25,
+        [int]$MovesTurns = 30,
 
         # ScanRecentGamesForFogDesyncs.ps1 fallback: dumps the sim state without
         # cross-checking the bot's visible tiles (needed when the client viewed
@@ -542,7 +542,7 @@ function Create-TestContinuingGameFrom {
 
         $DestFolderRoot = $(Join-Path (Get-ConfiguredRepoRoot) 'Tests'),
 
-        [int]$MovesTurns = 25
+        [int]$MovesTurns = 30
     )
 
     $TestName = $TestName.Replace(' ', '_')
@@ -701,6 +701,12 @@ function Create-TestContinuingGameFrom {
         $queueMoveLines = $queueMoveLines.TrimEnd("`n")
     }
 
+    $simTurns = 5
+    if ($PSBoundParameters.ContainsKey('MovesTurns') -and $MovesTurns -gt 0)
+    {
+        $simTurns = $MovesTurns
+    }
+
     $testFileContent += @"
 
     def test_$TestName(self):
@@ -718,7 +724,7 @@ $queueMoveLines
         playerMap = simHost.get_player_map(general.player)
 
         self.begin_capturing_logging()
-        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=5)
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=$simTurns)
         $baseAssert
 
         self.skipTest("TODO add asserts for $TestName")
@@ -742,8 +748,18 @@ function Create-UnitTestContinuingGameFrom {
 
         $DestFolderRoot = $(Join-Path (Get-ConfiguredRepoRoot) 'UnitTests'),
 
-        [int]$MovesTurns = 25
+        [int]$MovesTurns = 30
     )
 
-    Create-TestContinuingGameFrom -TestMapFile $TestMapFile -TestCategory $TestCategory -TestName $TestName -DestFolderRoot $DestFolderRoot -MovesTurns $MovesTurns
+    $forwardParams = @{
+        TestMapFile = $TestMapFile
+        TestCategory = $TestCategory
+        TestName = $TestName
+        DestFolderRoot = $DestFolderRoot
+    }
+    if ($PSBoundParameters.ContainsKey('MovesTurns'))
+    {
+        $forwardParams['MovesTurns'] = $MovesTurns
+    }
+    Create-TestContinuingGameFrom @forwardParams
 }

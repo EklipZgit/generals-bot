@@ -1,4 +1,5 @@
 import math
+import os
 import typing
 import unittest
 from dataclasses import dataclass, field
@@ -17,10 +18,14 @@ from BotModules.BotCityOps import BotCityOps
 from BotModules.BotCombatOps import BotCombatOps
 from BotModules.BotPathingUtils import BotPathingUtils
 from BotModules.BotStealthAllIn import BotStealthAllIn
+from BotModules.BotRendering import BotRendering
 from bot_ek0x45 import EklipZBot
 from DangerAnalyzer import ThreatType
 from Models.Move import Move
+from Sim.GameSimulator import GameSimulatorHost
+from Sim.TextMapLoader import TextMapLoader
 from base.client.map import Score
+from TestBase import TestBase
 
 
 @dataclass(slots=True, eq=False)
@@ -36,7 +41,10 @@ class _FakeTile:
     isCity: bool = False
     isPathable: bool = True
     isObstacle: bool = False
+    isMountain: bool = False
+    isNeutral: bool = False
     movable: typing.List['_FakeTile'] = field(default_factory=list)
+    adjacents: typing.List['_FakeTile'] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -50,6 +58,7 @@ class _FakePlayer:
     capturedBy: int | None = None
     has_kill: bool | None = None
     aggression_factor: int = 0
+    fighting_with_player: int = -1
     tiles: typing.List[_FakeTile] = field(default_factory=list)
 
 
@@ -99,6 +108,9 @@ class _FakeThreatObj:
 class _FakeGatherPlan:
     firstMove: object | None
     root_nodes: typing.List[object] = field(default_factory=list)
+    econValue: float = 0.0
+    length: int = 1
+    gather_target: object | None = None
 
     def get_first_move(self):
         return self.firstMove
@@ -732,8 +744,8 @@ class FfaEndgameTests(unittest.TestCase):
 
         return bot, plan, captured, fakeGather, sentinelMove
 
-    def test_turtle_get_move_is_owned_only_gather_to_general(self) -> None:
-        """TURTLE gathers only through player-owned tiles toward our general."""
+    def test_turtle_get_move_falls_back_to_owned_only_gather_to_general(self) -> None:
+        """Without safe city/2-expansion work, TURTLE gathers only through owned tiles."""
         bot, plan, captured, fakeGather, sentinelMove = self._turtleMoveBot()
         with patch.object(Gather, 'gather_approximate_turns_to_tiles', side_effect=fakeGather), \
                 patch.object(BotGatherOps, 'get_gather_tiebreak_matrix', return_value=None), \
@@ -753,17 +765,45 @@ class FfaEndgameTests(unittest.TestCase):
             else:
                 self.assertIn(tile, skipTiles, f'non-owned tile {tile.x},{tile.y} must be skipped')
 
-    def test_turtle_get_move_never_invokes_attack_or_econ_helpers(self) -> None:
-        """TURTLE move selection cannot call city capture or attack helpers."""
+    def test_turtle_get_move_suppresses_city_capture_when_visible_enemies_are_not_fighting(self) -> None:
+        """A visible enemy suppresses TURTLE city capture unless the enemies are fighting each other."""
         bot, plan, captured, fakeGather, sentinelMove = self._turtleMoveBot()
         with patch.object(Gather, 'gather_approximate_turns_to_tiles', side_effect=fakeGather), \
                 patch.object(BotGatherOps, 'get_gather_tiebreak_matrix', return_value=None), \
                 patch.object(BotTimings, 'get_remaining_move_time', return_value=1.0), \
-                patch.object(BotCityOps, 'capture_cities', side_effect=AssertionError('econ invoked')), \
+                patch.object(BotCityOps, 'capture_cities_plan_option', side_effect=AssertionError('city capture invoked')), \
                 patch.object(BotCombatOps, 'get_all_in_move', side_effect=AssertionError('attack invoked')), \
                 patch.object(BotStealthAllIn, 'get_stealth_all_in_move', side_effect=AssertionError('stealth invoked')):
             move = BotFfaEndgame.get_move(bot)
         self.assertIs(sentinelMove, move)
+
+    def test_turtle_city_and_two_expansion_compete_by_value_per_turn(self) -> None:
+        """A border-2 expansion can beat a low-value city, but not a high-value city."""
+        bot, _, _, _, _ = self._turtleMoveBot()
+        bot.cityAnalyzer = SimpleNamespace(last_targeted_neut_city=None)
+        cityMove = object()
+        expansionMove = object()
+        targetCity = _FakeTile(x=22, y=6, player=-1, isNeutral=True, isCity=True)
+        cityPlan = _FakeGatherPlan(firstMove=cityMove, econValue=0.5, length=1, gather_target=targetCity)
+
+        with patch.object(BotFfaEndgame, '_get_turtle_neutral_city_plan_option', return_value=cityPlan), \
+                patch.object(BotFfaEndgame, '_get_turtle_safe_two_expansion_move', return_value=expansionMove):
+            self.assertIs(expansionMove, BotFfaEndgame._turtle_move(bot))
+            self.assertIsNone(
+                bot.cityAnalyzer.last_targeted_neut_city,
+                'a city that lost value competition was not selected and must not become sticky')
+
+            cityPlan.econValue = 2.0
+            self.assertIs(cityMove, BotFfaEndgame._turtle_move(bot))
+            self.assertIs(targetCity, bot.cityAnalyzer.last_targeted_neut_city)
+
+        with patch.object(BotFfaEndgame, '_get_turtle_neutral_city_plan_option', return_value=cityPlan), \
+                patch.object(BotFfaEndgame, '_get_turtle_safe_two_expansion_move', return_value=None):
+            cityPlan.econValue = 0.5
+            self.assertIs(
+                cityMove,
+                BotFfaEndgame._turtle_move(bot),
+                'with no legal expansion, even a low-value safe city beats idle owned-only gathering')
 
     def test_turtle_get_move_returns_none_for_deliberate_pass(self) -> None:
         """when the owned-only gather finds no plan, TURTLE passes instead of attacking."""
@@ -772,6 +812,116 @@ class FfaEndgameTests(unittest.TestCase):
                 patch.object(BotGatherOps, 'get_gather_tiebreak_matrix', return_value=None), \
                 patch.object(BotTimings, 'get_remaining_move_time', return_value=1.0):
             self.assertIsNone(BotFfaEndgame.get_move(bot))
+
+    def test_turtle_city_capture_visibility_fighting_gate(self) -> None:
+        """Visible enemies suppress safe TURTLE cities unless score deltas pair them with each other."""
+        bot, _, _, _, _ = self._turtleMoveBot()
+        enemyTiles = [t for t in bot._map.tiles if t.player in (1, 2)]
+        self.assertGreater(len(enemyTiles), 0)
+        self.assertFalse(BotFfaEndgame._turtle_city_captures_allowed(bot))
+
+        for tile in enemyTiles:
+            tile.visible = False
+        self.assertTrue(BotFfaEndgame._turtle_city_captures_allowed(bot))
+
+        enemyTiles[0].visible = True
+        self.assertFalse(BotFfaEndgame._turtle_city_captures_allowed(bot))
+        bot._map.players[1].fighting_with_player = 2
+        self.assertTrue(BotFfaEndgame._turtle_city_captures_allowed(bot))
+        bot._map.players[1].fighting_with_player = 0
+        bot._map.players[2].fighting_with_player = 1
+        self.assertTrue(BotFfaEndgame._turtle_city_captures_allowed(bot))
+
+    def test_turtle_neutral_city_observer_safety_rules(self) -> None:
+        """Hidden observer-capable tiles block safety; only known mountains are non-observers."""
+        bot, _, _, _, _ = self._turtleMoveBot()
+        ownedObserver = _FakeTile(x=21, y=6, player=0, visible=True)
+        knownObstacle = _FakeTile(
+            x=21, y=7, player=-1, visible=False, discovered=True,
+            isObstacle=True, isMountain=True)
+        city = _FakeTile(
+            x=22, y=6, player=-1, visible=True, discovered=True,
+            isCity=True, isNeutral=True, adjacents=[ownedObserver, knownObstacle])
+        self.assertTrue(BotFfaEndgame._is_turtle_neutral_city_legal(bot, city))
+
+        hiddenPlainObserver = _FakeTile(x=22, y=7, player=-1, visible=False, discovered=False)
+        city.adjacents.append(hiddenPlainObserver)
+        self.assertFalse(BotFfaEndgame._is_turtle_neutral_city_legal(bot, city))
+
+        city.adjacents.remove(hiddenPlainObserver)
+        hiddenCostlyNeutral = _FakeTile(
+            x=22, y=7, player=-1, visible=False, discovered=True,
+            army=50, isObstacle=True, isMountain=False)
+        city.adjacents.append(hiddenCostlyNeutral)
+        self.assertFalse(
+            BotFfaEndgame._is_turtle_neutral_city_legal(bot, city),
+            'costly neutral is only pathing-costly, not a permanently non-observing mountain')
+
+        city.adjacents.remove(hiddenCostlyNeutral)
+        enemyObserver = _FakeTile(x=23, y=6, player=1, visible=True)
+        city.adjacents.append(enemyObserver)
+        self.assertFalse(BotFfaEndgame._is_turtle_neutral_city_legal(bot, city))
+
+    def test_fighting_with_player_txtmap_parse(self) -> None:
+        """The pairwise fighting inference restores from txtmap; legacy fixtures default to -1."""
+        fixturePath = os.path.join(
+            'Tests', 'GameContinuationEntries',
+            'should_take_safe_cities_and_expand_twos_while_turtling___XprsJrjrc---5--355.txtmap')
+        with open(fixturePath, encoding='utf8') as fixtureFile:
+            rawMap = fixtureFile.read()
+        self.assertNotIn('FightingWithPlayer', rawMap)
+        rawMap = rawMap.replace('cAggressionFactor=0\n', 'cAggressionFactor=0\ncFightingWithPlayer=6\n', 1)
+        rawMap = rawMap.replace('gAggressionFactor=0\n', 'gAggressionFactor=0\ngFightingWithPlayer=2\n', 1)
+
+        map_, _, _ = TestBase('runTest').load_map_and_generals_from_string(rawMap, 355, fill_out_tiles=True)
+
+        self.assertEqual(6, map_.players[2].fighting_with_player)
+        self.assertEqual(2, map_.players[6].fighting_with_player)
+        self.assertEqual(-1, map_.players[5].fighting_with_player)
+
+    def test_last_targeted_neutral_city_txtmap_round_trip(self) -> None:
+        """The sticky neutral-city target survives txtmap resume as the same tile object."""
+        rows = (
+            'A......',
+            '.......',
+            '.......',
+            '.......',
+            '.......',
+            '.......',
+            '......B')
+        tileTextByCell = {
+            '.': '   ',
+            'A': 'aG1',
+            'B': 'bG1',
+        }
+        border = '|  ' * len(rows[0])
+        mapRows = [''.join(tileTextByCell[cell] for cell in row) for row in rows]
+        mapText = '\n'.join((border, *mapRows, border, 'aTiles=1', 'bTiles=1'))
+        testBase = TestBase('runTest')
+        gameMap, _ = testBase.load_map_and_general_from_string(
+            mapText,
+            turn=1,
+            player_index=0,
+            respect_undiscovered=True)
+        gameMap.resume_data = {}
+        gameMap.resume_data_is_txtmap = False
+        simHost = GameSimulatorHost(
+            gameMap,
+            player_with_viewer=gameMap.player_index,
+            playerMapVision=gameMap,
+            botInitOnly=True)
+        bot = testBase.get_debug_render_bot(simHost, gameMap.player_index)
+        target = bot._map.GetTile(3, 3)
+        bot.cityAnalyzer.last_targeted_neut_city = target
+
+        dumped = BotRendering.dump_turn_data_to_string(bot)
+        self.assertIn('bot_last_targeted_neut_city=3,3', dumped)
+        resumeData = TextMapLoader.load_data_from_string(dumped)
+
+        bot.cityAnalyzer.last_targeted_neut_city = None
+        bot.load_resume_data(resumeData)
+
+        self.assertIs(target, bot.cityAnalyzer.last_targeted_neut_city)
 
     # ---------- get_move: ECONOMY neutral city ----------
 

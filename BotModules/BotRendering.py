@@ -24,6 +24,7 @@ from base.client.map import MapBase, PLAYER_CHAR_BY_INDEX
 from ViewInfo import ViewInfo
 
 from BehaviorAlgorithms.IterativeExpansion import ArmyFlowExpander
+from EarlyExpandUtils import serialize_city_expansion_plan
 from BotModules.BotSerialization import BotSerialization
 from BotModules import BotFfaKillGather
 from BotModules import BotFfaEndgame
@@ -771,6 +772,7 @@ class BotRendering:
     def dump_turn_data_to_string(bot: EklipZBot):
         charMap = PLAYER_CHAR_BY_INDEX
 
+        # with bot.perf_timer.begin_move_event('dump_turn_data_after_send_move'):
         data = []
 
         data.append(f'bot_target_player={bot.targetPlayer}')
@@ -807,10 +809,20 @@ class BotRendering:
         data.append(f'bot_is_rapid_capturing_neut_cities={bot.is_rapid_capturing_neut_cities}')
         data.append(f'bot_is_blocking_neutral_city_captures={bot.is_blocking_neutral_city_captures}')
         data.append(f'bot_was_allowing_neutral_cities_last_turn={bot.was_allowing_neutral_cities_last_turn}')
+        # Tests/test_Expansion.py::ExpansionTests.test_should_value_all_city_capture_plan_segments:
+        # the uncommitted city/F25 plan is cross-turn decision state and must survive resume intact.
+        serialized_city_expand_plan = serialize_city_expansion_plan(bot.city_expand_plan)
+        if serialized_city_expand_plan != '':
+            data.append(f'bot_city_expand_plan={serialized_city_expand_plan}')
         # Tests/test_CityContestation.py CityContestationTests.test_should_serialize_and_deserialize_city_capture_plan_tiles:
         # Resume tests need the existing city plan preserved so CITY_SAFETY_NEGS existing-plan behavior can be exercised.
         data.append(f'bot_city_capture_plan_tiles={BotSerialization.convert_tile_set_to_string(bot, bot.city_capture_plan_tiles)}')
         data.append(f'bot_city_capture_plan_last_updated={bot.city_capture_plan_last_updated}')
+        # UnitTests/test_FfaEndgame.py::FfaEndgameTests.test_last_targeted_neutral_city_txtmap_round_trip:
+        # the neutral-city relevance bonus is cross-turn commitment state, including when TURTLE
+        # consumes the city planner directly before the normal expansion pass-through can mark it.
+        if bot.cityAnalyzer is not None and bot.cityAnalyzer.last_targeted_neut_city is not None:
+            data.append(f'bot_last_targeted_neut_city={bot.cityAnalyzer.last_targeted_neut_city.x},{bot.cityAnalyzer.last_targeted_neut_city.y}')
         data.append(f'bot_finishing_exploration={bot.finishing_exploration}')
         if bot.targetingArmy:
             data.append(f'bot_targeting_army={bot.targetingArmy.tile.x},{bot.targetingArmy.tile.y}')
@@ -882,11 +894,29 @@ class BotRendering:
                     for idx, army in stealthState.committed_route_army_snapshot.items()))
             data.append(f'bot_stealth_all_in_generation={bot.stealth_all_in_generation}')
         data.append(f'bot_stealth_cannot_kill_counter={bot.stealth_all_in_cannot_kill_counter}')
+        # UnitTests/test_GatherKillAndTwoCandidateHunt.py::GatherKillAndTwoCandidateHuntTests.test_gather_kill_commitment_txtmap_round_trip -
+        # the gather-kill target/player/arrival commitment controls future move selection and must survive txtmap resumes.
+        if bot.committed_gather_kill_target is not None:
+            data.append(f'bot_gather_kill_target={bot.committed_gather_kill_target.x},{bot.committed_gather_kill_target.y}')
+        if bot.committed_gather_kill_player >= 0:
+            data.append(f'bot_gather_kill_player={bot.committed_gather_kill_player}')
+        if bot.committed_gather_kill_arrival_turn >= 0:
+            data.append(f'bot_gather_kill_arrival_turn={bot.committed_gather_kill_arrival_turn}')
+        # Tests/test_GeneralHunting.py::GeneralPredictionTests.test_should_quick_kill_wrp_hunt_after_enemy_takes_city:
+        # the undefendable-hunt hysteresis is decision-relevant cross-turn state and must
+        # round-trip through txtmap or a mid-hunt resume re-evaluates with a blank memory.
+        if bot.stealth_hunt_last_evaluation_turn >= 0:
+            data.append(f'bot_stealth_hunt_last_evaluation_turn={bot.stealth_hunt_last_evaluation_turn}')
+            data.append(f'bot_stealth_hunt_last_evaluated_army={bot.stealth_hunt_last_evaluated_army}')
+            data.append(f'bot_stealth_hunt_last_evaluated_enemy_defense={bot.stealth_hunt_last_evaluated_enemy_defense}')
 
         # ECONOMY_README.md 'Efficiency cutoff': persist last round's gather-efficiency
         # floor so continuation tests restore the same bar (FlowAnalyzer.efficiency_cutoff).
         if bot.flow_analyzer is not None:
             data.append(f'bot_flow_gather_efficiency_cutoff={bot.flow_analyzer.efficiency_cutoff}')
+            # The scalar alone cannot reconstruct a rolling window after resume; carry the
+            # exact per-turn evidence so the cutoff does not get recomputed from a partial history.
+            data.extend(bot.flow_analyzer.dump_efficiency_window_state())
 
         # Tests/test_FFA.py::FFATests.test_should_nonstop_all_in_weaker_player_when_three_left
         # persist the latched FFA endgame retaliation target and direct-kill history across
@@ -929,6 +959,10 @@ class BotRendering:
             data.append(f'{char}LeftGame={player.leftGame}')
             data.append(f'{char}LeftGameTurn={player.leftGameTurn}')
             data.append(f'{char}AggressionFactor={player.aggression_factor}')
+            # Tests/test_FFA.py::FFATests.test_should_take_safe_cities_and_expand_twos_while_turtling:
+            # FFA3 TURTLE uses this pairwise fighting inference to decide whether visible enemies
+            # still suppress safe neutral-city work, so it must survive txtmap continuation.
+            data.append(f'{char}FightingWithPlayer={player.fighting_with_player}')
             data.append(f'{char}Delta25Tiles={player.delta25tiles}')
             data.append(f'{char}Delta25Score={player.delta25score}')
             data.append(f'{char}CityGainedTurn={player.cityGainedTurn}')
@@ -1023,6 +1057,9 @@ class BotRendering:
                            for mv in prior_turn_moves))
         data.extend(bot.win_condition_analyzer.dump_city_contestation_history())
         data.extend(bot.win_condition_analyzer.dump_recapture_lines())
+        # UnitTests/test_WinConditionArmyUseExpectation.py::WinConditionArmyUseExpectationTests.test_expectation_survives_txtmap_round_trip:
+        # the all-army-use expectation is round-pinned decision state and must resume unchanged.
+        data.extend(bot.win_condition_analyzer.dump_expect_to_use_all_army_this_round())
         # Serialize lastMovedTurn as tile_index:turn pairs
         if lastMovedTiles:
             lastMovedStr = ','.join(f'{t.tile_index}:{turn}' for t, turn in lastMovedTiles.items())

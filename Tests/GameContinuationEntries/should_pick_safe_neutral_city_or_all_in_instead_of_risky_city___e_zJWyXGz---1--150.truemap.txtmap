@@ -1,0 +1,64 @@
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+                         b2   b2   b2   b3   b3   M                   M         M
+M         M    M    b2   b2   M    b2   b3   b3   b3   M    M    M         M              M
+     C44       b2   b2   b2   b2   b2   b2   bG15 b2   b2   M
+     M    M    a4   M    b2   M    b2   M    b2   b2   M                        M
+               a3   a3   M    b2   b2   M    M    b2   b2   b3   M    M                   M
+M    M              a3   a3   M    b2   b3   C42  M    b3   b3                  M
+                    M    a2   a2   a2   M    b2   b2   b3   M    b2   C48  M
+M              M         b3        b2   b2   C44  b3   b3   b3   b2   b2   b2        M
+     M              b2   b2   b3   b3   b2        b2   C48  M    b3   b3        M
+M              M              b2   b2   b2        b2   M         C48            M    M
+          M         M         M    M    b2   M    C42                 M                   M
+                         a3   a2   a2   b2   M         M    M         a2
+M         M    M                        b2   b2   C48       M    M    a2   M    M    M
+               M         M    b11  b2        b2   M         a2   a2   a2   M              M
+                    b9   b2   b2   b2   a16  b2   a3   a2   a2   a2   a2        M    M
+                              M         a2   a2   M    a2   a2   a2   a2             M    M
+     M                        C44            a2        a2   a2   a2   a2   a2
+          M         a3   M              a2   a2   a2   a2   a2   a2   aG7  M
+                    a3   a3   a3   a3   a2   aC7  M         M    a2   M              M
+          M                             M    M                   a2   a2   a2
+                    M              M                   M         M              M
+                                             M                   M              C44
+                                   M         M                                            M
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+turn=150
+player_index=1
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=0
+mode=1v1
+aUsername=Mbelek
+aStars=78
+aScore=141
+aTiles=52
+aStandingArmy=89
+aCityCount=2
+aGeneral=14,17
+aDead=False
+aLeftGame=False
+aLeftGameTurn=-1
+aAggressionFactor=236.0
+aDelta25Tiles=2
+aDelta25Score=27
+aCityGainedTurn=124
+aCityLostTurn=0
+aLastSeenMoveTurn=150
+aKnowsKingLocation=False
+bUsername=Human.exe
+bStars=71
+bScore=187
+bTiles=70
+bStandingArmy=117
+bCityCount=1
+bGeneral=9,2
+bDead=False
+bLeftGame=True
+bLeftGameTurn=410
+bAggressionFactor=0
+bDelta25Tiles=19
+bDelta25Score=73
+bCityGainedTurn=0
+bCityLostTurn=0
+bLastSeenMoveTurn=150
+bKnowsKingLocation=False

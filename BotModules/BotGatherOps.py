@@ -306,7 +306,10 @@ class BotGatherOps:
             needToKillTiles = None
 
         with bot.perf_timer.begin_move_event(f'Timing Gather (normal / defensive)'):
-            gatherNegatives = BotGatherOps.get_timing_gather_negatives_unioned(bot, gatherNegatives)
+            gatherNegatives = BotGatherOps.get_timing_gather_negatives_unioned(
+                bot,
+                gatherNegatives,
+                is_need_to_kill_gather=usingNeedToKill)
 
             if bot.currently_forcing_out_of_play_gathers or bot.defend_economy:
                 if bot.currently_forcing_out_of_play_gathers:
@@ -750,6 +753,27 @@ class BotGatherOps:
         return None, -1, -1, None
 
     @staticmethod
+    def get_important_gather_tile_army_size(bot: EklipZBot) -> float:
+        """
+        Army size at which a friendly noncity/nongeneral tile counts as an important
+        consolidated stack for gather decisions: average of the team's largest 25 such
+        tiles after skipping the top 3 outliers (which are usually actively marching
+        armies, not idle consolidation). Tracked attacking armies are excluded entirely.
+        Defaults to 3 (the economic gather breakpoint) on sparse boards.
+        """
+        armies: typing.List[int] = []
+        for p in bot._map.get_teammates(bot._map.player_index):
+            for tile in bot._map.players[p].tiles:
+                if tile.isCity or tile.isGeneral or tile in bot.armyTracker.armies:
+                    continue
+                armies.append(tile.army)
+        armies.sort(reverse=True)
+        sample = armies[:25][3:]
+        if not sample:
+            return 3.0
+        return sum(sample) / len(sample)
+
+    @staticmethod
     def get_gather_tiebreak_matrix(bot: EklipZBot) -> MapMatrixInterface[float]:
         matrix = MapMatrix(bot._map, 0.0)
 
@@ -832,8 +856,20 @@ class BotGatherOps:
         # list - the live list's ranking/cutoff noise flickered these penalties turn to
         # turn and re-priced gather items mid-execution.
         leafMovesForPenalty = bot.round_capture_leaf_moves if bot.round_capture_leaf_moves is not None else bot.captureLeafMoves
+        importantGatherTileArmySize = BotGatherOps.get_important_gather_tile_army_size(bot)
+        backwardsTiles = bot.board_analysis.backwards_tiles
         for leafMove in leafMovesForPenalty[0:20]:
             if leafMove.source.army <= 1:
+                continue
+
+            # Tests/test_CityGather.py::CityGatherTests.test_should_capture_neutral_city_immediately_when_important_and_use_correct_tiles:
+            # important backwards stacks and out-of-play 2s are gather fuel, not expansion
+            # assets-in-waiting: penalizing them for also being capture leaves inverts the
+            # gather-vs-expand priority the econ axioms require and makes gather forests
+            # reach for forward attack-line tiles instead.
+            if leafMove.source.army >= importantGatherTileArmySize and leafMove.source in backwardsTiles:
+                continue
+            if leafMove.source.army == 2 and not extendedPlayMatRaw[leafMove.source.tile_index]:
                 continue
 
             # Tests/test_Gather.py::GatherTests.test_should_gather_15_0_instead_of_expandable_18_1:
@@ -1573,6 +1609,7 @@ class BotGatherOps:
             gatherNegatives: typing.Set[Tile],
             additional_offset: int = 0,
             forceAllowCities: bool = False,
+            is_need_to_kill_gather: bool = False,
     ) -> typing.Set[Tile]:
         if not forceAllowCities:
             gatherNegatives = gatherNegatives.union(bot.cities_gathered_this_cycle)
@@ -1605,7 +1642,12 @@ class BotGatherOps:
 
             gatherNegatives.add(tile)
 
-        if bot.gather_include_distance_from_enemy_general_as_negatives > 0:
+        # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_not_waffle_about_need_to_kill_tiles:
+        # enemy-proximity negatives are an economy-gather heuristic that keeps small frontier
+        # tiles from being dragged backward. An attack gather is specifically trying to consolidate
+        # that frontier army toward enemy targets, so zeroing those tiles removes the exact supply
+        # the gather is supposed to use (11,12 -> 11,11 -> 11,10 in the regression).
+        if not is_need_to_kill_gather and bot.gather_include_distance_from_enemy_general_as_negatives > 0:
             ratio = bot.gather_include_distance_from_enemy_general_large_map_as_negatives
             if bot.targetPlayerObj.tileCount < 150:
                 ratio = bot.gather_include_distance_from_enemy_general_as_negatives
@@ -1620,7 +1662,7 @@ class BotGatherOps:
                 foreachFunc=foreach_func,
             )
 
-        if bot.gather_include_distance_from_enemy_TERRITORY_as_negatives > 0 and bot.targetPlayer != -1:
+        if not is_need_to_kill_gather and bot.gather_include_distance_from_enemy_TERRITORY_as_negatives > 0 and bot.targetPlayer != -1:
             excludeDist = bot.gather_include_distance_from_enemy_TERRITORY_as_negatives + additional_offset
 
             startTiles = [t for t in bot._map.get_all_tiles() if bot.territories.territoryMap[t] == bot.targetPlayer]
@@ -1632,7 +1674,7 @@ class BotGatherOps:
                 foreachFunc=foreach_func,
             )
 
-        if bot.gather_include_distance_from_enemy_TILES_as_negatives > 0 and bot.targetPlayer != -1:
+        if not is_need_to_kill_gather and bot.gather_include_distance_from_enemy_TILES_as_negatives > 0 and bot.targetPlayer != -1:
             excludeDist = bot.gather_include_distance_from_enemy_TILES_as_negatives
 
             startTiles = [t for t in bot._map.get_all_tiles() if t.player == bot.targetPlayer and not bot._map.is_player_on_team_with(bot.territories.territoryMap[t], bot.general.player)]

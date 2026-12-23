@@ -1,6 +1,7 @@
 import logbook
 import time
 import typing
+from dataclasses import dataclass
 
 import DebugHelper
 import KnapsackUtils
@@ -166,6 +167,18 @@ def _plan_captures_city(plan: TilePlanInterface, friendlyPlayers: typing.List[in
     return False
 
 
+@dataclass(slots=True)
+class CaptureCounts:
+    """Capture accounting for a round plan; city counts are included in the physical enemy/neutral totals."""
+    turns_used: int
+    enemy_captured: int
+    neutral_captured: int
+    enemy_cities_captured: int
+    neutral_cities_captured: int
+    enemy_capture_value_equivalents: int
+    visited: typing.Set[Tile]
+
+
 class RoundPlan(object):
     def __init__(
             self,
@@ -174,10 +187,16 @@ class RoundPlan(object):
             selectedOption: TilePlanInterface | None,
             allOptions: typing.List[TilePlanInterface],
             turn: int,
+            enCityTilesCaptured: int = 0,
+            neutCityTilesCaptured: int = 0,
+            enemyCaptureValueEquivalents: int | None = None,
     ):
         self.turns_used: int = 0
         self.en_tiles_captured: int = enTilesCaptured
         self.neut_tiles_captured: int = neutTilesCaptured
+        self.en_city_tiles_captured: int = enCityTilesCaptured
+        self.neut_city_tiles_captured: int = neutCityTilesCaptured
+        self.enemy_capture_value_equivalents: int = enTilesCaptured if enemyCaptureValueEquivalents is None else enemyCaptureValueEquivalents
         self.selected_option: TilePlanInterface = selectedOption
         self.all_paths: typing.List[TilePlanInterface] = allOptions
         self.plan_tiles: typing.Set[Tile] = set()
@@ -210,7 +229,8 @@ def get_enemy_recapture_penalty(
         planTiles: typing.AbstractSet[Tile],
         finalTile: Tile | None,
         finalArmyRemaining: int,
-        searchingPlayer: int) -> float:
+        searchingPlayer: int,
+        enemyNeighborsByTile: dict[Tile, tuple[Tile, ...]] | None = None) -> float:
     """
     Counts the enemy-recapture exposure of a round-plan option's tile set.
 
@@ -234,13 +254,20 @@ def get_enemy_recapture_penalty(
     Pass finalTile=None to apply the uniform rule to every tile.
     """
     enemyThreats: typing.Dict[Tile, typing.List[Tile]] = {}
-    for planTile in planTiles:
-        for adj in planTile.movable:
-            if adj.player < 0 or adj in planTiles:
-                continue
-            if map.is_tile_on_team_with(adj, searchingPlayer):
-                continue
-            enemyThreats.setdefault(adj, []).append(planTile)
+    if enemyNeighborsByTile is None:
+        for planTile in planTiles:
+            for adj in planTile.movable:
+                # army < 3 stacks could never fund a recapture anyway
+                # (recaptureBudget <= 0 below), so excluding them here is exact.
+                if adj.player < 0 or adj.army < 3 or adj in planTiles or map.is_tile_on_team_with(adj, searchingPlayer):
+                    continue
+                enemyThreats.setdefault(adj, []).append(planTile)
+    else:
+        # Precomputed per-tile enemy 3+ neighbors (already team/army filtered).
+        for planTile in planTiles:
+            for adj in enemyNeighborsByTile.get(planTile, ()):
+                if adj not in planTiles:
+                    enemyThreats.setdefault(adj, []).append(planTile)
     if not enemyThreats:
         return 0.0
 
@@ -365,7 +392,6 @@ def get_round_plan_with_expansion(
         threatBlockingTiles: typing.Dict[Tile, ThreatBlockInfo] | None = None,
         perfTimer: PerformanceTimer | None = None,
         skipKnapsacking: bool = False,
-        preferredCaptureTarget: Tile | None = None,
 ) -> RoundPlan:
     """
     Does 3 phases of knapsacking expansion paths:
@@ -376,7 +402,6 @@ def get_round_plan_with_expansion(
     @param additionalOptionValues: list(approxEconValue, approxTurns, path)
     @param includeExpansionSearch: use the (legacy, soon...?) expansion planner?
     @param skipKnapsacking: if True, bypass cross/non-cross knapsacking (FlowExpansion already handled it)
-    @param preferredCaptureTarget: Optional defensive-corridor frontier to capture before unrelated expansion.
     """
     if additionalOptionValues:
         additionalOptionValues = [v for v in additionalOptionValues if v.requiredDelay + v.length <= turns]
@@ -728,8 +753,7 @@ def get_round_plan_with_expansion(
             if additionalOptionValues is not None:
                 for opt in additionalOptionValues:
                     # LaunchPlanOption already carries its full projected value/turns and
-                    # follow-up capture count; routing it through valueOverrides would
-                    # convert its econ into fake tile captures in _get_capture_counts.
+                    # explicit follow-up capture count, so it does not need valueOverrides.
                     if isinstance(opt, LaunchPlanOption):
                         continue
                     if opt.length + opt.requiredDelay >= remainingTurns:
@@ -763,8 +787,7 @@ def get_round_plan_with_expansion(
                         searchingPlayer,
                         friendlyPlayers,
                         territoryMap,
-                        valueOverrides,
-                        preferredCaptureTarget=preferredCaptureTarget)
+                        valueOverrides)
                     if logStuff:
                         logbook.warning(
                             f'EXP_SELECT_CHOSEN first={_format_plan_first_move_for_log(path)} '
@@ -781,7 +804,7 @@ def get_round_plan_with_expansion(
                     otherPaths = [p for p in sorted(otherPaths, key=lambda pa: postPathEvalFunction(pa, originalNegativeTiles) / max(pa.length, 1), reverse=True)]
 
                 with perfTimer.begin_move_event(f'_get_capture_counts (skipKnapsacking)'):
-                    totalTurns, enCaps, neutCaps, visited = _get_capture_counts(
+                    captureCounts = _get_capture_counts(
                         searchingPlayer,
                         friendlyPlayers,
                         targetPlayers,
@@ -799,12 +822,21 @@ def get_round_plan_with_expansion(
 
                     if path is not None:
                         otherPaths.insert(0, path)
-                    plan = RoundPlan(enCaps, neutCaps, path, otherPaths, map.turn)
+                    plan = RoundPlan(
+                        captureCounts.enemy_captured,
+                        captureCounts.neutral_captured,
+                        path,
+                        otherPaths,
+                        map.turn,
+                        captureCounts.enemy_cities_captured,
+                        captureCounts.neutral_cities_captured,
+                        captureCounts.enemy_capture_value_equivalents)
                     if logStuff:
                         logbook.warning(
                             f'EXP_ROUNDPLAN_RETURN first={_format_plan_first_move_for_log(plan.selected_option)} '
-                            f'enCaps={enCaps} neutCaps={neutCaps} totalTurns={totalTurns} '
-                            f'options={len(otherPaths)}'
+                            f'enCaps={captureCounts.enemy_captured} neutCaps={captureCounts.neutral_captured} '
+                            f'enCityCaps={captureCounts.enemy_cities_captured} neutCityCaps={captureCounts.neutral_cities_captured} '
+                            f'totalTurns={captureCounts.turns_used} options={len(otherPaths)}'
                         )
                     return plan
 
@@ -864,8 +896,7 @@ def get_round_plan_with_expansion(
                 searchingPlayer,
                 friendlyPlayers,
                 territoryMap,
-                valueOverrides,
-                preferredCaptureTarget=preferredCaptureTarget)
+                valueOverrides)
 
             otherPaths = [p for p in maxPaths if p != path]
             # UnitTests/test_fix_expandutils_zerodiv.py::ExpandUtilsZeroDivRegressionTests.test_additional_options_zero_length_sort_knapsack:
@@ -874,7 +905,7 @@ def get_round_plan_with_expansion(
             otherPaths = [p for p in sorted(otherPaths, key=lambda pa: postPathEvalFunction(pa, originalNegativeTiles) / max(pa.length, 1), reverse=True)]
 
         with perfTimer.begin_move_event(f'_get_capture_counts'):
-            totalTurns, enCaps, neutCaps, visited = _get_capture_counts(
+            captureCounts = _get_capture_counts(
                 searchingPlayer,
                 friendlyPlayers,
                 targetPlayers,
@@ -892,7 +923,15 @@ def get_round_plan_with_expansion(
 
             if path is not None:
                 otherPaths.insert(0, path)
-            plan = RoundPlan(enCaps, neutCaps, path, otherPaths, map.turn)
+            plan = RoundPlan(
+                captureCounts.enemy_captured,
+                captureCounts.neutral_captured,
+                path,
+                otherPaths,
+                map.turn,
+                captureCounts.enemy_cities_captured,
+                captureCounts.neutral_cities_captured,
+                captureCounts.enemy_capture_value_equivalents)
 
             if path is None:
                 logEntries.append(
@@ -3105,9 +3144,11 @@ def _get_capture_counts(
         negativeTiles: typing.Set[Tile],
         valueOverrides: typing.Dict[TilePlanInterface, typing.Tuple[float, int]] | None = None,
         leafMoves: typing.List[Move] | None = None
-) -> typing.Tuple[int, int, int, typing.Set[Tile]]:
+) -> CaptureCounts:
     """
-    Returns (turnsUsed, enemyCaptured, neutralCaptured, visited). Negative tiles dont count towards the sums but do count towards turns used.
+    Returns physical capture counts plus legacy enemy-capture value equivalents used only by expansion
+    capacity heuristics. Enemy/neutral totals include city tiles, with the city portions also broken out
+    separately. Negative tiles dont count towards the sums but do count towards turns used.
 
     @param mainPath:
     @param otherPaths:
@@ -3125,6 +3166,9 @@ def _get_capture_counts(
     visited = negativeTiles.copy()
     enemyCapped = 0
     neutralCapped = 0
+    enemyCityCapped = 0
+    neutralCityCapped = 0
+    enemyCaptureValueEquivalents = 0
     turnsUsed = 0
     removedTurns = 0
 
@@ -3134,6 +3178,9 @@ def _get_capture_counts(
         pTurnsUsed = -1  # first tile in a path doesn't count
         pNeutCap = 0
         pEnCap = 0
+        pNeutCityCap = 0
+        pEnCityCap = 0
+        pEnCapValueEquivalent = 0
         validTiles = 0
 
         for tile in path.tileList:
@@ -3149,8 +3196,13 @@ def _get_capture_counts(
             if tile.player not in friendlyPlayers:
                 if tile.player not in targetPlayers:
                     pNeutCap += 1
+                    if tile.isCity:
+                        pNeutCityCap += 1
                 else:
                     pEnCap += 1
+                    pEnCapValueEquivalent += 1
+                    if tile.isCity:
+                        pEnCityCap += 1
 
         if validTiles == 0:
             logbook.info(f'COMPLETELY BAD PATH {path} WILL BE PRUNED, pTurnsUsed {pTurnsUsed}, pNeutCap {pNeutCap}, pEnCap {pEnCap}')
@@ -3164,33 +3216,36 @@ def _get_capture_counts(
                     pass
 
         if isinstance(path, LaunchPlanOption):
-            # Launch projections are not real tile captures: count the full projected
-            # length and add the extrapolated enemy captures directly so bundle
-            # turn/capture accounting reflects the launch, and exempt it from the
-            # generic 'mostly-revisiting' prune threshold (an elif for other plans).
+            # UnitTests/test_ExpandUtilsCaptureCounts.py::ExpandUtilsCaptureCountsTests.test_value_override_does_not_invent_enemy_tile_captures:
+            # launch follow-up captures are extrapolated capacity units, not tile-backed captures
+            # in the plan forest. Keep them out of the displayed physical counts while preserving
+            # them for the legacy capacity heuristic, and exempt launches from the generic
+            # 'mostly-revisiting' prune threshold (an elif for other plans).
             pTurnsUsed = path.length
-            pEnCap += path.followup_captures
+            pEnCapValueEquivalent += path.followup_captures
         elif validTiles < 2 * path.length // 3 and (pNeutCap + 2 * pEnCap) / pTurnsUsed < 1.0:
-            candidateRemoves.append((pTurnsUsed, pNeutCap, pEnCap, validTiles, path))
+            candidateRemoves.append((pTurnsUsed, pNeutCap, pEnCap, pNeutCityCap, pEnCityCap, pEnCapValueEquivalent, validTiles, path))
             continue
         elif validTiles > 0 and valueOverrides is not None:
-            # bake in support for input plans like intercepts that achieve value greater than what their included tiles would indicate. Convert missing value into enemy tile captures
+            # UnitTests/test_ExpandUtilsCaptureCounts.py::ExpandUtilsCaptureCountsTests.test_value_override_does_not_invent_enemy_tile_captures:
+            # override econ can include city/intercept effects that are not physical tile captures. Keep
+            # those effects out of the displayed tile counts, but preserve them as explicitly named
+            # value-equivalents for legacy expansion-capacity heuristics calibrated in capture units.
             overrides = valueOverrides.get(path, None)
             if overrides is not None:
                 overVal, overTurns = overrides
-                # if overrides is not None:
-                # overVal = path.value
-                # overTurns = path.length
                 totalCapSoFar = pEnCap * 2 + pNeutCap
                 missing = int(overVal - totalCapSoFar)
                 if missing > 0:
-                    pEnCap += missing // 2
-
+                    pEnCapValueEquivalent += missing // 2
                 pTurnsUsed = overTurns
 
         turnsUsed += pTurnsUsed
         neutralCapped += pNeutCap
         enemyCapped += pEnCap
+        neutralCityCapped += pNeutCityCap
+        enemyCityCapped += pEnCityCap
+        enemyCaptureValueEquivalents += pEnCapValueEquivalent
 
     if leafMoves:
         leafIdx = 0
@@ -3204,9 +3259,14 @@ def _get_capture_counts(
                 if move.dest.player == -1:
                     newPath.econValue = 1.0
                     neutralCapped += 1
+                    if move.dest.isCity:
+                        neutralCityCapped += 1
                 else:
                     newPath.econValue = 2.0
                     enemyCapped += 1
+                    enemyCaptureValueEquivalents += 1
+                    if move.dest.isCity:
+                        enemyCityCapped += 1
                 turnsUsed += 1
                 visited.add(move.source)
                 visited.add(move.dest)
@@ -3214,7 +3274,7 @@ def _get_capture_counts(
                 removedTurns -= 1
             leafIdx += 1
 
-        for (pTurnsUsed, pNeutCap, pEnCap, validTiles, path) in sorted(candidateRemoves):
+        for (pTurnsUsed, pNeutCap, pEnCap, pNeutCityCap, pEnCityCap, pEnCapValueEquivalent, validTiles, path) in sorted(candidateRemoves):
             leavesToAdd = []
             while len(leavesToAdd) < pTurnsUsed and leafIdx < len(leafMoves):
                 move = leafMoves[leafIdx]
@@ -3240,9 +3300,14 @@ def _get_capture_counts(
                     if move.dest.player == -1:
                         newPath.econValue = 1.0
                         neutralCapped += 1
+                        if move.dest.isCity:
+                            neutralCityCapped += 1
                     else:
                         newPath.econValue = 2.0
                         enemyCapped += 1
+                        enemyCaptureValueEquivalents += 1
+                        if move.dest.isCity:
+                            enemyCityCapped += 1
 
                     turnsUsed += 1
                     visited.add(move.source)
@@ -3250,25 +3315,33 @@ def _get_capture_counts(
                     otherPaths.append(newPath)
 
             if validTiles > 0 and valueOverrides is not None:
-                # bake in support for input plans like intercepts that achieve value greater than what their included tiles would indicate. Convert missing value into enemy tile captures
+                # UnitTests/test_ExpandUtilsCaptureCounts.py::ExpandUtilsCaptureCountsTests.test_value_override_does_not_invent_enemy_tile_captures:
+                # candidate-removal accounting uses the same split physical/value-equivalent rule as the
+                # main path loop.
                 overrides = valueOverrides.get(path, None)
                 if overrides is not None:
                     overVal, overTurns = overrides
-                    # if overrides is not None:
-                    # overVal = path.value
-                    # overTurns = path.length
                     totalCapSoFar = pEnCap * 2 + pNeutCap
                     missing = int(overVal - totalCapSoFar)
                     if missing > 0:
-                        pEnCap += missing // 2
-
+                        pEnCapValueEquivalent += missing // 2
                     pTurnsUsed = overTurns
 
             turnsUsed += pTurnsUsed
             neutralCapped += pNeutCap
             enemyCapped += pEnCap
+            neutralCityCapped += pNeutCityCap
+            enemyCityCapped += pEnCityCap
+            enemyCaptureValueEquivalents += pEnCapValueEquivalent
 
-    return turnsUsed, enemyCapped, neutralCapped, visited
+    return CaptureCounts(
+        turns_used=turnsUsed,
+        enemy_captured=enemyCapped,
+        neutral_captured=neutralCapped,
+        enemy_cities_captured=enemyCityCapped,
+        neutral_cities_captured=neutralCityCapped,
+        enemy_capture_value_equivalents=enemyCaptureValueEquivalents,
+        visited=visited)
 
 
 def _get_uncertainty_capture_rating(friendlyPlayers: typing.List[int], path: TilePlanInterface, deferCityGen: bool = False) -> float:
@@ -3298,7 +3371,8 @@ def _get_uncertainty_capture_rating(friendlyPlayers: typing.List[int], path: Til
 
     # ok actually, we want to play in this order:
     #   stuff with lots of army remaining?
-    #   fog neutral captures first because they could be better than expected (unless FFA?)
+    #   observed enemy captures first because their ownership is reliable
+    #   fog neutral captures next because they could be better than expected (unless FFA?)
     #   enemy predicted captures last because they are most likely to turn out to be worse than expected
     #   stuff closer to us first?
 
@@ -3313,6 +3387,16 @@ def _get_uncertainty_capture_rating(friendlyPlayers: typing.List[int], path: Til
             rating -= 30
 
     for t in path.tileList[1:]:
+        enemyTile = t.player != -1 and t.player not in friendlyPlayers
+        if enemyTile:
+            # UnitTests/test_BotExpansionOps.py::BotExpansionOpsUnitTests.test_uncertainty_treats_observed_fog_enemy_like_visible_enemy:
+            # enemy ownership we directly observed is equivalent to current vision for this tiebreak
+            # after the tile returns to fog. Undiscovered enemy ownership is only a temp-fog inference, so
+            # it receives the small base capture tiebreak rather than the observed-ownership premium.
+            rating += 0.05
+            if t.visible or (t.discovered and not t.isTempFogPrediction):
+                rating += 0.3
+
         if t.visible:
             if t.player in friendlyPlayers:
                 if t.isGeneral or t.isCity:
@@ -3330,10 +3414,7 @@ def _get_uncertainty_capture_rating(friendlyPlayers: typing.List[int], path: Til
             rating += 0.1
             if not t.discovered:
                 rating += 0.1
-        elif t.player not in friendlyPlayers:
-            rating += 0.05
-            if not t.discovered:
-                rating += 0.3
+        elif enemyTile:
             if t.isCity:
                 rating += 50
 
@@ -3366,14 +3447,8 @@ def find_optimal_expansion_path_to_move_first(
         friendlyPlayers,
         territoryMap,
         valueOverrides: typing.Dict[TilePlanInterface, typing.Tuple[float, int]] | None = None,
-        preferredCaptureTarget: Tile | None = None,
 ) -> TilePlanInterface | None:
-    """Select an executable expansion option, optionally prioritizing a corridor-frontier capture.
-
-    Only actionable GatherCapturePlan captures receive frontier priority. They may bypass
-    generic city-income deferral, but not an explicit requiredDelay. Within each priority
-    class the existing city-capture and economic/uncertainty ordering is unchanged.
-    """
+    """Select an executable expansion option using the standard city and uncertainty ordering."""
 
     # playerCities = list(map.players[searchingPlayer].cities)
     # if map.players[searchingPlayer].general is not None:
@@ -3393,7 +3468,6 @@ def find_optimal_expansion_path_to_move_first(
     pathTurns: typing.Dict[TilePlanInterface, int] = {}
     pathUncertaintyRatings: typing.Dict[TilePlanInterface, float] = {}
     cityCapturePaths: typing.Set[TilePlanInterface] = set()
-    preferredCapturePaths: set[TilePlanInterface] = set()
     primaryPaths: list[TilePlanInterface] = []
     deferredLaunches: list[LaunchPlanOption] = []
     for p in maxPaths:
@@ -3410,7 +3484,10 @@ def find_optimal_expansion_path_to_move_first(
                 if overrides is not None:
                     thisVal, thisTurns = overrides
 
-            thisVt = thisVal / thisTurns
+            # UnitTests/test_fix_expandutils_zerodiv.py::ExpandUtilsZeroDivRegressionTests.test_zero_turn_value_override_does_not_divide_by_zero:
+            # zero-length in-place city options are legal additional expansion candidates. Use the
+            # established max(length, 1) econ-per-turn convention instead of dividing by zero.
+            thisVt = thisVal / max(thisTurns, 1)
             thisUncertainty = _get_uncertainty_capture_rating(friendlyPlayers, p, deferringCityGen)
             thisUncertainty = thisUncertainty / (thisTurns + 1)
 
@@ -3420,33 +3497,10 @@ def find_optimal_expansion_path_to_move_first(
             if _plan_captures_city(p, friendlyPlayers):
                 cityCapturePaths.add(p)
 
-            # UnitTests/test_ExpansionCorridorPriority.py::
-            # test_preferred_capture_target_beats_city_waiting_and_lower_econ_per_turn,
-            # test_real_tree_capture_qualifies_via_tile_set_membership, and
-            # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_attack_early_without_gather_repetition:
-            # prioritize an existing actionable flow capture at the defensive frontier.
-            # A nonfriendly tree tile is an executable capture; approximate_capture_tiles
-            # contains only captures outside that tree. Friendly gathers and external options
-            # with unrelated jobs do not qualify.
-            if (
-                    preferredCaptureTarget is not None
-                    and preferredCaptureTarget.player not in friendlyPlayers
-                    and isinstance(p, GatherCapturePlan)
-                    and preferredCaptureTarget in p.tileSet
-                    and p.requiredDelay == 0
-                    and p.get_first_move() is not None
-            ):
-                preferredCapturePaths.add(p)
-
             if valueOverrides is not None and p in valueOverrides:
                 return
-            # UnitTests/test_ExpansionCorridorPriority.py::
-            # test_required_delay_plan_never_gets_preference_or_delay_bypass:
-            # a committed defensive-frontier attack must not wait behind unrelated flank moves
-            # just to earn more city income; real plan delays still apply.
             shouldWait = p.requiredDelay > 0 or (
-                    p not in preferredCapturePaths
-                    and not isinstance(p, LaunchPlanOption)
+                    not isinstance(p, LaunchPlanOption)
                     and path_has_cities_and_should_wait(
                         p,
                         friendlyPlayers,
@@ -3495,23 +3549,17 @@ def find_optimal_expansion_path_to_move_first(
             continue
         thisVal = pathVals[p]
         thisTurns = pathTurns[p]
-        thisVt = thisVal / thisTurns
+        # The same zero-turn override can reach final selection; keep the denominator convention
+        # identical to evaluate_path so ordering and logging do not diverge or crash.
+        thisVt = thisVal / max(thisTurns, 1)
         thisUncertainty = pathUncertaintyRatings[p]
         thisCityCapturePriority = 1 if p in cityCapturePaths else 0
         maxCityCapturePriority = 1 if path in cityCapturePaths else 0
-        thisPreferredCapturePriority = 1 if p in preferredCapturePaths else 0
-        maxPreferredCapturePriority = 1 if path in preferredCapturePaths else 0
 
-        # UnitTests/test_ExpansionCorridorPriority.py::
-        # test_preferred_capture_target_beats_city_waiting_and_lower_econ_per_turn:
-        # corridor progress precedes discretionary economics without changing plan values
-        # or the established ordering when no frontier preference is supplied.
         if (
-                thisPreferredCapturePriority,
                 thisCityCapturePriority,
                 thisUncertainty + thisVt,
         ) > (
-                maxPreferredCapturePriority,
                 maxCityCapturePriority,
                 maxUncertainty + maxVt,
         ):
@@ -3528,8 +3576,6 @@ def find_optimal_expansion_path_to_move_first(
             logbook.info(f'    -path city{thisCityCapturePriority} vt{thisVt:.2f} uncert{thisUncertainty:.2f} v{thisVal:.2f} < city{maxCityCapturePriority} vt{maxVt:.2f} uncert{maxUncertainty:.2f} v{maxVal:.2f} {str(p)}')
 
     maxCityCapturePriority = 1 if path in cityCapturePaths else 0
-    if path in preferredCapturePaths:
-        logbook.info(f'EXP_CORRIDOR_PRIORITY target={preferredCaptureTarget} selected={path}')
     logbook.info(f' FIRST PATH (city{maxCityCapturePriority} vt{maxVt:.2f} uncert{maxUncertainty:.2f} v{maxVal:.2f}, deferring city/gen {deferringCityGen}) {str(path)}')
     return path
 

@@ -8,6 +8,7 @@ from BotModules.BotCentralDefense import BotCentralDefense
 from BotModules.BotProbeHunt import load_probe_hunt_from_resume_data
 from BotModules.BotStateQueries import BotStateQueries
 from Directives import Timings
+from EarlyExpandUtils import deserialize_city_expansion_plan
 from FfaGeneralPlacement import GeneralLandEvidence
 from History import History
 from Interfaces import MapMatrixInterface
@@ -41,10 +42,38 @@ class BotSerialization:
         if f'bot_stealth_cannot_kill_counter' in resume_data:
             bot.stealth_all_in_cannot_kill_counter = int(resume_data[f'bot_stealth_cannot_kill_counter'])
 
+        # UnitTests/test_GatherKillAndTwoCandidateHunt.py::GatherKillAndTwoCandidateHuntTests.test_gather_kill_commitment_txtmap_round_trip -
+        # older fixtures omit these fields; defaults preserve the uncommitted state.
+        if f'bot_gather_kill_target' in resume_data:
+            bot.committed_gather_kill_target = BotStateQueries.parse_tile_str(bot, resume_data[f'bot_gather_kill_target'])
+        else:
+            bot.committed_gather_kill_target = None
+        if f'bot_gather_kill_player' in resume_data:
+            bot.committed_gather_kill_player = int(resume_data[f'bot_gather_kill_player'])
+        else:
+            bot.committed_gather_kill_player = -1
+        if f'bot_gather_kill_arrival_turn' in resume_data:
+            bot.committed_gather_kill_arrival_turn = int(resume_data[f'bot_gather_kill_arrival_turn'])
+        else:
+            bot.committed_gather_kill_arrival_turn = -1
+
+        # Tests/test_GeneralHunting.py::GeneralPredictionTests.test_should_quick_kill_wrp_hunt_after_enemy_takes_city:
+        # restore the undefendable-hunt hysteresis dumped by BotRendering (defaults cover older fixtures).
+        if f'bot_stealth_hunt_last_evaluation_turn' in resume_data:
+            bot.stealth_hunt_last_evaluation_turn = int(resume_data[f'bot_stealth_hunt_last_evaluation_turn'])
+        if f'bot_stealth_hunt_last_evaluated_army' in resume_data:
+            bot.stealth_hunt_last_evaluated_army = int(resume_data[f'bot_stealth_hunt_last_evaluated_army'])
+        if f'bot_stealth_hunt_last_evaluated_enemy_defense' in resume_data:
+            bot.stealth_hunt_last_evaluated_enemy_defense = int(resume_data[f'bot_stealth_hunt_last_evaluated_enemy_defense'])
+
         # ECONOMY_README.md 'Efficiency cutoff': restore last round's gather-efficiency
-        # floor so resumed games judge conduit efficiency with the same bar.
-        if f'bot_flow_gather_efficiency_cutoff' in resume_data and bot.flow_analyzer is not None:
-            bot.flow_analyzer.efficiency_cutoff = float(resume_data[f'bot_flow_gather_efficiency_cutoff'])
+        # floor so resumed games judge conduit efficiency with the same bar. The rolling
+        # per-turn evidence is loaded as well; without it, legacy scalar-only resumes keep
+        # that scalar frozen instead of recomputing from one rehydrated compatibility move.
+        if bot.flow_analyzer is not None:
+            if f'bot_flow_gather_efficiency_cutoff' in resume_data:
+                bot.flow_analyzer.efficiency_cutoff = float(resume_data[f'bot_flow_gather_efficiency_cutoff'])
+            bot.flow_analyzer.load_efficiency_window_state(resume_data, bot._map.turn)
 
         if f'bot_is_all_in_army_advantage' in resume_data:  # ={self.is_all_in_army_advantage}')
             bot.is_all_in_army_advantage = BotStateQueries.parse_bool(bot, resume_data[f'bot_is_all_in_army_advantage'])
@@ -106,6 +135,11 @@ class BotSerialization:
             # Tests/test_CityContestation.py CityContestationTests.test_should_serialize_and_deserialize_city_capture_plan_tiles:
             # The existing-plan branch depends on the plan timestamp being close to the resumed turn.
             bot.city_capture_plan_last_updated = int(resume_data[f'bot_city_capture_plan_last_updated'])
+        if f'bot_last_targeted_neut_city' in resume_data:
+            # UnitTests/test_FfaEndgame.py::FfaEndgameTests.test_last_targeted_neutral_city_txtmap_round_trip:
+            # this target feeds CityAnalyzer's cross-turn relevance bonus, so a resume must keep
+            # the same neutral-city commitment instead of re-breaking ties one turn later.
+            bot.cityAnalyzer.last_targeted_neut_city = BotStateQueries.parse_tile_str(bot, resume_data[f'bot_last_targeted_neut_city'])
         if f'bot_finishing_exploration' in resume_data:  # ={self.finishing_exploration}')
             bot.finishing_exploration = BotStateQueries.parse_bool(bot, resume_data[f'bot_finishing_exploration'])
         if f'bot_targeting_army' in resume_data:  # ={self.targetingArmy.tile.x},{self.targetingArmy.tile.y}')
@@ -329,6 +363,9 @@ class BotSerialization:
         bot.win_condition_analyzer.load_city_contestation_history_from_map_data(resume_data)
         bot.win_condition_analyzer.load_projected_loss_all_in_state_from_map_data(resume_data)
         bot.win_condition_analyzer.load_recapture_lines_from_map_data(resume_data)
+        # UnitTests/test_WinConditionArmyUseExpectation.py::WinConditionArmyUseExpectationTests.test_legacy_txtmap_backfills_true_before_turn_150:
+        # explicit serialized state wins; absent early-test fixtures backfill the small-board expectation.
+        bot.win_condition_analyzer.load_expect_to_use_all_army_this_round_from_map_data(resume_data)
         logbook.info(
             f'BOT_SERIALIZATION_PRE_OT_LOAD turn={bot._map.turn} '
             f'targetPlayer={bot.targetPlayer} '
@@ -348,7 +385,11 @@ class BotSerialization:
 
         bot.last_init_turn = bot._map.turn - 1
 
-        bot.city_expand_plan = None
+        # Tests/test_Expansion.py::ExpansionTests.test_should_value_all_city_capture_plan_segments:
+        # never discard an uncommitted city/F25 plan on continuation load; older fixtures without
+        # the key still resume with no plan and naturally cold-recalculate one.
+        bot.city_expand_plan = deserialize_city_expansion_plan(
+            bot._map, resume_data.get('bot_city_expand_plan', ''))
         bot.expansion_plan = ExpansionPotential(0, 0, 0, None, [], 0.0, bot._map.turn)
         bot.enemy_expansion_plan = None
 
@@ -368,6 +409,11 @@ class BotSerialization:
 
         else:
             bot.armyTracker.armies = loadedArmies
+
+        # UnitTests/test_BotSerialization.py::BotSerializationTests.test_last_moved_tiles_survive_txtmap_resume:
+        # Apply this after load_armies because legacy army loading uses army.last_moved_turn as a
+        # fallback tile timestamp; the serialized tile value is authoritative movement-completion state.
+        TextMapLoader.load_last_moved_tiles(bot._map, resume_data)
 
         bot.history = History()
 
@@ -462,15 +508,18 @@ class BotSerialization:
 
     @staticmethod
     def convert_int_map_matrix_to_string(bot: EklipZBot, mapMatrix: MapMatrixInterface[int]) -> str:
-        return ','.join([str(mapMatrix[tile]) for tile in bot._map.get_all_tiles()])
+        # Tests/test_Performance.py::PerformanceTests.test_should_pick_turn_150_move_within_budget:
+        # matrix raw is already tile_index-ordered exactly like get_all_tiles; avoid re-inflating
+        # and re-indexing every Tile object for each of the many per-player resume matrices.
+        return ','.join([str(value) for value in mapMatrix.raw])
 
     @staticmethod
     def convert_float_map_matrix_to_string(bot: EklipZBot, mapMatrix: MapMatrixInterface[float]) -> str:
-        return ','.join([f'{mapMatrix[tile]:.2f}' for tile in bot._map.get_all_tiles()])
+        return ','.join([f'{value:.2f}' for value in mapMatrix.raw])
 
     @staticmethod
     def convert_bool_map_matrix_to_string(bot: EklipZBot, mapMatrix: MapMatrixInterface[bool] | MapMatrixSet) -> str:
-        return ''.join(["1" if mapMatrix[tile] else "0" for tile in bot._map.get_all_tiles()])
+        return ''.join(["1" if value else "0" for value in mapMatrix.raw])
 
     @staticmethod
     def convert_army_tracker_seen_tiles_to_string(bot: EklipZBot) -> str:
@@ -507,11 +556,16 @@ class BotSerialization:
         # which deserializes back to an empty set via convert_string_to_tile_set.
         if tiles is None:
             tiles = set()
-        return ''.join(["1" if tile in tiles else "0" for tile in bot._map.get_all_tiles()])
+        # Tests/test_Performance.py::PerformanceTests.test_should_pick_turn_150_move_within_budget:
+        # Tile equality/hash are tile_index identity, so this preserves the bitmap exactly while
+        # hashing each member once instead of hashing every Tile object once per map cell.
+        tile_indexes = {tile.tile_index for tile in tiles}
+        return ''.join(["1" if tile_index in tile_indexes else "0" for tile_index in range(len(bot._map.tiles_by_index))])
 
     @staticmethod
     def convert_tile_int_dict_to_string(bot: EklipZBot, tiles: typing.Dict[Tile, int]) -> str:
-        return ','.join([str(tiles.get(tile, '')) for tile in bot._map.get_all_tiles()])
+        values_by_index = {tile.tile_index: value for tile, value in tiles.items()}
+        return ','.join([str(values_by_index.get(tile_index, '')) for tile_index in range(len(bot._map.tiles_by_index))])
 
     @staticmethod
     def convert_general_land_evidence_to_string(bot: EklipZBot, evidence: typing.Dict[Tile, GeneralLandEvidence]) -> str:

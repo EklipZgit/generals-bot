@@ -56,9 +56,64 @@ option left.
   `RecaptureLine` tracks connected enemy-believed tiles closer to our general
   than theirs, away from the predicted enemy attack path.
 - **Launch:** sending out army to intercept enemy captures and limit forcing damage.
+- **Guaranteed-kill window:** the temporary position after the enemy spends
+  their main/general army (usually visible through the scoreboard and a city
+  gain) where a concrete maximum-army route can reach their narrow general-position
+  candidates before production and gathering rebuild the defense.
 - **Leaf move:** use the local code meaning. In expansion, `bot.leafMoves` and
   `captureLeafMoves` are frontier candidates; in gather, leaf ordering chooses
   which move to play from an already-built gather forest.
+
+### Recapture lines are cleanup, not a large-army magnet
+
+A recapture-line tile is still fundamentally an enemy-tile capture: the normal
+enemy capture value already prices the zero-sum round-end swing (we gain the
+tile, they lose it). Any additional recapture-line weighting is only a small
+certainty premium because the line is off the enemy's predicted rally corridor.
+It must never scale large enough to make each tiny tile look like an
+extreme-value intercept.
+
+Ownership certainty is a tiebreak, not a separate priority tier. A tile visible
+as enemy, or last directly observed as enemy and now in fog, is reliable
+enemy-capture evidence; an undiscovered temp-fog enemy prediction is only an
+inference. Capture scoring may give observed enemy land a small certainty
+premium over temp-fog predictions, but econ v/t and executable contiguity
+remain primary.
+
+That distinction matters for army assignment. A large forward army that can
+spend the rest of the round moving through contiguous enemy land must do so:
+every move both captures and sinks the army deeper toward hostile production.
+Short recapture salients behind that frontier are cleanup work for the general,
+new production, or small local armies that can finish them before the round
+boundary. Sending the main forward column into such a salient strands it in a
+dead end and then spends further moves escaping through low-value friendly or
+neutral tiles - the same army-utilization loss as idling part of the stack.
+Recapture lines remain valuable when no better contiguous enemy capture line
+can use those moves, but their low risk does not make them infinitely valuable.
+
+The same contiguity constraint applies to abstract post-intercept recapture
+extensions. Once the intercept path is captured, each projected follow-up
+recapture still costs a move and enough lead army to take the next enemy tile;
+a dead-end salient cannot feed one recapture per turn merely because the
+intercepting stack is large. Projected capacity must be bounded by the
+contiguous target-team ground reachable from the intercept tail, excluding
+captures already explicitly priced on the intercept path. Otherwise the
+abstract extension becomes a fantasy capture line and can steal the forward
+army from a real deep capture line. When the intercept tail is still inside
+friendly land, however, part of that recapture budget can instead represent
+tiles the inbound enemy is about to capture before the collision; an
+ownership-only contiguity bound must not zero those future recaptures.
+
+Projected launch follow-up captures obey the same army-capacity rule. They are
+captures by the moving lead army, not free map-wide income: after the concrete
+route, each capture must leave one army behind and defeat the next defender.
+A launch that arrives with little or no surviving lead army cannot project the
+rest of the round as enemy captures. Without that constraint, the backwards
+assignment looks artificially good: the small general appears to project deep
+captures while the large forward army wastes its real moves on short cleanup.
+(Live example: `Nlre3Gi9F` turn 132 - the 32 on (11,11) belonged on the deep
+westward enemy line, while the short (9,12)-(9,11)-(8,11) salient was general
+cleanup.)
 
 ## Gather vs expand efficiency ladder
 
@@ -112,6 +167,17 @@ Two ways we orphan a tile:
 
 Tiles that border enemy tiles are exempt from this analysis - a line onto enemy
 tiles is itself an attack line, which is a valid army sink.
+
+**Opportunistic mid-gather expansion must be a leaf move:** expansion moves
+played opportunistically while the cycle is in gather mode must capture a
+frontier tile immediately. A friendly-to-friendly setup hop from a multi-turn
+expansion plan is only legal when the bot has actually committed to executing
+that plan. Otherwise the hop spends attack/gather fuel without producing econ,
+and the gather phase will often pull the same stack backwards next turn -
+exactly the orphaning/tempo-loss pattern from
+`Human.exe-1v1-2026-12-21_15-56-49---Nlre3Gi9F` turns 66-68, where
+`10,12->11,12` and `11,11->11,12` were expansion-plan setup hops and
+`11,12->11,11` reversed the second one for the needToKill gather.
 
 **Must-gather-together rule:** if tile T's *only* efficient route to an army
 sink flows through tile X, then gathering X forces gathering T first - X's
@@ -233,6 +299,29 @@ angles as possible:
 This mandate **ceases the moment they have any large army visible**. A visible
 large enemy army means the all-in is mutual or answered - switch back to normal
 expansion / city contest / dive-only-when-vulnerable judgment.
+
+### Enemy city captures can open a guaranteed-kill window
+
+When the enemy spends their main/general army taking a neutral city, the
+correct default is immediate punishment, not waiting for normal launch timing.
+The scoreboard army drop and city gain are visible even when the city itself is
+hidden. If their general-position candidates are narrow and our maximum
+reachable army can win the race before general/city production and defensive
+gathering rebuild the position, the attack must start immediately. Staging
+nearby army onto the attack corridor before the general arrives is part of the
+launch, not a separate economy decision.
+
+This is not a blanket rule to dive every enemy city capture. The trigger is the
+combination of:
+
+1. a large enemy standing-army drop consistent with paying a neutral-city cost;
+2. few remaining enemy defensive masses;
+3. a narrow enemy-general candidate set; and
+4. a concrete maximum-army route that arrives before the defense rebuilds.
+
+Normal `launchTiming` governs economic launches. It must not delay a validated
+guaranteed-kill window, because every delayed turn is direct general/city
+production for the defender.
 
 ### All-in discipline while winning
 

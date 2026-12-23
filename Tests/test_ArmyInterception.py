@@ -2154,21 +2154,6 @@ class ArmyInterceptionTests(TestBase):
                     tile = playerMap.GetTile(8, 18)
                     self.assertOwned(general.player, tile)
 
-# 22-12 with everything bad
-# 11f 19p - hacked defense intercept
-# 10-20 with defense -1 instead of -2
-# 17f 18p - initial intercept/expand impl
-# 43f 38p
-# 56f 63p 1s, lots are only failing by 1-2 econ dropped, too, instead of 10-20
-# 70f 59p 4s after "new" expansion revamp (RoundPlan)
-# 86f 55p 4s after reworking a bunch of stuff and better unit testing. Prior to fixing other tests that may be asserting incorrectly. Broke splitting and started disregarding tile-blocking, for now.
-        # DO NOT COMMIT UNTIL SPLITTING FIXED, SEE
-            # test_should_split_when_necessary_to_defend_multiple_targets
-            # test_should_split_or_delay_when_appropriate
-            # test_should_split_to_avoid_repetition_behind_on_tiles
-# 87f 69p 4s, after adding a bunch of new tests and NOT fixing splitting above (lol).
-# 83f 75p 4s, after VERY FIRST attempt at pruning intercept points based on distance to average tile position...? No way that stuff is even right
-
     def test_should_intercept_preventing_massive_damage(self):
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
         for armyOffs in [0, -1, 1, -2, 2]:
@@ -2856,23 +2841,6 @@ setting bestInterceptTable[dist 1]:
 
         self.assertTileDifferentialGreaterThan(1, simHost, 'fucking, do the thing')
 
-# 22-12 with everything bad
-# 11f 19p - hacked defense intercept
-# 10-20 with defense -1 instead of -2
-# 17f 18p - initial intercept/expand impl
-# 43f 38p
-# 56f 63p 1s, lots are only failing by 1-2 econ dropped, too, instead of 10-20
-# 70f 59p 4s after "new" expansion revamp (RoundPlan)
-# 86f 55p 4s after reworking a bunch of stuff and better unit testing. Prior to fixing other tests that may be asserting incorrectly. Broke splitting and started disregarding tile-blocking, for now.
-        # DO NOT COMMIT UNTIL SPLITTING FIXED, SEE
-            # test_should_split_when_necessary_to_defend_multiple_targets
-            # test_should_split_or_delay_when_appropriate
-            # test_should_split_to_avoid_repetition_behind_on_tiles
-# 87f 69p 4s, after adding a bunch of new tests and NOT fixing splitting above (lol).
-# 83f 75p 4s, after VERY FIRST attempt at pruning intercept points based on distance to average tile position...? No way that stuff is even right
-# 100f 77p 3s, after hacking some stuff? In 3min 4sec. With limit 3 dist common tile search
-# 101f 76p 3s, 3 min 7s, in 3 min 7 s (with greater limit common tile search space (11-24-2024)
-# 88f 131p 6s, 5 min 24s - with the claude fable 5 tweak to the something cone of allowedSearchRegion or whatever
     def test_should_not_allow_enemy_to_dodge_back_away_from_general_without_countercapping(self):
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
         mapFile = 'GameContinuationEntries/should_not_allow_enemy_to_dodge_back_away_from_general_without_countercapping___xow-pf3Af---0--290.txtmap'
@@ -3289,3 +3257,140 @@ setting bestInterceptTable[dist 1]:
             'it was going to make anyway, so the damage blocked is 0 and the move is a no-op')
         self.assertEqual([True], turn144DestWasEnemyOrNeutral,
             f'turn 144 should be spent capturing enemy/neutral tiles (e.g. with 12,7 or 13,8), got {move}')
+
+    def test_should_intercept_enemy_24_instead_of_routing_general_backwards(self):
+        # NOTE: the fixture's serialized enemy army R at 10,9 was corrected from last_moved_turn 0
+        # to 70. The live tracker minted it with the constructor default 0 because
+        # ArmyTracker.resolve_fog_emergence's brand-new-army branch never stamped movement for a
+        # positive emergence on an already-visible tile (fixed there now); the continuation
+        # deserializes army clocks verbatim instead of reprocessing the emergence, so the corrupted
+        # input would otherwise pin the broken stationary-gate behavior forever. lm=70 is exactly
+        # what the fixed tracker writes scanning this same board at turn 71 (map.turn - 1).
+        # The same counterfactual tracker state also includes the expected paths observed from the
+        # fixed uninterrupted turn-70 -> 71 transition (seed-0 adjacency ordering), and the
+        # persistence/last-move keys are the pre-decision turn-70 values rather than the future
+        # post-submission turn-71 values that live txtmap dumps physically contain.
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_intercept_enemy_24_instead_of_routing_general_backwards___Nlre3Gi9F---0--71.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_intercept_enemy_24_instead_of_routing_general_backwards___Nlre3Gi9F---0--71.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 71, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=71)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 71
+        # simHost.queue_player_moves_str(general.player, '12,11->12,10  14,12->14,13->14,12  9,11->7,11  14,12->13,12->13,11->12,11->12,10->10,10  14,12->13,12->13,11  14,12->13,12  10,10->10,7->7,7->7,9->10,9')  # replay line for Human.exe
+        simHost.queue_player_moves_str(enemyGeneral.player, '10,9->10,10->11,10->11,12->9,12->9,11->6,11  3,6->5,6->5,7->7,7->7,9->10,9->10,7  6,4->7,4  3,10->3,11  5,4->5,3')  # replay moves: zzd_bot EK
+        # proof: the general stack gathers the friendly 2s down the direct lane and
+        # collides with the visible 24 at 11,11 before it can run through our territory.
+        # simHost.queue_player_moves_str(general.player, '14,12->13,12->13,11->12,11->11,11')
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        simHost.set_move_assertions([
+            (playerMap.At(14, 12), playerMap.At(13, 12)),
+            (playerMap.At(13, 12), playerMap.At(13, 11)),
+            (playerMap.At(13, 11), playerMap.At(12, 11)),
+            (playerMap.At(12, 11), playerMap.At(11, 11)),
+        ], player=general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=5)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertIsNone(winner)
+        self.assertOwnedXY(11, 11, 'the direct interception should destroy the visible enemy 24 instead of letting it run through our land')
+
+    def test_should_intercept_enemy_24_instead_of_moving_down_away(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_intercept_enemy_24_instead_of_moving_down_away___Nlre3Gi9F---0--72.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_intercept_enemy_24_instead_of_moving_down_away___Nlre3Gi9F---0--72.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 72, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=72)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 72
+        # simHost.queue_player_moves_str(general.player, '14,12->14,13->14,12  9,11->7,11  14,12->13,12->13,11->12,11->12,10->10,10  14,12->13,12->13,11  14,12->13,12  10,10->10,7->7,7->7,9->10,9  13,12->13,11')  # replay line for Human.exe
+        simHost.queue_player_moves_str(enemyGeneral.player, '10,10->11,10->11,12->9,12->9,11->6,11  3,6->5,6->5,7->7,7->7,9->10,9->10,7  6,4->7,4  3,10->3,11  5,4->5,3  3,6->4,6')  # replay moves: zzd_bot EK
+        # proof: step backwards up the visible threat path and meet the 24 at 12,11.
+        # simHost.queue_player_moves_str(general.player, '14,12->13,12->13,11->12,11')
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        simHost.set_move_assertions([
+            ((14, 12), (13, 12)),
+            ((13, 12), (13, 11)),
+            ((13, 11), (12, 11)),
+        ], general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=3)
+        self.assertNoFriendliesKilled(map, general)
+
+    def test_should_properly_value_interceptions_in_complex_situations(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_overvalue_interception_when_safe_and_ahead_on_land_and_can_cap_en_tiles_rest_of_round___q8pwCTn96---1--229.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_overvalue_interception_when_safe_and_ahead_on_land_and_can_cap_en_tiles_rest_of_round___q8pwCTn96---1--229.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 229, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=229)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 21 turns after turn 229
+        # simHost.queue_player_moves_str(general.player, '9,11->10,11  7,15->8,15  10,11->12,11  8,15->8,16  15,13->16,13  8,16->9,16  12,11->12,12  9,16->8,16  11,13->11,14  12,12->12,9  8,16->8,13->7,13->7,12->6,12  5,13->5,12  12,9->13,9')  # replay line for Human.exe
+        # proof (NOT CORRECT, CORRECT IS TO INTERCEPT)
+        # simHost.queue_player_moves_str(enemyGeneral.player, '12,9->12,14->8,14->8,13->7,13->7,12->4,12->4,10  9,10->9,11  3,3->2,3  16,6->16,7  7,2->7,1')  # replay moves: zzd_bot EK
+        # simHost.queue_player_moves_str(general.player, '9,11->9,9->12,9->12,14->8,14->8,13  7,15->7,12->6,12  5,13->5,12  4,13->4,12')  # best line for Human.exe? nets +9 econ round end
+
+        # proof if human intercepts - ok yeah this is better still in both cases
+        # simHost.queue_player_moves_str(enemyGeneral.player, '12,9->12,13  11,4->10,4  12,0->10,0->10,4->9,4->9,9->8,9->7,9->7,10->1,10->1,12')  # alt response moves, nets +15 econ round end naively
+        # simHost.queue_player_moves_str(enemyGeneral.player, '12,9->12,13  11,4->10,4  12,0->10,0->10,4->9,4->9,7->10,7->10,9->8,9  8,8->8,9')  # alt alt response if intercepts, ends +10 econ (assumes human goes 7,15->7,10
+        # simHost.queue_player_moves_str(general.player, '9,11->12,11  11,12->12,12  7,15->7,10->9,10->9,9->10,9->10,7  6,9->6,8')  # best line for Human.exe? Ends +11, assumes human assumes enemy intercepts and doesn't waste a move trying to run
+        # alt intercept if human spends 2 extra moves to grab more army
+        # simHost.queue_player_moves_str(enemyGeneral.player, '12,9->12,13  11,4->10,4  12,0->10,0->10,4->9,4->9,8->10,8  3,3->3,2  5,3->5,2  6,3->6,2  7,2->7,1->6,1')  # alt alt response if intercepts
+        # simHost.queue_player_moves_str(general.player, '9,11->12,11  11,12->12,12  8,15->7,15  7,16->7,10->9,10->9,9->10,9->10,7')  # best line for Human.exe, +14 lol. So leaving behind those 10 army is actually catestrophic here, its insanely important that we assume that the enemy will be attacking with more army here and that we need to intercept.
+
+        # BAD alt intercept with offensive micro dodge option if human does ^ but lets offensive micro take control. +9, so offensive micro is incorrect here (because intercepting yields more blocked damage and opp doesn't have more offensive options in their toolkit
+        simHost.queue_player_moves_str(enemyGeneral.player, '12,9->12,13  11,4->10,4  12,0->10,0->10,4->9,4->9,12->8,12->8,14')  # alt alt response if no second intercept
+        simHost.queue_player_moves_str(general.player, '9,11->12,11  11,12->12,12  8,15->7,15  7,16->7,10->9,10->9,9->10,9->13,9->13,5->12,5->12,0')  # worse than just intercepting 2nd army
+
+        # this is a very interesting move sequence because proper play involves lots of working parts, making it a great test to vet fully working bot:
+        # * must properly intercept
+        # * must properly expect enemy 2nd push and meet with appropriate army
+        # * must evaluate dodging the 2nd army vs intercepting it appropriately since dodging is objectively just worse since the opp doesn't have any other equal value options vs continuing to capture, and we aren't creating a kill threat
+
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=21)
+        self.assertNoFriendliesKilled(map, general)
+
+        self.assertTileDifferentialGreaterThan(8, simHost, 'just chasing with 1 wasted move yields this but tbh'
+                                                           ' we should be able to force +14 here if we properly recognize that our subsequent 7,15 push will be met with a counter army '
+                                                           'and estimate that counter army appropriately to determine that 2 extra moves for 10 more army in the push is super worth it. '
+                                                           'The crux there is that we need flow expansion to expect to have to sink extra army down mid so that it cant assume it can cap rest of round with the 35 on 7,15')
+
+# ArmyInterception baseline history
+# 22-12 with everything bad
+# 11f 19p - hacked defense intercept
+# 10-20 with defense -1 instead of -2
+# 17f 18p - initial intercept/expand impl
+# 43f 38p
+# 56f 63p 1s, lots are only failing by 1-2 econ dropped, too, instead of 10-20
+# 70f 59p 4s after "new" expansion revamp (RoundPlan)
+# 86f 55p 4s after reworking a bunch of stuff and better unit testing. Prior to fixing other tests that may be asserting incorrectly. Broke splitting and started disregarding tile-blocking, for now.
+        # DO NOT COMMIT UNTIL SPLITTING FIXED, SEE
+            # test_should_split_when_necessary_to_defend_multiple_targets
+            # test_should_split_or_delay_when_appropriate
+            # test_should_split_to_avoid_repetition_behind_on_tiles
+# 87f 69p 4s, after adding a bunch of new tests and NOT fixing splitting above (lol).
+# 83f 75p 4s, after VERY FIRST attempt at pruning intercept points based on distance to average tile position...? No way that stuff is even right
+# 100f 77p 3s, after hacking some stuff? In 3min 4sec. With limit 3 dist common tile search
+# 101f 76p 3s, 3 min 7s, in 3 min 7 s (with greater limit common tile search space (11-24-2024)
+# 88f 131p 6s, 5 min 24s - with the claude fable 5 tweak to the something cone of allowedSearchRegion or whatever
+# 107f 133p 5ig 26-12-21 pre-change baseline before intercept wave/valuation rework (methods: 63f 63p 5ig, subtests: 44f 70p 0ig)
+# 116f 124p 5ig 26-12-21 after intercept wave/valuation rework (methods: 66f 60p 5ig, subtests: 50f 64p 0ig; 2a deadline split, 2b euclid-gate removal, max-blocked valuation, launch corridor subtraction; fixed 5, broke 8)

@@ -32,8 +32,9 @@ Example:
 ```
 
 - `Nf` = unittest failures **plus errors**. The format has no separate error bucket.
-- `Np` = passed tests.
-- `Nig` = skipped/ignored tests. Use `0ig` when there are none.
+- `Np` = passed test-method and subTest-iteration nodes.
+- `Nig` = skipped/ignored test-method and subTest-iteration nodes. Use `0ig` when there are none.
+- All three counts use PyCharm's `methods + subtests` node model, matching historical baselines.
 - Date uses two-digit year: `26-12-04`, never `2026-12-04`.
 - Description is about 10 words or fewer. Say whether this is a pre-change baseline
   or the current state after a fix.
@@ -71,33 +72,23 @@ Example:
    that alone as a failed baseline run. The raw output and summary are written under
    `C:\cascade-debug-output\generals-bot`.
 
-5. Read the unittest footer in the raw output:
+5. Read `BASELINE_COUNTS=` emitted by `RunUnittestBaseline.py` in its stdout and in
+   `<name>_summary.txt`. Optionally cross-check the `SUBTEST_ACCOUNTING:` footer in
+   `<name>_raw.txt`, including the `METHOD_*` and `SUBTEST_*` breakdowns:
 
    ```powershell
-   Select-String -Path C:\cascade-debug-output\generals-bot\defense_before_some_change_raw.txt -Pattern '^Ran \d+ tests', '^(OK|FAILED)'
+   Select-String -Path C:\cascade-debug-output\generals-bot\defense_before_some_change_summary.txt -Pattern '^BASELINE_COUNTS='
+   Select-String -Path C:\cascade-debug-output\generals-bot\defense_before_some_change_raw.txt -Pattern '^SUBTEST_ACCOUNTING:'
    ```
 
-   Calculate:
+   `BASELINE_COUNTS=<Nf>f <Np>p <Nig>ig` is already in canonical form. `Nf`, `Np`,
+   and `Nig` count every test-method node plus every individual `self.subTest(...)`
+   iteration node, matching PyCharm and this repo's historical baselines.
 
-   ```text
-   total = number after "Ran"
-   Nf = failures + errors
-   Nig = skipped
-   Np = total - Nf - Nig
-   ```
-
-   Example footer:
-
-   ```text
-   Ran 160 tests in 123.4s
-   FAILED (failures=64, errors=1, skipped=5)
-   ```
-
-   becomes `65f 90p 5ig` because `(64 + 1) + 90 + 5 = 160`.
-
-   `RunUnittestBaseline.py`'s `*_summary.txt` is for per-test regression diffing.
-   Do not use its `PASS_COUNT` for the comment: it does not separately account for
-   skipped tests. Use the raw unittest footer.
+   Never calculate `Np` as `Ran N - failures - errors - skipped` from the raw unittest
+   footer. `Ran N` counts test methods only, while `failures` and `errors` include
+   individual subtest iterations, so that subtraction undercounts passes and breaks the
+   total invariant on any file using `self.subTest(...)`.
 
 6. Append the new canonical line as the final baseline entry, keeping oldest entries
    first and newest last. Then compile-check the edited file:

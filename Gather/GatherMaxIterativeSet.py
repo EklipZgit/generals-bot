@@ -2,6 +2,7 @@ import heapq
 import random
 import time
 import typing
+from dataclasses import dataclass, field
 
 import logbook
 import networkx as nx
@@ -23,6 +24,13 @@ from Path import Path
 from ViewInfo import ViewInfo, TargetStyle, PathColorer
 from base.client.map import MapBase
 from base.client.tile import Tile
+
+
+@dataclass(slots=True)
+class SteinerReconnectCache:
+    graph_key: tuple | None = None
+    graph_result: NetworkXHelpers.WeightedAdjacencyGraphResult | None = None
+    weighted_adjacency_by_component: dict[tuple[int, ...], NetworkXHelpers.WeightedAdjacencyData] = field(default_factory=dict)
 
 
 def _knapsack_max_set_gather_iteration(
@@ -639,6 +647,7 @@ def _knapsack_max_set_gather_iterative_prune(
     bestVal = -10000
     bestStart = newStartTilesDict
     bestTurns = 1
+    steinerGraphCache = SteinerReconnectCache()
 
     try:
         while lastPrunedTo < fullTurns:
@@ -819,9 +828,19 @@ def _knapsack_max_set_gather_iterative_prune(
             rootForestSubset = set()
             gatherVal = 0
             armySum = 0
+            # Tests/test_Performance.py::PerformanceTests.test_should_pick_turn_150_move_within_budget_continuous:
+            # several roots commonly belong to the same reconnected component. subset_with_values
+            # rebuilds and rehashes that whole component for every root; cache it by canonical
+            # component root for this scoring pass. The component contents/value sums are unchanged.
+            root_component_subsets: dict[Tile, tuple[set[Tile], list[float]]] = {}
             for rootTile in rootTiles:
                 if rootTile in forest:
-                    recon, (thisRootGath, thisRootArmy) = forest.subset_with_values(rootTile)
+                    component_root = forest[rootTile]
+                    cached_subset = root_component_subsets.get(component_root)
+                    if cached_subset is None:
+                        cached_subset = forest.subset_with_values(rootTile)
+                        root_component_subsets[component_root] = cached_subset
+                    recon, (thisRootGath, thisRootArmy) = cached_subset
                     rootForestSubset.update(recon)
                     gatherVal += thisRootGath
                     armySum += thisRootArmy
@@ -890,6 +909,7 @@ def _knapsack_max_set_gather_iterative_prune(
                 liveRenderer=liveRenderer,
                 pruneReconnectCountMatrix=pruneReconnectCountMatrix,
                 skipTiles=skipTiles,
+                steinerGraphCache=steinerGraphCache,
                 # This WAS here to update the start dist
                 # parentPruneFunc=lambda t, prunedNode: _start_tiles_prune_helper(startTilesDict, t, prunedNode)
             )
@@ -958,7 +978,7 @@ def prune_set_naive(
     while len(toPrune) - len(rootTiles) > pruneTo and dcQueue:
         _, t = heapq.heappop(dcQueue)
 
-        newPruned = _prune_connected_by_value(t, toPrune, valueMatrix, rootTiles, tileDictToPrune, dropSimilarOffset=0.1, logEntries=logEntries)
+        newPruned = _prune_connected_by_value(t, toPrune, valueMatrix, rootTiles, tileDictToPrune, dropSimilarOffset=0.1, logEntries=logEntries, minRemaining=pruneTo)
         for t in newPruned:
             # already done by the _prune_connected_by_value func..
             # toPrune.discard(t)
@@ -1248,6 +1268,7 @@ def _prune_connected_by_value(
         tileDictToPrune: typing.Dict[Tile, typing.Any] | None,
         dropSimilarOffset: float = 0.0,
         logEntries: typing.List[str] | None = None,
+        minRemaining: int = 0,
 ) -> typing.List[Tile]:
     """
     prunes connected with value equal to or lower than
@@ -1263,6 +1284,8 @@ def _prune_connected_by_value(
     pruned = []
 
     while q:
+        if len(setToPrune) - len(rootTiles) <= minRemaining:
+            break
         tile, fromVal = q.pop()
 
         curVal = valueMatrix.raw[tile.tile_index]
@@ -1310,6 +1333,7 @@ def prune_set_to_turns_and_reconnect_with_values(
         overpruneCutoff: int | None = None,
         logEntries: typing.List[str] | None = None,
         liveRenderer: DebugLiveViewerHost | None = None,
+    steinerGraphCache: SteinerReconnectCache | None = None,
 ) -> typing.Tuple[int, float, typing.Set[Tile]]:  # FastDisjointTileSetMultiSum
     """
     Prunes bad nodes from a set, and then rejoins them.
@@ -1326,6 +1350,8 @@ def prune_set_to_turns_and_reconnect_with_values(
     @return: gatherTurns, gatherValue, rootNodes
     """
 
+    if logEntries is None:
+        logEntries = []
     desiredTotalNodes = turns + len(rootTiles)
 
     # pruneDiff = len(toPrune) - len(rootTiles) - turns
@@ -1356,7 +1382,7 @@ def prune_set_to_turns_and_reconnect_with_values(
 
     # over prune the set naively, before we reconnect it. TODO adjust the overprune amount...?
     # naiveTargetTurns = overpruneCutoff - random.randint(-2, 5)
-    naiveTargetTurns = overpruneCutoff - 5
+    naiveTargetTurns = max(5, overpruneCutoff - 5)
     prunedTiles = prune_set_naive(rootTiles, toPrune, naiveTargetTurns, valueMatrix, pruneReconnectCountMatrix, tileDictToPrune, logEntries)
     if liveRenderer:
         liveRenderer.view_info.add_stats_line(f'O - ORANGE = {len(prunedTiles)} naive pruned ({len(toPrune)} remaining, tg {naiveTargetTurns}) (drawn over the white circles)')
@@ -1381,7 +1407,8 @@ def prune_set_to_turns_and_reconnect_with_values(
             overpruneCutoff,
             baseCaseFunc,
             tileDictToPrune,
-            liveRenderer)
+            liveRenderer,
+            steinerGraphCache=steinerGraphCache)
         logEntries.append(f'   steiner {len(reconnectedSubset)}')
     elif desiredTotalNodes / finalTargetTurns > 0.85 and iteration & 2 != 0:  #  and iteration & 2 != 0
         gathVal, rawArmy, reconnectedSubset = _reconnect_dynamic_find_forest(
@@ -1479,7 +1506,8 @@ def _reconnect_steiner_subprune(
         overpruneCutoff,
         baseCaseFunc,
         tileDictToPrune,
-        liveRenderer
+        liveRenderer,
+        steinerGraphCache: SteinerReconnectCache | None = None,
 ) -> typing.Tuple[float, float, typing.Set[Tile]]:
     """
     Reconnects a partially disconnected set and returns the valueSum / armySum of the reconnected set.
@@ -1502,22 +1530,59 @@ def _reconnect_steiner_subprune(
     # steinerGraph = NetworkXHelpers.build_networkX_graph_flat_weight_mod_subtract(
     #     map, valueMatrix, baseWeight=1000, bannedTiles=skipTiles
     # )
-    steinerGraph = NetworkXHelpers.build_networkX_graph_flat_weight_mod_scale(
-        map, valueMatrix, bannedTiles=skipTiles, obstacleRoots=rootTiles
+    cacheKey = (
+        id(valueMatrix),
+        None if skipTiles is None else tuple(sorted(t.tile_index for t in skipTiles)),
+        tuple(sorted(t.tile_index for t in rootTiles)),
     )
+    graphResult = None
+    if steinerGraphCache is not None and steinerGraphCache.graph_key == cacheKey:
+        graphResult = steinerGraphCache.graph_result
+    if graphResult is None:
+        # Tests/test_Performance.py::PerformanceTests.test_should_pick_turn_150_move_within_budget_continuous:
+        # iterative reconnect evaluation only needs the exact weighted grid adjacency, node order,
+        # and edge weights. Skipping NetworkX object materialization removes several milliseconds of
+        # per-turn overhead while the direct Mehlhorn path below preserves the same edge ordering.
+        graphResult = NetworkXHelpers.build_weighted_adjacency_graph_flat_weight_mod_scale(
+            map, valueMatrix, bannedTiles=skipTiles, obstacleRoots=rootTiles, include_graph=False
+        )
+        if steinerGraphCache is not None:
+            steinerGraphCache.graph_key = cacheKey
+            steinerGraphCache.graph_result = graphResult
+    nodePresent = graphResult.node_present
+    fullWeightedAdjacencyData = (graphResult.weighted_adjacency, graphResult.node_count)
     # UnitTests.test_GatherMaxSetDirection.GatherMaxSetDirectionTests.test_explicit_obstacle_root_is_retained_without_crossing_other_city
     # covers required obstacle destinations. Roots are retained even when physically disconnected, while
     # non-root terminals outside every root component are orphans and must not be requested from Steiner.
-    toReconnectInGraph = [t for t in toReconnect | rootTiles if t.tile_index in steinerGraph]
+    toReconnectInGraph = [t for t in toReconnect | rootTiles if nodePresent[t.tile_index]]
     reconnectedSubset = rootTiles.copy()
-    pendingRoots = {t.tile_index for t in rootTiles if t.tile_index in steinerGraph}
+    pendingRoots = {t.tile_index for t in rootTiles if nodePresent[t.tile_index]}
     while pendingRoots:
-        component = nx.node_connected_component(steinerGraph, min(pendingRoots))
+        component = NetworkXHelpers.get_connected_component_from_weighted_adjacency(
+            graphResult.weighted_adjacency,
+            min(pendingRoots))
         pendingRoots.difference_update(component)
         terminals = [t for t in toReconnectInGraph if t.tile_index in component]
         if len(terminals) > 1:
-            reconnectedSubset.update(GatherSteiner.build_network_x_steiner_tree_from_arbitrary_nx_graph(
-                map, steinerGraph.subgraph(component), requiredTiles=terminals))
+            componentKey = tuple(sorted(component))
+            if len(component) == graphResult.graph_node_count:
+                weightedAdjacencyData = fullWeightedAdjacencyData
+                orderedNodes = graphResult.node_order
+            else:
+                weightedAdjacencyData = None
+                if steinerGraphCache is not None:
+                    weightedAdjacencyData = steinerGraphCache.weighted_adjacency_by_component.get(componentKey)
+                if weightedAdjacencyData is None:
+                    weightedAdjacencyData = GatherSteiner._filter_weighted_adjacency_exact(fullWeightedAdjacencyData, component)
+                    if steinerGraphCache is not None:
+                        steinerGraphCache.weighted_adjacency_by_component[componentKey] = weightedAdjacencyData
+                orderedNodes = tuple(node for node in graphResult.node_order if node in component)
+            reconnectedSubset.update(GatherSteiner.build_network_x_steiner_tree_from_weighted_adjacency(
+                map,
+                weightedAdjacencyData,
+                orderedNodes,
+                graphResult.edge_weights,
+                requiredTiles=terminals))
     reconnectionTiles = []
     gathVal = 0
     rawArmy = 0
@@ -1672,9 +1737,18 @@ def _reconnect_dynamic_find_forest(
     reconnectedSubset = set()
     gathVal = 0
     rawArmy = 0
+    # Tests/test_Performance.py::PerformanceTests.test_should_pick_turn_150_move_within_budget_continuous:
+    # same exact component-subset reuse as the iterative prune scoring loop above; root order and
+    # per-root value accumulation are unchanged, only the repeated circular-list-to-set rebuild is skipped.
+    root_component_subsets: dict[Tile, tuple[set[Tile], list[float]]] = {}
     for rootTile in rootTiles:
         if rootTile in forest:
-            recon, (thisRootGath, thisRootArmy) = forest.subset_with_values(rootTile)
+            component_root = forest[rootTile]
+            cached_subset = root_component_subsets.get(component_root)
+            if cached_subset is None:
+                cached_subset = forest.subset_with_values(rootTile)
+                root_component_subsets[component_root] = cached_subset
+            recon, (thisRootGath, thisRootArmy) = cached_subset
             reconnectedSubset.update(recon)
             gathVal += thisRootGath
             rawArmy += thisRootArmy
@@ -2190,6 +2264,10 @@ def gather_max_set_iterative_plan(
     logEntries = []
 
     friendlyPlayers = map.get_teammates(searchingPlayer)
+    if isinstance(startTiles, dict):
+        initialStartTileSet = set(startTiles.keys())
+    else:
+        initialStartTileSet = set(startTiles)
 
     # UnitTests/test_GatherMaxSetDirection.py::test_continues_east_after_the_actual_first_gather_move:
     # Price the five extra units from the forest's 6x depleted-tile routing cost in
@@ -2210,15 +2288,39 @@ def gather_max_set_iterative_plan(
         if shouldLog:
             logbook.info("Using emptyVal valueFunc")
 
+        # Tests/test_Gather.py::GatherTests.test_should_gather_14_17_not_17_15 and
+        # UnitTests/test_GatherMaxSetDirection.py::GatherMaxSetDirectionTests.test_equal_value_dead_end_leaf_wins_before_ordinary_sibling:
+        # a friendly tile with exactly one pathable exit is a topological dead-end. When endpoint
+        # economics tie exactly, that dead-end must be gathered before its sole conduit can be spent;
+        # otherwise the conduit move strands the tile behind a trail of 1s. Precompute the topology
+        # because this tie-break must not distort the gathered army/value arithmetic below.
+        deadEndFriendlyTiles: typing.Set[Tile] = set()
+        for tile in map.get_all_tiles():
+            if tile.player != searchingPlayer or tile.army <= 1 or not tile.isPathable:
+                continue
+            pathableExitCount = 0
+            for adjacentTile in tile.movable:
+                if adjacentTile.isPathable:
+                    pathableExitCount += 1
+                    if pathableExitCount > 1:
+                        break
+            if pathableExitCount == 1:
+                deadEndFriendlyTiles.add(tile)
+
         def default_value_func_max_set_gathered_per_turn(
                 currentTile,
                 priorityObject
         ):
+            # UnitTests/test_GatherMaxSetDirection.py::test_enemy_root_capture_requires_enough_gathered_army:
+            # the heap-ordered prio tuple is (prioVal, realDist, x, y, ...), not the
+            # legacy semantic ordering. Unpacking it as the legacy shape made realDist
+            # become the previous prioVal and hid negArmySum/negGatheredSum behind the
+            # wrong slots, so physical capture-cost validity checks were meaningless.
             (
+                prioVal,
                 realDist,
                 xTie,
                 yTie,
-                prioVal,
                 negPrioTilesPerTurn,
                 negGatheredSum,
                 negArmySum,
@@ -2241,11 +2343,17 @@ def gather_max_set_iterative_plan(
                 # vt = value / realDist
                 val = 0 - negGatheredSum
 
+            # Keep this strictly behind the real economic tuple slots: it chooses between exactly
+            # equal endpoints, but pathValueFunc deliberately drops it so the dead-end preference is
+            # not phantom gathered army in knapsack accounting.
+            deadEndTie = 1 if currentTile in deadEndFriendlyTiles else 0
+
             valueObj = (val,  # most army
                         # then by the furthest 'distance' (which when gathering to a path, weights short paths to the top of the path higher which is important)
                         0 - negGatheredSum,  # then by maximum amount gathered...?
                         0 - negArmySum,
                         realDist,  # then by the real distance
+                        deadEndTie,
                         # 0 - xSum,
                         # 0 - ySum
                         )
@@ -2265,6 +2373,7 @@ def gather_max_set_iterative_plan(
                 gatheredSum,  # then by maximum amount gathered...?
                 armySum,
                 realDist,  # then by the real distance
+                deadEndTie,
             ) = valueObj
 
             if shouldLog:
@@ -2278,11 +2387,16 @@ def gather_max_set_iterative_plan(
             logbook.info("Using emptyVal priorityFunc")
 
         def default_priority_func(nextTile: Tile, currentPriorityObject):
+            # UnitTests/test_GatherMaxSetDirection.py::test_enemy_root_capture_requires_enough_gathered_army:
+            # the heap-ordered prio tuple is (prioVal, realDist, x, y, ...), not the
+            # legacy semantic ordering. Unpacking it as the legacy shape made realDist
+            # become the previous prioVal and hid negArmySum/negGatheredSum behind the
+            # wrong slots, so physical capture-cost validity checks were meaningless.
             (
+                prioVal,
                 realDist,
                 xTie,
                 yTie,
-                prioVal,
                 negPrioTilesPerTurn,
                 negGatheredSum,
                 negArmySum,
@@ -2291,8 +2405,14 @@ def gather_max_set_iterative_plan(
             # if nextTile.x == 6 and nextTile.y == 2 and map.turn == 224:
             #     pass
 
-            negArmySum -= armyCostMatrix.raw[nextTile.tile_index]
-            negGatheredSum -= rewardMatrix.raw[nextTile.tile_index]
+            # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_not_waffle_about_need_to_kill_tiles:
+            # roots may still be physical conduits, but their pre-existing army/value is not
+            # newly gathered supply. Count root capture cost exactly once in the reverse-search
+            # base case instead; otherwise adjacent friendly roots endlessly harvest each other
+            # as phantom value and crowd out real consolidation paths.
+            if nextTile not in initialStartTileSet:
+                negArmySum -= armyCostMatrix.raw[nextTile.tile_index]
+                negGatheredSum -= rewardMatrix.raw[nextTile.tile_index]
 
             if priorityTiles and nextTile in priorityTiles:
                 numPrioTiles += 1
@@ -2318,21 +2438,20 @@ def gather_max_set_iterative_plan(
                 # then locked the tile into the worthless branch for good.
                 prioVal = realDist + negGatheredSum
 
-            # EXPERIMENT (per user directive, left active for evaluation):
-            # order the wavefront by pure hop distance with an x,y positional tiebreak
-            # BEFORE any value-sensitive terms, instead of letting prioVal (which blends
-            # distance with gathered value) dominate pop order. Value jitter on tiles
-            # (e.g. a chain tile dropping 2 -> 1 as the gather executes) can reshuffle
-            # near-tied pop order between turns, which re-seats which seed claims
-            # contested chain tiles and flips gather direction mid-execution.
-            # Tests/test_Gather.py::GatherTests.test_should_not_late_gather_through_drained_1s
-            # is the discriminator: if direction stops flip-flopping across turns with
-            # positional ordering, pop-order value sensitivity was the root cause.
+            # Tests/test_CityGather.py::CityGatherTests.test_should_capture_neutral_city_immediately_when_important_and_use_correct_tiles:
+            # pop order must be dominated by prioVal (hop cost 1:1 against collected value),
+            # not by raw hop distance + positional tiebreaks. The wavefront first-pop-claims
+            # each tile exactly once (see breadth_first_dynamic_max_per_tile_per_distance_global_visited),
+            # so whichever corridor pops a tile first owns it permanently. Under hop-first ordering
+            # the shortest-hop corridor claims shared tiles regardless of matrix value, and x/y
+            # tiebreaks flip corridor ownership turn-to-turn on tiny army jitter. Under prioVal-first
+            # the dense/high-value corridor expands faster per the economics above, so matrix
+            # weights (backwards-preferred, forward-penalized) actually decide corridor claiming.
             prioObj = (
+                prioVal,
                 realDist,
                 nextTile.x,
                 nextTile.y,
-                prioVal,
                 numPrioTiles / max(1, realDist),
                 negGatheredSum,
                 negArmySum,
@@ -2357,8 +2476,22 @@ def gather_max_set_iterative_plan(
             #             f"tile {tile.toString()} was not owned by searchingPlayer {searchingPlayer}, adding its army {tile.army}")
             #     startArmy = tile.army
 
-            armyNegSum = 0
-            gathNegSum = 0
+            armyNegSum = 0.0
+            gathNegSum = 0.0
+
+            # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_not_waffle_about_need_to_kill_tiles:
+            # non-friendly roots are reverse-search origins but still physical captures. Seed their
+            # capture cost/reward exactly once here; priorityFunc deliberately skips matrix accrual
+            # whenever a root is traversed, so roots can be conduits without double-counting capture
+            # cost or harvesting friendly roots' pre-existing army as phantom new supply.
+            # Tests/test_CityGather.py::CityGatherTests.test_should_capture_neutral_city_immediately_when_important_and_use_correct_tiles:
+            # except for capture-target roots of a true-value gather: the target's capture cost
+            # is the entire point of the gather - the requirement comparison already accounts it -
+            # so seeding it into per-path wavefront economics double-counts the cost and poisons
+            # every candidate path (the seed search returned NO GCP at all for the neutral city).
+            if tile.player not in friendlyPlayers and not useTrueValueGathered:
+                armyNegSum -= armyCostMatrix.raw[tile.tile_index]
+                gathNegSum -= rewardMatrix.raw[tile.tile_index]
 
             # if useTrueValueGathered and tile.player not in friendlyPlayers:
             #     # TODO this seems wrong
@@ -2366,12 +2499,14 @@ def gather_max_set_iterative_plan(
             #     armyNegSum += tile.army
 
             prioObj = (
-                # start tiles sort before all expansions because realDist 0 < 1 always;
-                # x,y tiebreak positions 2/3 match the evolved prio shape.
+                # UnitTests/test_GatherMaxSetDirection.py::test_enemy_root_capture_requires_enough_gathered_army:
+                # root tuples must use the same heap-ordered shape as priorityFunc output.
+                # The huge negative first slot preserves the old invariant that every root
+                # expands before descendants while keeping realDist in its semantic slot.
+                -100000000000.0,  # prioVal
                 0,  # realDist
                 tile.x,
                 tile.y,
-                -100000000000.0,
                 0,  # prioTilesPerTurn
                 gathNegSum,  # gath neg
                 armyNegSum,  # army neg

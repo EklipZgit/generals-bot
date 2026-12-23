@@ -29,6 +29,38 @@ class DefensiveChokePoint:
     choke_tiles: typing.List[Tile]
 
 
+@dataclass(slots=True)
+class IntergeneralAnalysisCacheEntry:
+    key: tuple
+    intergeneral_analysis: ArmyAnalyzer
+    inter_general_distance: int
+    within_core_play_area_threshold: int
+    within_extended_play_area_threshold: int
+    within_flank_danger_play_area_threshold: int
+    core_play_area_matrix: MapMatrixSet
+    extended_play_area_matrix: MapMatrixSet
+    flank_danger_play_area_matrix: MapMatrixSet
+    backwards_tiles: typing.Set[Tile]
+    shortest_path_distances: MapMatrixInterface[int]
+    enemy_wall_breach_scores: MapMatrixInterface[int]
+    friendly_wall_breach_scores: MapMatrixInterface[int]
+    flankable_fog_area_matrix: MapMatrixSet | None
+    all_possible_enemy_spawns: typing.Set[Tile]
+
+
+@dataclass(slots=True)
+class ChokesCacheEntry:
+    key: tuple
+    inner_chokes: MapMatrixSet
+    outer_chokes: MapMatrixSet
+    general_distances: MapMatrixInterface[int]
+    teammate_distances: MapMatrixInterface[int]
+    friendly_general_distances: MapMatrixInterface[int]
+    friendly_city_distances: typing.Dict[Tile, MapMatrixInterface[int]]
+    largest_player_tiles: typing.List[Tile]
+    furthest_large_ungathered_player_tiles: typing.List[Tile]
+
+
 class BoardAnalyzer:
     def __init__(self, map: MapBase, general: Tile, teammateGeneral: Tile | None = None):
         startTime = time.perf_counter()
@@ -54,6 +86,13 @@ class BoardAnalyzer:
         self.defense_centrality_sums: MapMatrixInterface[int] = MapMatrix(self.map, initVal=250)
 
         self.intergeneral_analysis: ArmyAnalyzer = None
+
+        self._intergeneral_analysis_cache_key: tuple | None = None
+        """Runtime-only same-board memo key for repeated intergeneral rebuilds."""
+        self._intergeneral_analysis_cache_entry: IntergeneralAnalysisCacheEntry | None = None
+        """Pure recomputation cache; deliberately excluded from txtmap serialization."""
+        self._rescan_chokes_cache_entry: ChokesCacheEntry | None = None
+        """Runtime-only same-turn cache for the expensive choke/bulk-tile scan products."""
 
         self.core_play_area_matrix: MapMatrixSet = None
 
@@ -108,14 +147,50 @@ class BoardAnalyzer:
         state = self.__dict__.copy()
         if "map" in state:
             del state["map"]
+        # Runtime-only recomputation cache. It must not inflate txtmaps, and losing it can
+        # only cost the one repeated scan it avoids; it cannot change behavior.
+        state.pop("_intergeneral_analysis_cache_key", None)
+        state.pop("_intergeneral_analysis_cache_entry", None)
+        state.pop("_rescan_chokes_cache_entry", None)
         return state
 
     def __setstate__(self, state):
         self.__dict__.update(state)
         self.map = None
+        self._intergeneral_analysis_cache_key = None
+        self._intergeneral_analysis_cache_entry = None
+        self._rescan_chokes_cache_entry = None
 
     def rescan_chokes(self, cities_in_play: typing.Set[Tile] | None = None):
         self.should_rescan = False
+
+        # Tests/test_Performance.py::PerformanceTests.test_should_pick_turn_150_move_within_budget_continuous:
+        # central defense and target-path rebuilding can request the exact same choke scan twice in
+        # one move. Its matrices, city distance maps, and bulk-tile ordering are pure functions of the
+        # already-frozen same-turn board state, so reuse them instead of rebuilding the extended-play-area
+        # distance matrix and re-walking every pathable tile.
+        cities_in_play_key = None if cities_in_play is None else tuple(sorted(tile.tile_index for tile in cities_in_play))
+        teammate_index = self.teammate_general.tile_index if self.teammate_general is not None else -1
+        intergeneral_key = -1 if self.intergeneral_analysis is None else id(self.intergeneral_analysis)
+        chokes_key = (
+            self.map.turn,
+            self.general.tile_index,
+            teammate_index,
+            self.map.distance_mapper.resets_total,
+            intergeneral_key,
+            cities_in_play_key,
+        )
+        cache_entry = self._rescan_chokes_cache_entry
+        if cache_entry is not None and cache_entry.key == chokes_key:
+            self.innerChokes = cache_entry.inner_chokes
+            self.outerChokes = cache_entry.outer_chokes
+            self.general_distances = cache_entry.general_distances
+            self.teammate_distances = cache_entry.teammate_distances
+            self.friendly_general_distances = cache_entry.friendly_general_distances
+            self.friendly_city_distances = dict(cache_entry.friendly_city_distances)
+            self.largest_player_tiles = list(cache_entry.largest_player_tiles)
+            self.furthest_large_ungathered_player_tiles = list(cache_entry.furthest_large_ungathered_player_tiles)
+            return
 
         oldInner = self.innerChokes
         oldOuter = self.outerChokes
@@ -167,6 +242,17 @@ class BoardAnalyzer:
                         f"  outer choke change: tile {str(tile)}, old {oldOuter.raw[tile.tile_index]}, new {self.outerChokes.raw[tile.tile_index]}")
 
         self._update_player_bulk_tile_tracking()
+        self._rescan_chokes_cache_entry = ChokesCacheEntry(
+            key=chokes_key,
+            inner_chokes=self.innerChokes,
+            outer_chokes=self.outerChokes,
+            general_distances=self.general_distances,
+            teammate_distances=self.teammate_distances,
+            friendly_general_distances=self.friendly_general_distances,
+            friendly_city_distances=dict(self.friendly_city_distances),
+            largest_player_tiles=list(self.largest_player_tiles),
+            furthest_large_ungathered_player_tiles=list(self.furthest_large_ungathered_player_tiles),
+        )
 
     def _update_player_bulk_tile_tracking(self):
         player = self.map.players[self.map.player_index]
@@ -359,6 +445,36 @@ class BoardAnalyzer:
                 + '\r\n  '.join(self._defensive_choke_tile_to_string(tile) for tile in layerTiles))
 
     def rebuild_intergeneral_analysis(self, opponentGeneral: Tile, possibleSpawns: typing.List[MapMatrixSet] | None = None, cities_in_play: typing.Set[Tile] | None = None):
+        if possibleSpawns is not None:
+            spawn_signature = tuple(bytes(spawn_matrix.raw) for spawn_matrix in possibleSpawns)
+        else:
+            spawn_signature = None
+        cache_key = (self.map.turn, self.general.tile_index, opponentGeneral.tile_index, spawn_signature)
+
+        cache_entry = self._intergeneral_analysis_cache_entry
+        if cache_entry is not None and cache_entry.key == cache_key:
+            # Tests/test_Performance.py::PerformanceTests.test_should_pick_turn_150_move_within_budget:
+            # central defense and target-path selection can request this exact same board analysis
+            # twice in one move. The expensive fog/play-area/pathway products are pure functions of
+            # the key above; reuse them, then still recalculate city-dependent chokes below because
+            # cities_in_play is intentionally not part of the analysis cache key.
+            self.intergeneral_analysis = cache_entry.intergeneral_analysis
+            self.inter_general_distance = cache_entry.inter_general_distance
+            self.within_core_play_area_threshold = cache_entry.within_core_play_area_threshold
+            self.within_extended_play_area_threshold = cache_entry.within_extended_play_area_threshold
+            self.within_flank_danger_play_area_threshold = cache_entry.within_flank_danger_play_area_threshold
+            self.core_play_area_matrix = cache_entry.core_play_area_matrix
+            self.extended_play_area_matrix = cache_entry.extended_play_area_matrix
+            self.flank_danger_play_area_matrix = cache_entry.flank_danger_play_area_matrix
+            self.backwards_tiles = cache_entry.backwards_tiles
+            self.shortest_path_distances = cache_entry.shortest_path_distances
+            self.enemy_wall_breach_scores = cache_entry.enemy_wall_breach_scores
+            self.friendly_wall_breach_scores = cache_entry.friendly_wall_breach_scores
+            self.flankable_fog_area_matrix = cache_entry.flankable_fog_area_matrix
+            self.all_possible_enemy_spawns = cache_entry.all_possible_enemy_spawns
+            self.rescan_chokes(cities_in_play)
+            return
+
         self.intergeneral_analysis = ArmyAnalyzer(self.map, self.general, opponentGeneral)
 
         self.enemy_wall_breach_scores = MapMatrix(self.map, None)
@@ -393,6 +509,23 @@ class BoardAnalyzer:
         self.build_play_area_matrices(enemyDistMap, generalDistMap)
 
         self.rescan_chokes(cities_in_play)
+        self._intergeneral_analysis_cache_key = cache_key
+        self._intergeneral_analysis_cache_entry = IntergeneralAnalysisCacheEntry(
+            key=cache_key,
+            intergeneral_analysis=self.intergeneral_analysis,
+            inter_general_distance=self.inter_general_distance,
+            within_core_play_area_threshold=self.within_core_play_area_threshold,
+            within_extended_play_area_threshold=self.within_extended_play_area_threshold,
+            within_flank_danger_play_area_threshold=self.within_flank_danger_play_area_threshold,
+            core_play_area_matrix=self.core_play_area_matrix,
+            extended_play_area_matrix=self.extended_play_area_matrix,
+            flank_danger_play_area_matrix=self.flank_danger_play_area_matrix,
+            backwards_tiles=self.backwards_tiles,
+            shortest_path_distances=self.shortest_path_distances,
+            enemy_wall_breach_scores=self.enemy_wall_breach_scores,
+            friendly_wall_breach_scores=self.friendly_wall_breach_scores,
+            flankable_fog_area_matrix=self.flankable_fog_area_matrix,
+            all_possible_enemy_spawns=self.all_possible_enemy_spawns)
 
     def build_play_area_matrices(self, enemyDistMap: MapMatrixInterface[int], generalDistMap: MapMatrixInterface[int]):
         self.backwards_tiles: typing.Set[Tile] = set()

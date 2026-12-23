@@ -7,12 +7,14 @@ import logbook
 import Gather
 import SearchUtils
 from Algorithms import TileIslandBuilder
-from Algorithms.TileIslandBuilder import IslandBuildMode
+from Algorithms.TileIslandBuilder import IslandBuildMode, TileIsland
 from BehaviorAlgorithms import IterativeExpansion
-from BehaviorAlgorithms.FlowExpansion import ArmyFlowExpanderV2, EnrichedFlowTurnsEntry, FlowTurnsEntry
+from BehaviorAlgorithms.FlowExpansion import ArmyFlowExpanderV2, EnrichedFlowTurnsEntry, ExternalPlanOption, FlowTurnsEntry
 from BehaviorAlgorithms.IterativeExpansion import ArmyFlowExpander, IslandFlowNode, FlowGraphMethod
 from BoardAnalyzer import BoardAnalyzer
 from Gather import GatherDebug
+from Models import Move
+from Path import MoveListPath
 from Sim.GameSimulator import GameSimulatorHost
 from Tests.TestBase import TestBase
 from ViewInfo import ViewInfo
@@ -132,6 +134,139 @@ class FlowExpansionLookupGenerationTests(TestBase):
         )
         self.assertEqual(1, len(lookup_tables), 'Expected exactly one lookup table for the fixture map')
         return map, general, enemyGeneral, flowExpanderV2, lookup_tables[0]
+
+    def test_army_source__gather_chain_uses_dominant_contribution_not_deepest_conduit(self):
+        """A small upstream conduit chain must not become the freed-turn pricing source."""
+        mapData = """
+|    |    |    |
+aG1  a3   b1   bG1
+|    |    |    |
+        """
+        map, general, enemyGeneral = self.load_map_and_generals_from_string(mapData, 250, player_index=1, fill_out_tiles=True)
+        expander = ArmyFlowExpanderV2(map)
+
+        big_tile = Tile(10, 10, player=general.player, army=30, tileIndex=900)
+        conduit_tile = Tile(11, 10, player=general.player, army=1, tileIndex=901)
+        small_tile = Tile(12, 10, player=general.player, army=2, tileIndex=902)
+        big_island = TileIsland([big_tile], expander.team, overrideUniqueId=9100)
+        conduit_island = TileIsland([conduit_tile], expander.team, overrideUniqueId=9101)
+        small_island = TileIsland([small_tile], expander.team, overrideUniqueId=9102)
+        gather_nodes = (
+            IslandFlowNode(big_island, 0),
+            IslandFlowNode(conduit_island, 0),
+            IslandFlowNode(small_island, 0),
+        )
+        capture_entry = FlowTurnsEntry(
+            turns=6,
+            required_army=30,
+            econ_value=10.0,
+            army_remaining=0,
+            gathered_army=0,
+            included_friendly_flow_nodes=tuple(),
+            included_target_flow_nodes=tuple(),
+            incomplete_friendly_island_id=None,
+            incomplete_friendly_tile_count=0,
+            incomplete_target_island_id=None,
+            incomplete_target_tile_count=0,
+        )
+        gather_entry = FlowTurnsEntry(
+            turns=4,
+            required_army=0,
+            econ_value=0.0,
+            army_remaining=0,
+            gathered_army=31,
+            included_friendly_flow_nodes=gather_nodes,
+            included_target_flow_nodes=tuple(),
+            incomplete_friendly_island_id=None,
+            incomplete_friendly_tile_count=0,
+            incomplete_target_island_id=None,
+            incomplete_target_tile_count=0,
+        )
+        enriched = EnrichedFlowTurnsEntry(
+            capture_entry=capture_entry,
+            gather_entry=gather_entry,
+            gather_index=4,
+            turns=10,
+            combined_value_density=1.0,
+        )
+
+        key, spent = expander._get_flow_entry_army_source(enriched, friendly_island_id=-1)
+
+        self.assertEqual(big_island.unique_id, key)
+        self.assertEqual(29.0, spent)
+
+        gather_entry.primary_army_source_island_id = big_island.unique_id
+        gather_entry.primary_army_source_spent = 17.0
+
+        key, spent = expander._get_flow_entry_army_source(enriched, friendly_island_id=-1)
+
+        self.assertEqual(big_island.unique_id, key)
+        self.assertEqual(17.0, spent)
+
+    def test_army_source__move_list_path_uses_largest_run_start(self):
+        """A small first move must not hide the main army used by a multi-run external."""
+        mapData = """
+|    |    |    |    |
+bG1  b1   b1   aG1
+b1   b1   a1   a1
+b1   b1   a1   a1
+|    |    |    |    |
+        """
+        map, general, enemyGeneral = self.load_map_and_generals_from_string(mapData, 250, player_index=1, fill_out_tiles=True)
+        analysis = BoardAnalyzer(map, general)
+        analysis.rebuild_intergeneral_analysis(enemyGeneral, possibleSpawns=None)
+        builder = TileIslandBuilder(map, analysis.intergeneral_analysis)
+        builder.recalculate_tile_islands(enemyGeneral)
+        expander = ArmyFlowExpanderV2(map)
+        expander.island_builder = builder
+
+        big = map.GetTile(0, 1)
+        big.army = 30
+        big_dest = map.GetTile(1, 1)
+        capture_dest = map.GetTile(2, 1)
+        small = map.GetTile(0, 2)
+        small.army = 2
+        small_dest = map.GetTile(1, 2)
+        big_island = TileIsland([big], expander.team, overrideUniqueId=9200)
+        small_island = TileIsland([small], expander.team, overrideUniqueId=9201)
+        builder.tile_island_lookup.raw[big.tile_index] = big_island
+        builder.tile_island_lookup.raw[small.tile_index] = small_island
+        path = MoveListPath([
+            Move(small, small_dest),
+            None,
+            Move(big, big_dest),
+            Move(big_dest, capture_dest),
+        ])
+        option = ExternalPlanOption(
+            plan=path,
+            turns=3,
+            econ_value=2.0,
+            tile_set=frozenset(path.tileSet),
+            group_id=1,
+        )
+
+        key, spent = expander._get_external_option_army_source(option)
+
+        self.assertEqual(big_island.unique_id, key)
+        self.assertEqual(29.0, spent)
+
+        # A one-run external still prices against its only source, preserving ordinary
+        # single-thread behavior; only multi-run externals use dominant-source selection.
+        single_source_path = MoveListPath([
+            Move(small, small_dest),
+        ])
+        single_source_option = ExternalPlanOption(
+            plan=single_source_path,
+            turns=1,
+            econ_value=1.0,
+            tile_set=frozenset(single_source_path.tileSet),
+            group_id=2,
+        )
+
+        key, spent = expander._get_external_option_army_source(single_source_option)
+
+        self.assertEqual(small_island.unique_id, key)
+        self.assertEqual(1.0, spent)
 
     def test_lookup_generation__basic_two_island_map(self):
         """Test lookup table generation on a simple two-island map"""

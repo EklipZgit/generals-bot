@@ -1,5 +1,6 @@
 import time
 import typing
+from dataclasses import dataclass
 
 import logbook
 import networkx as nx
@@ -12,12 +13,73 @@ from base.client.map import MapBase
 from base.client.tile import Tile
 
 
+WeightedAdjacencyList = list[tuple[tuple[int, float], ...]]
+WeightedAdjacencyData = tuple[WeightedAdjacencyList, int]
+
+
+@dataclass(slots=True)
+class WeightedAdjacencyGraphResult:
+    graph: nx.Graph | None
+    weighted_adjacency: WeightedAdjacencyList
+    node_count: int
+    graph_node_count: int
+    node_present: tuple[bool, ...]
+    node_order: tuple[int, ...]
+    edge_weights: dict[int, float]
+
+
+def get_undirected_edge_key(node_a: int, node_b: int) -> int:
+    if node_a < node_b:
+        return (node_a << 32) | node_b
+    return (node_b << 32) | node_a
+
+
+def _record_weighted_adjacency_edge(
+        weighted_adjacency_lists: list[list[tuple[int, float]]],
+        node_present: list[bool],
+        node_order: list[int],
+        edge_weights: dict[int, float],
+        node_a: int,
+        node_b: int,
+        weight: float,
+) -> None:
+    if not node_present[node_a]:
+        node_present[node_a] = True
+        node_order.append(node_a)
+    if not node_present[node_b]:
+        node_present[node_b] = True
+        node_order.append(node_b)
+    weighted_adjacency_lists[node_a].append((node_b, weight))
+    weighted_adjacency_lists[node_b].append((node_a, weight))
+    edge_weights[get_undirected_edge_key(node_a, node_b)] = weight
+
+
+def get_connected_component_from_weighted_adjacency(
+        weighted_adjacency: WeightedAdjacencyList,
+        seed_node: int,
+) -> set[int]:
+    """Return the same connected node set as nx.node_connected_component for this simple graph."""
+    component = {seed_node}
+    pending = [seed_node]
+    while pending:
+        node = pending.pop()
+        for neighbor, _ in weighted_adjacency[node]:
+            if neighbor not in component:
+                component.add(neighbor)
+                pending.append(neighbor)
+    return component
+
+
 def _attach_obstacle_roots(
-        graph: nx.Graph,
+        graph: nx.Graph | None,
         obstacleRoots: typing.AbstractSet[Tile] | None,
         validTiles: typing.Container[Tile],
         bannedTiles: typing.Container[Tile] | None,
         weight: float | None = None,
+        weighted_adjacency_lists: list[list[tuple[int, float]]] | None = None,
+        node_present: list[bool] | None = None,
+        node_order: list[int] | None = None,
+        edge_weights: dict[int, float] | None = None,
 ) -> None:
     """Attach explicitly seeded, capturable obstacles to their legal approaches."""
     if not obstacleRoots:
@@ -28,14 +90,30 @@ def _attach_obstacle_roots(
         # UnitTests.test_GatherMaxSetDirection.GatherMaxSetDirectionTests.test_explicit_obstacle_root_is_only_attached_to_legal_approaches
         # covers intentionally requested costly-neutral destinations: the root itself becomes a graph node,
         # but only non-obstacle legal approaches are connected; other obstacles are never exposed as neighbors.
-        graph.add_node(root.tile_index)
+        if graph is not None:
+            graph.add_node(root.tile_index)
+        if node_present is not None and node_order is not None and not node_present[root.tile_index]:
+            node_present[root.tile_index] = True
+            node_order.append(root.tile_index)
         for approach in root.movable:
             if (approach in validTiles and not approach.isObstacle and approach.isPathable
                     and (bannedTiles is None or approach not in bannedTiles)):
                 if weight is None:
-                    graph.add_edge(root.tile_index, approach.tile_index)
+                    if graph is not None:
+                        graph.add_edge(root.tile_index, approach.tile_index)
                 else:
-                    graph.add_edge(root.tile_index, approach.tile_index, weight=weight)
+                    if graph is not None:
+                        graph.add_edge(root.tile_index, approach.tile_index, weight=weight)
+                    if (weighted_adjacency_lists is not None and node_present is not None
+                            and node_order is not None and edge_weights is not None):
+                        _record_weighted_adjacency_edge(
+                            weighted_adjacency_lists,
+                            node_present,
+                            node_order,
+                            edge_weights,
+                            root.tile_index,
+                            approach.tile_index,
+                            weight)
 
 
 def build_networkX_graph_no_obstacles_no_weights(
@@ -370,7 +448,7 @@ def build_networkX_graph_flat_weight_mod_divide_neg_scale(
     return g
 
 
-def build_networkX_graph_flat_weight_mod_scale(
+def build_weighted_adjacency_graph_flat_weight_mod_scale(
         map: MapBase,
         weightModMatrix: MapMatrixInterface[float],
         scaleToMin: float = 0.0,
@@ -380,7 +458,8 @@ def build_networkX_graph_flat_weight_mod_scale(
         negate: bool = True,
         viewInfo: ViewInfo | None = None,
         obstacleRoots: typing.AbstractSet[Tile] | None = None,
-) -> nx.Graph:
+        include_graph: bool = True,
+) -> WeightedAdjacencyGraphResult:
     """
     Divides 1 over the offset adjusted value of the two tiles crossed via edges, plus baseWeight.
     So with baseOffset 3, and tileA value 10 and tileB value -5, when the min value is -10 and the max value is 100 would result in:
@@ -405,7 +484,12 @@ def build_networkX_graph_flat_weight_mod_scale(
     """
     start = time.perf_counter()
 
-    g = nx.Graph()
+    g = nx.Graph() if include_graph else None
+    node_count = len(map.tiles_by_index)
+    weighted_adjacency_lists: list[list[tuple[int, float]]] = [[] for _ in range(node_count)]
+    node_present: list[bool] = [False] * node_count
+    node_order: list[int] = []
+    edge_weights: dict[int, float] = {}
     if not validTiles:
         validTiles = map.pathable_tiles
 
@@ -442,7 +526,16 @@ def build_networkX_graph_flat_weight_mod_scale(
 
                 if GatherDebug.USE_DEBUG_LOGGING:
                     logbook.info(f'scaled {weightModMatrix.raw[tile.tile_index]:.2f} + {weightModMatrix.raw[right.tile_index]:.2f} to {scaledVal:.3f}')
-                g.add_edge(tileIndex, right.tile_index, weight=scaledVal)
+                if g is not None:
+                    g.add_edge(tileIndex, right.tile_index, weight=scaledVal)
+                _record_weighted_adjacency_edge(
+                    weighted_adjacency_lists,
+                    node_present,
+                    node_order,
+                    edge_weights,
+                    tileIndex,
+                    right.tile_index,
+                    scaledVal)
                 if viewInfo:
                     viewInfo.bottomMidRightGridText.raw[tileIndex] = f'{scaledVal:.3f}'.lstrip('0')
 
@@ -456,17 +549,67 @@ def build_networkX_graph_flat_weight_mod_scale(
 
                 if GatherDebug.USE_DEBUG_LOGGING:
                     logbook.info(f'scaled {weightModMatrix.raw[tile.tile_index]:.2f} + {weightModMatrix.raw[down.tile_index]:.2f} to {scaledVal:.3f}')
-                g.add_edge(tileIndex, down.tile_index, weight=scaledVal)
+                if g is not None:
+                    g.add_edge(tileIndex, down.tile_index, weight=scaledVal)
+                _record_weighted_adjacency_edge(
+                    weighted_adjacency_lists,
+                    node_present,
+                    node_order,
+                    edge_weights,
+                    tileIndex,
+                    down.tile_index,
+                    scaledVal)
                 if viewInfo:
                     viewInfo.bottomLeftGridText.raw[tileIndex] = f'{scaledVal:.3f}'.lstrip('0')
 
-    _attach_obstacle_roots(g, obstacleRoots, validTiles, bannedTiles, weight=max(scaleToMin, scaleToMax))
+    _attach_obstacle_roots(
+        g,
+        obstacleRoots,
+        validTiles,
+        bannedTiles,
+        weight=max(scaleToMin, scaleToMax),
+        weighted_adjacency_lists=weighted_adjacency_lists,
+        node_present=node_present,
+        node_order=node_order,
+        edge_weights=edge_weights)
 
     nextTime = time.perf_counter()
     if DebugHelper.IS_DEBUGGING:
         logbook.info(f'networkX weight scaled graph itself built in {nextTime - start:.5f}s | toMin {scaleToMin:.2f} toMax {scaleToMax:.2f}  (sourceMin {minW:.2f} sourceMax {maxW:.2f})')
 
-    return g
+    weighted_adjacency: WeightedAdjacencyList = [tuple(edges) for edges in weighted_adjacency_lists]
+    return WeightedAdjacencyGraphResult(
+        graph=g,
+        weighted_adjacency=weighted_adjacency,
+        node_count=node_count,
+        graph_node_count=sum(node_present),
+        node_present=tuple(node_present),
+        node_order=tuple(node_order),
+        edge_weights=edge_weights)
+
+
+def build_networkX_graph_flat_weight_mod_scale(
+        map: MapBase,
+        weightModMatrix: MapMatrixInterface[float],
+        scaleToMin: float = 0.0,
+        scaleToMax: float = 1.0,
+        bannedTiles: typing.Container[Tile] | None = None,
+        validTiles: typing.Set[Tile] | None = None,
+        negate: bool = True,
+        viewInfo: ViewInfo | None = None,
+        obstacleRoots: typing.AbstractSet[Tile] | None = None,
+) -> nx.Graph:
+    """Compatibility wrapper returning only the NetworkX graph."""
+    return build_weighted_adjacency_graph_flat_weight_mod_scale(
+        map,
+        weightModMatrix,
+        scaleToMin,
+        scaleToMax,
+        bannedTiles,
+        validTiles,
+        negate,
+        viewInfo,
+        obstacleRoots).graph
 
 
 def build_networkX_graph_flat_value_and_weight_mod(

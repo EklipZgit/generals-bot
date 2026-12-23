@@ -21,6 +21,7 @@ class CityScoreData(object):
         'city_relevance_score',
         'intergeneral_distance_differential',
         'general_distances_ratio',
+        'raw_general_distances_ratio',
         'general_distances_ratio_squared_capped',
         'friendly_city_nearby_score',
         'enemy_city_nearby_score',
@@ -53,7 +54,11 @@ class CityScoreData(object):
         """
 
         self.general_distances_ratio: float = 1.0
-        """1.0 means equadistant from enemy and player. 3.0 means 3x closer to enemy than player. 0.3333 = 3x closer to player than enemy."""
+        """1.0 means equadistant from enemy and player. 3.0 means 3x closer to enemy than player. 0.3333 = 3x closer to player than enemy.
+        Neutral loop-exploitable cities include the loop distance multiplier; raw_general_distances_ratio does not."""
+
+        self.raw_general_distances_ratio: float = 1.0
+        """True player-general distance divided by true enemy-general distance, without loop exploitability inflation."""
 
         self.general_distances_ratio_squared_capped: float = 1.0
         """Squared and 0.1 capped general_distances_ratio, to make it much more extreme weighting without over-prioritizing cities behind us"""
@@ -78,7 +83,7 @@ class CityScoreData(object):
         self.loop_exploitability: int = 0
         """Total loop-attack exploitability found for this city against our general + frontier owned cities."""
         self.loop_exploitability_factor: float = 1.0
-        """(32 + loop_exploitability) / 32 distance multiplier - a loop-vulnerable city is scored
+        """(64 + loop_exploitability) / 64 distance multiplier - a loop-vulnerable city is scored
         as this many times further from our general than it really is (equiv. closer to the enemy)."""
 
     def get_weighted_neutral_value(self, log: bool = True) -> float:
@@ -399,6 +404,21 @@ class CityAnalyzer(object):
             return 1.0
         return score.loop_exploitability_factor
 
+    @staticmethod
+    def get_neutral_city_ratio_weight(city_count: int) -> float:
+        """
+        Early neutral cities are disproportionately valuable, so their true proximity ratio gets a
+        stronger exponent. player.cityCount includes the general: <=1 is the first neutral city,
+        2 the second, 3 the third, and 4+ later cities.
+        """
+        if city_count <= 1:
+            return 2.0
+        if city_count == 2:
+            return 1.5
+        if city_count == 3:
+            return 1.0
+        return 0.8
+
     def ensure_reachability_matrix_built(self, force: bool = False):
         if self.reachability_costs_matrix is not None and not force:
             return
@@ -431,31 +451,29 @@ class CityAnalyzer(object):
             score.distance_from_player_general = min(score.distance_from_player_general, board_analysis.intergeneral_analysis.aMap[adj] + 1)
             score.distance_from_enemy_general = min(score.distance_from_enemy_general, board_analysis.intergeneral_analysis.bMap[adj] + 1)
 
-        # enemy-city loop factors are informational only (contest-picking data) - only neutral
-        # city capture viability gets the 'effectively further from us' distance inflation.
-        if score.tile.isNeutral and score.loop_exploitability_factor != 1.0:
-            # Tests/test_CityAnalyzer.py::test_should_not_take_contested_neutral_city_on_enemy_frontline -
-            # a loop-exploitable neutral city is 'effectively' much further from us than the true
-            # distance suggests: the enemy recaptures it and then loops around the wall at our
-            # general while our response is committed the wrong way. Inflating our distance
-            # (equivalent to shrinking the enemy's) raises general_distances_ratio, drops
-            # intergeneral_distance_differential (city is 'out of the way'), and crushes
-            # defensability via the squared ratio - all consistently 'further from us'.
-            score.distance_from_player_general = int(score.distance_from_player_general * score.loop_exploitability_factor)
-
         currentShortest = board_analysis.intergeneral_analysis.shortestPathWay.distance
 
         score.intergeneral_distance_through_city = score.distance_from_enemy_general + score.distance_from_player_general
 
         score.intergeneral_distance_differential = currentShortest - score.intergeneral_distance_through_city
 
-        score.general_distances_ratio = score.distance_from_player_general / max(1, score.distance_from_enemy_general)
+        score.raw_general_distances_ratio = score.distance_from_player_general / max(1, score.distance_from_enemy_general)
 
-        # make this MUCH more impactful to the score, but cap it so we don't massively prioritize cities behind us
-        distanceRatioSquared = score.general_distances_ratio * score.general_distances_ratio
-        distanceRatioSquared = max(distanceRatioSquared, 0.1)
+        # Tests/test_CityAnalyzer.py::test_loop_exploitability__factor_applies_to_city_distance_scoring -
+        # true distances stay true for path/relevance math. Loop exploitability only inflates the
+        # neutral-city target-selection ratio, so a loop-vulnerable city reads as effectively
+        # closer to the enemy without corrupting the measured intergeneral geometry.
+        if score.tile.isNeutral and score.loop_exploitability_factor != 1.0:
+            score.general_distances_ratio = score.raw_general_distances_ratio * score.loop_exploitability_factor
+        else:
+            score.general_distances_ratio = score.raw_general_distances_ratio
 
-        score.general_distances_ratio_squared_capped = distanceRatioSquared
+        # Make this MUCH more impactful to the score, but cap it so we don't massively prioritize
+        # cities behind us. The sqrt(0.1) floor preserves the exact legacy 0.1 floor at weight 1.0
+        # while stronger early-city weights still distinguish safe close-city ratios.
+        ratioWeight = self.get_neutral_city_ratio_weight(self.map.players[self.general.player].cityCount) if score.tile.isNeutral else 1.0
+        cappedRawRatio = max(score.raw_general_distances_ratio, 0.31622776601683794)
+        score.general_distances_ratio_squared_capped = cappedRawRatio ** (2.0 * ratioWeight)
 
     def _calculate_danger_score(self, tile: Tile, board_analysis: BoardAnalyzer, score: CityScoreData):
         """
@@ -472,7 +490,7 @@ class CityAnalyzer(object):
         else:
             scaleOffset = max(0, tile.army - 34)
 
-        score.city_general_defense_score = 0.2 + 1.0 / max(1, score.distance_from_player_general + scaleOffset) / max(0.2, score.general_distances_ratio)
+        score.city_general_defense_score = 0.2 + 1.0 / max(1, score.distance_from_player_general + scaleOffset) / max(0.2, score.raw_general_distances_ratio)
 
         tilesNearbyFriendlyCounter = Counter(3)
         tilesNearbyEnemyCounter = Counter(3)
@@ -513,6 +531,13 @@ class CityAnalyzer(object):
             enemyDenominator = tilesNearbyEnemyCounter.value
 
         score.city_defensability_score = (score.friendly_city_nearby_score + tilesNearbyFriendlyCounter.value // 2) / score.general_distances_ratio_squared_capped / enemyDenominator
+
+        # Tests/test_CityAnalyzer.py::test_should_not_take_contested_neutral_city_on_enemy_frontline -
+        # loop exploitability means the enemy can recapture and then attack around the wall while
+        # our response is committed the wrong way. Weight that danger once here rather than
+        # compounding it through distance, ratio, relevance, and defensability simultaneously.
+        if tile.isNeutral and score.loop_exploitability_factor != 1.0:
+            score.city_defensability_score /= score.loop_exploitability_factor
 
     def _calculate_nearby_city_scores(self, tile: Tile, board_analysis: BoardAnalyzer, score: CityScoreData):
         """
@@ -573,7 +598,7 @@ class CityAnalyzer(object):
         # +baseOffset - 15 for example, where +baseOffset is on the shortest path and 15 is way out of the way
         differentialNormalizedPositive = 0 - min(baseOffset, score.intergeneral_distance_differential + baseOffset)
         pathRelevance = score.neighboring_city_relevance / differentialNormalizedPositive
-        playerProximityRelevance = max(0.0, 1.0 - score.general_distances_ratio) * 0.35
+        playerProximityRelevance = max(0.0, 1.0 - score.raw_general_distances_ratio) * 0.35
         pathRelevance += playerProximityRelevance
         # logbook.warning(f'TODO REMOVE pathRelevance probably not working right, tile {tile} scored {pathRelevance:.3f} (from neighboring_city_relevance {score.neighboring_city_relevance:.3f} / differentialNormalizedPositive {differentialNormalizedPositive}; intergeneral_distance_differential {score.intergeneral_distance_differential})')
         if pathRelevance < 0:

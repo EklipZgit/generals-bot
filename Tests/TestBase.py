@@ -386,15 +386,8 @@ class TestBase(unittest.TestCase):
                     # if not tile.isGeneral:
                     #     self.map.reset_wrong_undiscovered_fog_guess(tile)
 
-            if f'LastMovedTiles' in gameData:
-                lastMovedData = gameData[f'LastMovedTiles']
-                for tileTurnPair in lastMovedData.split(','):
-                    if ':' in tileTurnPair:
-                        tileIdx, turn = tileTurnPair.split(':')
-                        tile = map.At(int(tileIdx) % map.cols, int(tileIdx) // map.cols)
-                        tile.lastMovedTurn = int(turn)
-
             armies = TextMapLoader.load_armies(map, gameData)
+            TextMapLoader.load_last_moved_tiles(map, gameData)
 
             for player in map.players:
                 if player.dead:

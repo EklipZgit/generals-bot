@@ -231,6 +231,9 @@ class IslandMaxFlowGraph(object):
         'flow_node_lookup_by_island_no_neut',
         'flow_node_lookup_by_island_inc_neut',
         'debug_fake_escape_usage_by_island',
+        'infeasible_repair_triggered',
+        'infeasible_repair_source_islands',
+        'infeasible_repair_sink_islands',
     )
     def __init__(
         self,
@@ -260,6 +263,12 @@ class IslandMaxFlowGraph(object):
         self.flow_node_lookup_by_island_no_neut: typing.Dict[int, IslandFlowNode] = flowNodeIslandIdLookupNoNeut
         self.flow_node_lookup_by_island_inc_neut: typing.Dict[int, IslandFlowNode] = flowNodeIslandIdLookupIncNeut
         self.debug_fake_escape_usage_by_island: typing.Dict[int, int] = {}
+        # Tests/test_FlowExpansion.py::FlowExpansionTests.test_should_not_throw_ortools_infeasible_on_flow_expansion:
+        # populated by OrToolsFlowDirectionFinder.build_flow_graph when the lazy directed-repair
+        # graph rebuild added fake-node drain/inject arcs to keep the min-cost-flow feasible.
+        self.infeasible_repair_triggered: bool = False
+        self.infeasible_repair_source_islands: typing.Set[int] = set()
+        self.infeasible_repair_sink_islands: typing.Set[int] = set()
 
     # def copy(self) -> IslandMaxFlowGraph:
     #     """

@@ -23,6 +23,7 @@ from Behavior.ArmyInterceptionModels import (
     MIN_BLOCK_RESERVE_ARMY,
     ThreatBlockInfo,
     ThreatValueInfo,
+    get_contiguous_target_recapture_capacity,
 )
 from Behavior.ArmyInterceptorV2 import ArmyInterceptorV2
 from ArmyAnalyzer import ArmyAnalyzer
@@ -248,6 +249,20 @@ class ArmyInterceptor(object):
         # commonChokesCombinedTurnOffsets: typing.Dict[Tile, int] = {}
         commonMinDelayTurns = {}
         commonMaxExtraMoves = {}
+        # Tests/test_ArmyInterception.py::ArmyInterceptionTests.test_should_intercept_enemy_24_instead_of_moving_down_away
+        # (live Nlre3Gi9F t72): per-tile search deadlines must be aggregated separately for tiles a
+        # threat's concrete shortest path actually passes THROUGH (direct) versus tiles merely
+        # adjacent to that path (staging/coverage). The branches of a threat fan are mutually
+        # exclusive - the enemy walks exactly one of them - so a divergent branch that never steps
+        # on a tile must not bottom out that tile's search budget: at t72 the westbound 6,11 econ
+        # branch was adjacent-only to 12,11 and min-over-all-threats collapsed its budget to 2,
+        # making the correct interception point unsearchable even though the three direct branches
+        # all allowed arrival by turn 4. For tiles direct on at least one branch, the budget is
+        # the MAX over direct contributions (coverage of any one real branch justifies searching
+        # the tile; the exact collision sim prices what each candidate actually catches).
+        # Adjacent-only tiles keep the min-over-all aggregation - staging beside a passing branch
+        # is only useful before that branch passes.
+        commonMaxDelayTurnsDirect: typing.Dict[Tile, int] = {}
 
         isThreatNotMoving = threats[0].threat.path.start.tile.lastMovedTurn < self.map.turn - 1
         # additionalOffset = 0
@@ -260,6 +275,7 @@ class ArmyInterceptor(object):
             intChokes = threat.armyAnalysis.interceptChokes
             intTurnsMat = threat.armyAnalysis.interceptTurns
             intDistMat = threat.armyAnalysis.interceptDistances
+            directTiles = threat.armyAnalysis.shortestPathWay.tiles
             # withinOneAdditionalChecks.clear()
 
             if self.log_debug:
@@ -283,6 +299,9 @@ class ArmyInterceptor(object):
                 # commonChokesCombinedTurnOffsets[tile] = curVal + interceptMoves + 1
                 commonMaxExtraMoves[tile] = max(worstCaseExtraMoves, curExtraMoves)
                 commonMinDelayTurns[tile] = min(curMinDelayTurns, delayTurns)
+                if tile in directTiles:
+                    curMaxDirect = commonMaxDelayTurnsDirect.get(tile, -1000)
+                    commonMaxDelayTurnsDirect[tile] = max(curMaxDirect, delayTurns)
 
             self.ensure_threat_army_analysis(threat)
             SearchUtils.breadth_first_foreach_fast_no_neut_cities(self.map, threat.armyAnalysis.shortestPathWay.tiles, maxDepth=1, foreachFunc=foreachFunc)
@@ -380,19 +399,31 @@ class ArmyInterceptor(object):
             if self.log_debug:
                 logbook.info(f'  Including tile {str(tile)} in potential shared chokes')
 
+        # Resolve the per-tile search deadline: tiles lying on any threat's concrete shortest
+        # path use the best (max) direct-branch deadline - divergent adjacent-only branches cannot
+        # bottom them out - while purely adjacent tiles keep the worst-case min aggregation.
+        resolvedDelayTurns: typing.Dict[Tile, int] = {}
+        for tile, adjacentMinDelay in commonMinDelayTurns.items():
+            directMaxDelay = commonMaxDelayTurnsDirect.get(tile, None)
+            if directMaxDelay is not None:
+                resolvedDelayTurns[tile] = directMaxDelay
+            else:
+                resolvedDelayTurns[tile] = adjacentMinDelay
+
         if self.log_debug:
             # for tile, chokeVal in sorted(commonChokesCombinedTurnOffsets.items()):
             #     logbook.info(f'chokeVals: {str(tile)} = count {commonChokesCounts[tile]} - chokeVal {chokeVal}')
 
             logbook.info(f'potentialSharedChokes contains {len(potentialSharedChokes)} tiles')
             for tile in potentialSharedChokes:
-                dist = commonMinDelayTurns[tile]
-                logbook.info(f'potential middlest intercept: {str(tile)} = dist {dist}')
+                dist = resolvedDelayTurns[tile]
+                directNote = 'direct' if tile in commonMaxDelayTurnsDirect else 'adjacent-only'
+                logbook.info(f'potential middlest intercept: {str(tile)} = dist {dist} ({directNote})')
 
         sharedChokes = self._build_shared_chokes(
             potentialSharedChokes,
             commonMaxExtraMoves,
-            commonMinDelayTurns,
+            resolvedDelayTurns,
             threats)
 
         if self.log_debug:
@@ -412,7 +443,7 @@ class ArmyInterceptor(object):
             self,
             potentialSharedChokes: typing.Set[Tile],
             commonMaxExtraMoves: typing.Dict[Tile, int],
-            commonMinDelayTurns: typing.Dict[Tile, int],
+            resolvedDelayTurns: typing.Dict[Tile, int],
             threats: typing.List[ThreatValueInfo]
     ) -> typing.Dict[Tile, InterceptPointTileInfo]:
         sharedChokes = {}
@@ -459,7 +490,7 @@ class ArmyInterceptor(object):
                 blockDist = self.map.distance_mapper.get_distance_between(threatenedGen, genBlockTile)
 
         for tile in potentialSharedChokes:
-            maxDelayTurns = commonMinDelayTurns[tile]
+            maxDelayTurns = resolvedDelayTurns[tile]
             maxExtraMoves = commonMaxExtraMoves[tile]
 
             maxChokeWidth = 0
@@ -881,7 +912,13 @@ class ArmyInterceptor(object):
             if includeRecaptureEffectiveStartDist >= 0:
                 left -= includeRecaptureEffectiveStartDist
                 curTurn += includeRecaptureEffectiveStartDist
-                recaps = max(0, min(left, armyLeft // 2))
+                armyLimitedRecaps = max(0, min(left, armyLeft // 2))
+                contiguousRecapCap = get_contiguous_target_recapture_capacity(
+                    self.map,
+                    interceptionPath.tileList,
+                    targetPlayer,
+                    armyLimitedRecaps)
+                recaps = min(armyLimitedRecaps, contiguousRecapCap)
                 curTurn += recaps
                 valWithRecaptures += recaps * RECAPTURE_VALUE  # have to keep this same as the factor in expansion algo, or we pick expansion over intercept...
 
@@ -1877,14 +1914,19 @@ class ArmyInterceptor(object):
         # This assumes the intercept is moving towards the threat, pretty sure
         enLen = best_enemy_threat.path.length
 
-        turnsLeft = turnsLeftInCycle
         # skip backwards until the threat is capturing tiles (eg for threats that send a 20 army through our 40 to our general, or whatever)
         enemyTailNode = best_enemy_threat.path.tail
         while enemyTailNode is not None and enArmy < 0 and enLen > interceptDistFromTarget:
+            enemyTileArmy = enemyTailNode.tile.army
+            # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_capture_en_tiles_and_or_all_in_enemy_gen_position:
+            # threat.path.value already includes owned city/general production, so the
+            # backward walk must undo production-effective army rather than visible army.
+            if (enemyTailNode.tile.isCity or enemyTailNode.tile.isGeneral) and enemyTailNode.tile.player != -1 and enLen > 0:
+                enemyTileArmy += ((self.map.turn + enLen - 1) // 2) - (self.map.turn // 2)
             if self.map.is_tile_on_team_with(enemyTailNode.tile, best_enemy_threat.threatPlayer):
-                enArmy -= enemyTailNode.tile.army
+                enArmy -= enemyTileArmy
             else:
-                enArmy += enemyTailNode.tile.army
+                enArmy += enemyTileArmy
 
             # we're going backwards, so we add 1...?
             enArmy += 1
@@ -1899,26 +1941,30 @@ class ArmyInterceptor(object):
         enArmy -= armyAccumulatedByInterceptPath
         # everything before this point that we already .prev'd was stuff they couldn't have econ'd anyway.
         econValueBlocked = 0
-        mainEconDamageComplete = False
 
         lenLeft = enLen
         # while node is not None and enArmy < 0 and enLen > interceptDistFromTarget and turnsLeft > 0:
         # work backwards to find all the tiles they DONT capture
+        # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_capture_en_tiles_and_or_all_in_enemy_gen_position:
+        # walking backward visits post-round-end tail captures first, so round-end credit
+        # must be gated by the forward path index instead of counting down from the tail.
         while enemyTailNode is not None:
             # if node.tile == enInterceptPointTile:
             #     break
-            if turnsLeft <= 0:  # TODO this is wrong, we are giving them credit for the last captures in their path instead of the first captures in their path... Instead we need to back their path off similar to the 'negative army' loop above?
-                mainEconDamageComplete = True
+            mainEconDamageComplete = enLen > turnsLeftInCycle
 
             if enArmy > 0:
                 break
             if enLen <= interceptDistFromTarget:
                 break
 
+            enemyTileArmy = enemyTailNode.tile.army
+            if (enemyTailNode.tile.isCity or enemyTailNode.tile.isGeneral) and enemyTailNode.tile.player != -1 and enLen > 0:
+                enemyTileArmy += ((self.map.turn + enLen - 1) // 2) - (self.map.turn // 2)
             if self.map.is_tile_on_team_with(enemyTailNode.tile, best_enemy_threat.threatPlayer):
-                enArmy -= enemyTailNode.tile.army
+                enArmy -= enemyTileArmy
             else:
-                enArmy += enemyTailNode.tile.army
+                enArmy += enemyTileArmy
                 if self.map.is_tile_friendly(enemyTailNode.tile):
                     if enemyTailNode.tile.isGeneral and enArmy < 0:
                         econValueBlocked += GENERAL_CAP_VALUE
@@ -1940,12 +1986,11 @@ class ArmyInterceptor(object):
                     if not mainEconDamageComplete:
                         econValueBlocked += OTHER_PARTY_CAP_VALUE
             if self.log_debug:
-                logbook.info(f'    node {enemyTailNode.tile}  turnsLeft {turnsLeft}  enArmy {enArmy}  econValueBlocked {econValueBlocked}  enLen {enLen}')
+                logbook.info(f'    node {enemyTailNode.tile}  enArmy {enArmy}  econValueBlocked {econValueBlocked}  enLen {enLen}')
 
             enArmy += 1
             enemyTailNode = enemyTailNode.prev
             enLen -= 1
-            turnsLeft -= 1
 
         # leftoverEnArmy = enArmy
         # leftoverEnLen = enLen

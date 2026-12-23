@@ -7,6 +7,7 @@ from Sim.GameSimulator import GameSimulatorHost
 from Strategy.WinConditionAnalyzer import WinCondition
 from TestBase import TestBase
 from ViewInfo import ViewInfo
+from base.client.map import MapBase
 
 
 class WinConditionAnalyzerTests(TestBase):
@@ -359,3 +360,73 @@ class WinConditionAnalyzerTests(TestBase):
             self.assertEqual(
                 [t.tile_index for t in orig.tiles], [t.tile_index for t in rt.tiles],
                 'recapture line tile order/content must survive txtmap round trip')
+
+    def test_should_launch_max_army_kill_when_enemy_city_capture_leaves_general_weak(self):
+        previousMapRandomization = MapBase.DO_NOT_RANDOMIZE
+        self.addCleanup(setattr, MapBase, 'DO_NOT_RANDOMIZE', previousMapRandomization)
+        MapBase.DO_NOT_RANDOMIZE = True
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_launch_max_army_kill_when_enemy_city_capture_leaves_general_weak___11FBS2Cq_---0--224.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_launch_max_army_kill_when_enemy_city_capture_leaves_general_weak___11FBS2Cq_---0--224.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 224, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=224)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 224
+        # simHost.queue_player_moves_str(general.player, '1,6->1,5  11,5->11,4  14,7->15,7  14,8->15,8  9,10->9,9  8,2->7,2  6,8->6,7  7,4->8,4  7,2->7,1  9,8->9,7  5,4->5,3  9,9->9,8->6,8->6,9->5,9  5,3->4,3->4,4  5,9->4,9  6,4->5,4  4,9->4,10->3,10->3,11->2,11')  # replay line for Human.exe
+        # proof:
+        # simHost.queue_player_moves_str(general.player, '7,7->9,7  10,5->9,5  9,10->9,4->5,4->5,3->4,3->4,1->1,1')
+        simHost.queue_player_moves_str(enemyGeneral.player, 'none  none  6,0->7,0->7,1->4,1  3,1->4,1->4,3  1,0->1,1->4,1->4,3->3,3->3,4->5,4  none  none  1,10->3,10')  # replay moves: sto_qwq_orz
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+        sideGatherMoves: list[tuple[tuple[int, int], tuple[int, int]]] = []
+        renderGatherNodesSeen: list[bool] = []
+        origMakeMove = simHost.bot_hosts[general.player].make_move
+
+        def recordTurnState(*args, **kwargs):
+            result = origMakeMove(*args, **kwargs)
+            turnIdx = playerMap.turn
+            if 224 <= turnIdx <= 226:
+                renderGatherNodesSeen.append(bot.gatherNodes is not None)
+                m = simHost.sim.moves[general.player]
+                if m is not None:
+                    sideGatherMoves.append(((m.source.x, m.source.y), (m.dest.x, m.dest.y)))
+            return result
+
+        simHost.bot_hosts[general.player].make_move = recordTurnState
+
+        simHost.set_move_assertions([
+            # t224-t226: only the 3 profitable side-gather moves (7,7->9,7 and 10,5->9,5), never any 2-army tile like 4,4->4,3
+            ([(7, 7), (10, 5)], [(8, 7), (9, 5)]),
+            ([(8, 7), (10, 5), (7, 7)], [(9, 7), (9, 5), (8, 7)]),
+            ([(8, 7), (10, 5)], [(9, 7), (9, 5)]),
+            # t227-t236: immediate trunk march 9,10->9,5->(9,4|8,5)->8,4->5,4
+            ((9, 10), (9, 9)),
+            (9, 8),
+            (9, 7),
+            (9, 6),
+            (9, 5),
+            ((9, 5), [(9, 4), (8, 5)]),
+            ([(9, 4), (8, 5)], (8, 4)),
+            (7, 4),
+            (6, 4),
+            (5, 4),
+        ])
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=22)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertIn(
+            sideGatherMoves,
+            (
+                [((7, 7), (8, 7)), ((8, 7), (9, 7)), ((10, 5), (9, 5))],
+                [((10, 5), (9, 5)), ((7, 7), (8, 7)), ((8, 7), (9, 7))],
+            ),
+            f'turns 224-226 must execute 7,7->9,7 then 10,5->9,5 (or vice versa) with no 2-army side gathers, got {sideGatherMoves}')
+        self.assertTrue(
+            all(renderGatherNodesSeen) and len(renderGatherNodesSeen) == 3,
+            f'gather-kill must populate bot.gatherNodes so the planned gather renders, got {renderGatherNodesSeen}')
+        self.assertOwned(general.player, enemyGeneral)
+        self.assertEqual(general.player, winner)

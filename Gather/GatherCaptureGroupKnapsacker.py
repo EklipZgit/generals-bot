@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import enum
+import itertools
 import typing
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -99,17 +100,18 @@ class TilePlanOptionProtocol(typing.Protocol):
     length: int
     """The weight of this item in the knapsack."""
 
-    tileSet: set[Tile]
+    tileSet: typing.AbstractSet[Tile]
     """Set of all used tiles that are used by this option."""
 
     econValue: float
     """Converted to integer at value_multiple and used as the value to maximize."""
 
     army_source_key: int | None
-    """Identity of the friendly army pool this option draws from (e.g. the deepest
-    upstream gather island id). Options sharing a key are alternatives for the same
-    army and can serve as each other's shortest-plan baseline for freed-turn
-    pricing. None means the option has no comparable source and pays no price."""
+    """Identity of the friendly army pool this option primarily draws from (for
+    example the dominant contributed gather island id). Options sharing a key are
+    alternatives for the same army and can serve as each other's shortest-plan
+    baseline for freed-turn pricing. None means the option has no comparable
+    source and pays no price."""
 
     army_spent: float
     """How much of the keyed army pool this option deploys. A shorter alternative
@@ -126,7 +128,7 @@ class GenericTilePlanOption:
     length: int
     """The weight of this item in the knapsack."""
 
-    tileSet: set[Tile]
+    tileSet: typing.AbstractSet[Tile]
     """Set of all used tiles that are used by this option."""
 
     econValue: float
@@ -137,6 +139,9 @@ class GenericTilePlanOption:
 
     army_spent: float = 0.0
     """See TilePlanOptionProtocol.army_spent."""
+
+    mutex_group: int | None = None
+    """Optional mutually exclusive variant group for the exact pre-knapsack."""
 
 
 @dataclass(slots=True)
@@ -171,7 +176,10 @@ def build_tile_plan_option_conflict_constraints(
     a solver should constrain the sum of that group's selected booleans to be at most one.
     """
     tile_to_option_indices: dict[int, list[int]] = {}
+    option_indices_by_group: dict[int, list[int]] = {}
     for option_index, option in enumerate(options):
+        if isinstance(option, GenericTilePlanOption) and option.mutex_group is not None:
+            option_indices_by_group.setdefault(option.mutex_group, []).append(option_index)
         for tile in option.tileSet:
             optionIndexes = tile_to_option_indices.get(tile.tile_index, None)
             if not optionIndexes:
@@ -184,6 +192,8 @@ def build_tile_plan_option_conflict_constraints(
         for option_indices in tile_to_option_indices.values()
         if len(option_indices) > 1
     ]
+    mutually_exclusive_option_indices_by_tile.extend(
+        indices for indices in option_indices_by_group.values() if len(indices) > 1)
     return TilePlanOptionConflictConstraints(
         tile_to_option_indices=tile_to_option_indices,
         mutually_exclusive_option_indices_by_tile=mutually_exclusive_option_indices_by_tile)
@@ -197,6 +207,7 @@ def solve_tile_plan_options(
         perf_timer: PerformanceTimer | None = None,
         cp_sat_config: CpSatConfig | None = None,
         freed_turn_price: float = 0.0,
+        pricing_baselines: typing.Sequence[TilePlanOptionProtocol] = (),
 ) -> TilePlanOptionKnapsackResult:
     """
     Dispatch protocol-based tile-plan option solving to a selected backend.
@@ -204,13 +215,15 @@ def solve_tile_plan_options(
     Args:
         cp_sat_config: Optional CpSatConfig for CP-SAT solver parameters.
         freed_turn_price: econ units charged per turn of plan length (0 = pure econ objective).
+        pricing_baselines: metadata-only rejected options that still count as
+            freed-turn pricing baselines (never solver candidates themselves).
     """
     if solver == PlanSolver.CpSat:
-        return solve_tile_plan_options_with_cp_sat(options, turn_budget, value_multiple, perf_timer, cp_sat_config, freed_turn_price)
+        return solve_tile_plan_options_with_cp_sat(options, turn_budget, value_multiple, perf_timer, cp_sat_config, freed_turn_price, pricing_baselines)
     if solver == PlanSolver.MpCbc:
-        return solve_tile_plan_options_with_mp_cbc(options, turn_budget, value_multiple, perf_timer, freed_turn_price)
+        return solve_tile_plan_options_with_mp_cbc(options, turn_budget, value_multiple, perf_timer, freed_turn_price, pricing_baselines)
     if solver == PlanSolver.MpScip:
-        return solve_tile_plan_options_with_mp_scip(options, turn_budget, value_multiple, perf_timer, freed_turn_price)
+        return solve_tile_plan_options_with_mp_scip(options, turn_budget, value_multiple, perf_timer, freed_turn_price, pricing_baselines)
     if solver == PlanSolver.MkcpPlusGreedyConflictResolution:
         raise NotImplementedError('PlanSolver.MkcpPlusGreedyConflictResolution will be wired after grouped MKCP input is abstracted.')
     raise ValueError(f'Unsupported plan solver {solver!r}')
@@ -223,6 +236,7 @@ def solve_tile_plan_options_with_cp_sat(
         perf_timer: PerformanceTimer | None = None,
         cp_sat_config: CpSatConfig | None = None,
         freed_turn_price: float = 0.0,
+        pricing_baselines: typing.Sequence[TilePlanOptionProtocol] = (),
 ) -> TilePlanOptionKnapsackResult:
     """
     Solve an exact 0/1 knapsack with tile-conflict constraints using OR-Tools CP-SAT.
@@ -243,7 +257,7 @@ def solve_tile_plan_options_with_cp_sat(
             evt.__exit__()
     
     values = _get_tile_plan_option_integer_values(options, value_multiple)
-    objective_values = _get_tile_plan_option_objective_values(options, value_multiple, freed_turn_price)
+    objective_values = _get_tile_plan_option_objective_values(options, value_multiple, freed_turn_price, pricing_baselines)
 
     evt = None
     try:
@@ -306,6 +320,7 @@ def solve_tile_plan_options_with_mp_cbc(
         value_multiple: int = 10000,
         perf_timer: PerformanceTimer | None = None,
         freed_turn_price: float = 0.0,
+        pricing_baselines: typing.Sequence[TilePlanOptionProtocol] = (),
 ) -> TilePlanOptionKnapsackResult:
     """
     Solve an exact 0/1 tile-plan knapsack with OR-Tools MPSolver using CBC.
@@ -316,7 +331,8 @@ def solve_tile_plan_options_with_mp_cbc(
         value_multiple=value_multiple,
         backend_name='CBC',
         perf_timer=perf_timer,
-        freed_turn_price=freed_turn_price)
+        freed_turn_price=freed_turn_price,
+        pricing_baselines=pricing_baselines)
 
 
 def solve_tile_plan_options_with_mp_scip(
@@ -325,6 +341,7 @@ def solve_tile_plan_options_with_mp_scip(
         value_multiple: int = 10000,
         perf_timer: PerformanceTimer | None = None,
         freed_turn_price: float = 0.0,
+        pricing_baselines: typing.Sequence[TilePlanOptionProtocol] = (),
 ) -> TilePlanOptionKnapsackResult:
     """
     Solve an exact 0/1 tile-plan knapsack with OR-Tools MPSolver using SCIP.
@@ -335,7 +352,8 @@ def solve_tile_plan_options_with_mp_scip(
         value_multiple=value_multiple,
         backend_name='SCIP',
         perf_timer=perf_timer,
-        freed_turn_price=freed_turn_price)
+        freed_turn_price=freed_turn_price,
+        pricing_baselines=pricing_baselines)
 
 def _solve_tile_plan_options_with_mp_solver_backend(
         options: list[TilePlanOptionProtocol],
@@ -344,6 +362,7 @@ def _solve_tile_plan_options_with_mp_solver_backend(
         backend_name: str,
         perf_timer: PerformanceTimer | None = None,
         freed_turn_price: float = 0.0,
+        pricing_baselines: typing.Sequence[TilePlanOptionProtocol] = (),
 ) -> TilePlanOptionKnapsackResult:
     """
     Convert protocol options to integer arrays and solve with the requested MPSolver backend.
@@ -358,7 +377,7 @@ def _solve_tile_plan_options_with_mp_solver_backend(
             evt.__exit__()
 
     values = _get_tile_plan_option_integer_values(options, value_multiple)
-    objective_values = _get_tile_plan_option_objective_values(options, value_multiple, freed_turn_price)
+    objective_values = _get_tile_plan_option_objective_values(options, value_multiple, freed_turn_price, pricing_baselines)
 
     evt = None
     try:
@@ -387,6 +406,133 @@ def _solve_tile_plan_options_with_mp_solver_backend(
             evt.__exit__()
 
 
+BRANCH_AND_BOUND_KNAPSACK_NODE_LIMIT_NUMERATOR: int = 150000
+"""Scales the exact branch-and-bound node budget down as option count grows. The
+budget is only a fallback guard for degenerate inputs; normal tile-plan conflict
+instances close in tens of nodes because many high-density one-turn plans make the
+fractional knapsack bound tight."""
+
+
+def _solve_tile_plan_option_arrays_with_branch_and_bound(
+        turn_budget: int,
+        weights: list[int],
+        values: list[int],
+        mutually_exclusive_option_indices_by_tile: list[list[int]],
+        perf_timer: PerformanceTimer | None = None,
+) -> tuple[list[int], int, int] | None:
+    """
+    Solve the tile-conflict knapsack exactly with density-ordered branch and bound.
+
+    Returns None when the input shape is outside the fast path's assumptions or the
+    degenerate-case node guard trips, allowing the caller to fall back to CP-SAT.
+    The search itself is exact: the fractional knapsack relaxation ignoring conflicts
+    is a valid upper bound, so pruning cannot discard a better feasible selection.
+    """
+    option_count = len(weights)
+    if option_count == 0:
+        return [], 0, cp_model.OPTIMAL
+    if option_count >= 700 or turn_budget < 0:
+        return None
+    for option_index in range(option_count):
+        if weights[option_index] <= 0:
+            return None
+
+    conflict_masks: list[int] = [0] * option_count
+    for mutually_exclusive_option_indices in mutually_exclusive_option_indices_by_tile:
+        constraint_mask = 0
+        for option_index in mutually_exclusive_option_indices:
+            constraint_mask |= 1 << option_index
+        for option_index in mutually_exclusive_option_indices:
+            conflict_masks[option_index] |= constraint_mask & ~(1 << option_index)
+
+    # Tests/test_Performance.py::PerformanceTests.test_should_pick_turn_150_move_within_budget:
+    # CP-SAT spent 10-15ms proving this small, conflicted integer knapsack optimal on
+    # the turn-150 FFA board. Density ordering plus the tight fractional relaxation
+    # normally closes it in tens of nodes while preserving exact optimality.
+    sorted_option_indices = sorted(
+        range(option_count),
+        key=lambda option_index: (
+            -values[option_index] / weights[option_index],
+            -values[option_index],
+            weights[option_index],
+            option_index,
+        ))
+    sorted_weights = [weights[option_index] for option_index in sorted_option_indices]
+    sorted_values = [values[option_index] for option_index in sorted_option_indices]
+    sorted_conflict_masks = [conflict_masks[option_index] for option_index in sorted_option_indices]
+
+    def get_fractional_upper_bound(start_position: int, remaining_budget: int) -> float:
+        """Return the exact fractional-knapsack relaxation value over the sorted suffix."""
+        bound_value = 0.0
+        for position in range(start_position, option_count):
+            weight = sorted_weights[position]
+            value = sorted_values[position]
+            if weight <= remaining_budget:
+                bound_value += value
+                remaining_budget -= weight
+            else:
+                bound_value += value * remaining_budget / weight
+                break
+        return bound_value
+
+    max_nodes = max(500, min(3000, BRANCH_AND_BOUND_KNAPSACK_NODE_LIMIT_NUMERATOR // max(1, option_count)))
+    node_count = 0
+    aborted = False
+    best_value = 0
+    best_selection_mask = 0
+
+    def search(position: int, used_weight: int, current_value: int, selected_mask: int, chosen_mask: int) -> None:
+        nonlocal node_count, aborted, best_value, best_selection_mask
+        if aborted:
+            return
+        node_count += 1
+        if node_count > max_nodes:
+            aborted = True
+            return
+
+        if current_value > best_value:
+            best_value = current_value
+            best_selection_mask = chosen_mask
+
+        if position >= option_count:
+            return
+        remaining_budget = turn_budget - used_weight
+        if remaining_budget <= 0:
+            return
+        upper_bound = current_value + get_fractional_upper_bound(position, remaining_budget)
+        # All coefficients are integral. The tiny epsilon only protects the exact-integer
+        # boundary case from binary floating-point rounding in the fractional relaxation.
+        if upper_bound <= best_value + 1e-9:
+            return
+
+        original_option_index = sorted_option_indices[position]
+        weight = sorted_weights[position]
+        value = sorted_values[position]
+        if used_weight + weight <= turn_budget and selected_mask & sorted_conflict_masks[position] == 0:
+            option_bit = 1 << original_option_index
+            search(
+                position + 1,
+                used_weight + weight,
+                current_value + value,
+                selected_mask | option_bit,
+                chosen_mask | option_bit)
+        search(position + 1, used_weight, current_value, selected_mask, chosen_mask)
+
+    search_timing = perf_timer.begin_move_event('branch-and-bound solve tile plan options') if perf_timer is not None else nullcontext()
+    with search_timing:
+        search(0, 0, 0, 0, 0)
+
+    if aborted:
+        return None
+
+    chosen_indices = [
+        option_index
+        for option_index in range(option_count)
+        if best_selection_mask & (1 << option_index) != 0
+    ]
+    return chosen_indices, best_value, cp_model.OPTIMAL
+
+
 def _solve_tile_plan_option_arrays_with_cp_sat(
         turn_budget: int,
         weights: list[int],
@@ -402,6 +548,15 @@ def _solve_tile_plan_option_arrays_with_cp_sat(
         cp_sat_config: Optional CpSatConfig with solver parameters. If None, uses default settings.
         perf_timer: Optional PerformanceTimer; when provided, model-build and solve are timed as child events.
     """
+    branch_and_bound_result = _solve_tile_plan_option_arrays_with_branch_and_bound(
+        turn_budget=turn_budget,
+        weights=weights,
+        values=values,
+        mutually_exclusive_option_indices_by_tile=mutually_exclusive_option_indices_by_tile,
+        perf_timer=perf_timer)
+    if branch_and_bound_result is not None:
+        return branch_and_bound_result
+
     model_timing = perf_timer.begin_move_event(f'CP-SAT build model ({len(weights)} options, {len(mutually_exclusive_option_indices_by_tile)} conflict constraints)') if perf_timer is not None else nullcontext()
     with model_timing:
         model: CpModel = cp_model.CpModel()
@@ -505,6 +660,7 @@ def _get_tile_plan_option_objective_values(
         options: list[TilePlanOptionProtocol],
         value_multiple: int,
         freed_turn_price: float = 0.0,
+        pricing_baselines: typing.Sequence[TilePlanOptionProtocol] = (),
 ) -> list[int]:
     """
     Convert protocol econ values to integer objective coefficients for integer-only solvers.
@@ -533,9 +689,19 @@ def _get_tile_plan_option_objective_values(
     board of 1s where freed queue turns immediately fund fresh general
     production, phased out to 0 once pct85 reaches 3 where large stacks make the
     queue turn itself the resource being spent).
+
+    pricing_baselines are metadata-only rejected options that never reach the
+    solver but still count as same-source shortest-plan alternatives, so the
+    returned coefficients (still only for `options`) match an unpruned feed.
     """
+    # Tests/test_Expansion.py::ExpansionTests.test_should_bound_flow_expansion_work_at_round_start_in_large_ffa:
+    # zero price means no excess-turn charge and no baseline lookups at all -
+    # emit the identical floored coefficients directly and skip the grouping.
+    if freed_turn_price == 0.0:
+        return [max(1, int(round(opt.econValue * value_multiple))) if opt.econValue > 0 else int(round(opt.econValue * value_multiple))
+                for opt in options]
     options_by_army_source: dict[int, list[TilePlanOptionProtocol]] = {}
-    for option in options:
+    for option in itertools.chain(options, pricing_baselines):
         if option.army_source_key is not None:
             options_by_army_source.setdefault(option.army_source_key, []).append(option)
     objective_values: list[int] = []

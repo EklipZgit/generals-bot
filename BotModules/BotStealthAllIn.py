@@ -50,6 +50,7 @@ class StealthWrpJob:
     target_tile_indexes: list[int]
     initial_army: int
     time_limit: float
+    submit_turn: int = -1
     duration_sec: float | None = None
     background_process: bool = False
     pickle_duration_sec: float = 0.0
@@ -179,6 +180,7 @@ class BotStealthAllIn:
         bot.stealth_hunt_target_player = -1
         bot.stealth_hunt_last_evaluation_turn = -1
         bot.stealth_hunt_last_evaluated_army = 0
+        bot.stealth_hunt_last_evaluated_enemy_defense = -1
         bot.stealth_hunt_render_path = None
 
     # Tests/test_AllIn.py::AllInTests.test_should_commit_wrp_hunt_when_enemy_cannot_defend:
@@ -222,6 +224,15 @@ class BotStealthAllIn:
         if bot.stealth_hunt_last_evaluation_turn == turn:
             return None
         enemy_player = bot.targetPlayer
+        # Tests/test_GeneralHunting.py::GeneralPredictionTests.test_should_quick_kill_wrp_hunt_after_enemy_takes_city:
+        # cheap O(1) fog-defense estimate so the hysteresis below can see a defense collapse
+        # (city capture) without paying for the full candidate scan on skipped turns.
+        current_enemy_defense = max(
+            0,
+            bot.opponent_tracker.get_approximate_fog_army_risk(
+                enemy_player,
+                cityLimit=None,
+                inTurns=0))
         job = bot.stealth_hunt_job
         candidates: list[Tile] | None = None
         if job is None:
@@ -234,21 +245,32 @@ class BotStealthAllIn:
                 if (tile.player == bot.general.player
                         and tile.army > largest_army):
                     largest_army = tile.army
+            # Tests/test_GeneralHunting.py::GeneralPredictionTests.test_should_quick_kill_wrp_hunt_after_enemy_takes_city:
+            # also break the 5-turn hysteresis when the enemy's defense drops sharply or they just
+            # captured a city (e.g. fog defense 53 -> 7 on t184 while our stack grew 58 -> 61).
+            enemy_captured_city_this_turn = (
+                bot._map.players[enemy_player].cityGainedTurn == turn)
+            enemy_defense_dropped = (
+                bot.stealth_hunt_last_evaluated_enemy_defense > 0
+                and current_enemy_defense
+                < bot.stealth_hunt_last_evaluated_enemy_defense * 0.85)
             if (bot.stealth_hunt_last_evaluation_turn >= 0
                     and turn - bot.stealth_hunt_last_evaluation_turn < 5
-                    and largest_army < bot.stealth_hunt_last_evaluated_army * 1.2):
+                    and largest_army < bot.stealth_hunt_last_evaluated_army * 1.2
+                    and not enemy_defense_dropped
+                    and not enemy_captured_city_this_turn):
                 return None
             bot.stealth_hunt_last_evaluation_turn = turn
             bot.stealth_hunt_last_evaluated_army = largest_army
+            bot.stealth_hunt_last_evaluated_enemy_defense = current_enemy_defense
             candidates = BotTargeting.get_target_player_possible_general_location_tiles_sorted(
                 bot,
                 elimNearbyRange=0,
                 player=enemy_player,
                 cutoffEmergenceRatio=0.3)
-            # Tests/test_GeneralHunting.py::GeneralPredictionTests.test_should_not_dive_few_fog_tiles_when_cannot_kill:
-            # a WRP 'hunt' over a couple of candidates is just a dive, which quick-kill already
-            # declined - only run the hunt when there is a real search space to route through.
-            if len(candidates) < 3:
+            # Tests/test_GeneralHunting.py::GeneralPredictionTests.test_should_not_dive_few_fog_tiles_when_cannot_kill -
+            # two candidates are a real hunt when one route can cover both; only a lone candidate remains an unpriced dive.
+            if len(candidates) < 2:
                 return None
             fog_defense = max(
                 1,
@@ -326,6 +348,17 @@ class BotStealthAllIn:
         candidates = [
             bot._map.tiles_by_index[tile_index]
             for tile_index in job.target_tile_indexes]
+        # Tests/test_GeneralHunting.py::GeneralPredictionTests.test_should_quick_kill_wrp_hunt_after_enemy_takes_city:
+        # an async WRP job finishes one or more turns after submission, by which time the
+        # rest of the turn pipeline may have marched the stack off the job's start tile -
+        # re-anchor the route onto wherever the stack actually is before evaluating it.
+        if wrp_path is not None:
+            army_tile, wrp_path = BotStealthAllIn._reanchor_hunt_route_to_moved_stack(
+                bot,
+                job,
+                wrp_path,
+                candidates,
+                threat)
         route_length = wrp_path.length if wrp_path is not None else 0
         route_safety = (
             BotStealthAllIn._evaluate_route_safety(
@@ -419,7 +452,20 @@ class BotStealthAllIn:
             f"minArmyAtReveal={route_safety.min_army_at_reveal} "
             f"candidateResults={BotStealthAllIn._format_candidate_safety_results(route_safety)} "
             f"commit={commit}")
-        bot.stealth_hunt_last_evaluated_army = army_tile.army
+        # Tests/test_GeneralHunting.py::GeneralPredictionTests.test_should_quick_kill_wrp_hunt_after_enemy_takes_city:
+        # a rejected eval must remember the board's real largest stack, not whatever is
+        # parked on the (possibly vacated) route start tile - otherwise a moved-out stack
+        # records army=1 and the 1.2x hysteresis never gates anything again.
+        if commit:
+            bot.stealth_hunt_last_evaluated_army = army_tile.army
+        else:
+            largest_friendly_army = 0
+            for tile in bot._map.get_all_tiles():
+                if (tile.player == bot.general.player
+                        and tile.army > largest_friendly_army):
+                    largest_friendly_army = tile.army
+            bot.stealth_hunt_last_evaluated_army = largest_friendly_army
+        bot.stealth_hunt_last_evaluated_enemy_defense = current_enemy_defense
         bot.stealth_hunt_job = None
         bot.stealth_hunt_target_player = -1
         if not commit or wrp_path is None:
@@ -720,6 +766,7 @@ class BotStealthAllIn:
             target_tile_indexes=target_tile_indexes,
             initial_army=initial_army,
             time_limit=3.0,
+            submit_turn=bot._map.turn,
             background_process=True,
             pickle_duration_sec=pickle_duration,
             payload_bytes=len(map_payload),
@@ -811,6 +858,7 @@ class BotStealthAllIn:
             target_tile_indexes=target_tile_indexes,
             initial_army=initial_army,
             time_limit=time_limit,
+            submit_turn=bot._map.turn,
             background_process=False,
             target_weights=target_weights)
         logbook.info(
@@ -1744,6 +1792,162 @@ class BotStealthAllIn:
                 nearest_candidate = candidate
                 nearest_distance = distance
         return nearest_candidate
+
+    # Tests/test_GeneralHunting.py::GeneralPredictionTests.test_should_quick_kill_wrp_hunt_after_enemy_takes_city:
+    # bridge a moved hunt stack back onto its finished WRP route with a short 4-neighbor BFS.
+    @staticmethod
+    def _find_short_hunt_bridge(
+        bot: EklipZBot,
+        start_tile: Tile,
+        target_tile_indexes: set[int],
+        candidate_indexes: set[int],
+        max_depth: int,
+    ) -> dict[int, list[Tile]]:
+        """Return {target_tile_index: tile path from start_tile} for route tiles within max_depth."""
+        skip_undiscovered_cities = (
+            not bot._map.is_walled_city_game
+            and not bot._map.is_low_cost_city_game)
+        parents: dict[int, int | None] = {start_tile.tile_index: None}
+        depths: dict[int, int] = {start_tile.tile_index: 0}
+        paths: dict[int, list[Tile]] = {}
+        frontier: deque[Tile] = deque((start_tile,))
+        while frontier:
+            current = frontier.popleft()
+            current_depth = depths[current.tile_index]
+            if current_depth >= max_depth:
+                continue
+            for adjacent in current.movable:
+                adjacent_index = adjacent.tile_index
+                if adjacent_index in parents:
+                    continue
+                if adjacent.isObstacle:
+                    continue
+                if adjacent.isCity and adjacent.isNeutral:
+                    continue
+                if (skip_undiscovered_cities
+                        and adjacent.isCity
+                        and not adjacent.discovered
+                        and adjacent_index not in candidate_indexes):
+                    continue
+                parents[adjacent_index] = current.tile_index
+                depths[adjacent_index] = current_depth + 1
+                if adjacent_index in target_tile_indexes and adjacent_index not in paths:
+                    tile_path: list[Tile] = []
+                    cursor: int | None = adjacent_index
+                    while cursor is not None:
+                        tile_path.append(bot._map.tiles_by_index[cursor])
+                        cursor = parents[cursor]
+                    tile_path.reverse()
+                    paths[adjacent_index] = tile_path
+                frontier.append(adjacent)
+        return paths
+
+    # Tests/test_GeneralHunting.py::GeneralPredictionTests.test_should_quick_kill_wrp_hunt_after_enemy_takes_city:
+    # an async WRP job finishes after the turn pipeline already marched the hunt stack off
+    # the job's start tile; re-anchor the route onto the stack's current tile so the commit
+    # does not evaluate (and reject) the route from a vacated 1-army shell.
+    @staticmethod
+    def _reanchor_hunt_route_to_moved_stack(
+        bot: EklipZBot,
+        job: StealthWrpJob,
+        wrp_path: Path,
+        candidates: list[Tile],
+        threat: ThreatObj | None,
+    ) -> tuple[Tile, Path]:
+        """Return the hunt stack's current tile and the route re-rooted onto it when moved."""
+        orig_start_tile = bot._map.tiles_by_index[job.start_tile_index]
+        if (orig_start_tile.player == bot.general.player
+                and orig_start_tile.army >= max(2, job.initial_army // 2)):
+            return orig_start_tile, wrp_path
+        min_stack_army = max(2, job.initial_army // 3)
+        elapsed_turns = (
+            max(1, bot._map.turn - job.submit_turn)
+            if job.submit_turn >= 0
+            else 2)
+        max_drift = min(6, elapsed_turns + 2)
+        route_tiles = wrp_path.tileList
+
+        # Sub-case A: the stack marched along the route itself - trim the walked prefix.
+        best_step_idx = -1
+        best_step_key: tuple[int, int] | None = None
+        for step_idx in range(1, min(len(route_tiles), max_drift + 1)):
+            tile = route_tiles[step_idx]
+            if (tile.player == bot.general.player
+                    and tile.army >= min_stack_army
+                    and tile.tile_index not in bot.stealth_hunt_excluded_start_tile_indexes
+                    and (not tile.isGeneral
+                         or (orig_start_tile.isGeneral and threat is None))):
+                key = (tile.army, -step_idx)
+                if best_step_key is None or key > best_step_key:
+                    best_step_key = key
+                    best_step_idx = step_idx
+        if best_step_idx > 0:
+            sliced_path = Path()
+            for tile in route_tiles[best_step_idx:]:
+                sliced_path.add_next(tile)
+            return route_tiles[best_step_idx], sliced_path
+
+        # Sub-case B: the stack moved a few tiles off the route - bridge it back on before
+        # the first unrevealed-candidate reveal so no candidate gets skipped unseen.
+        moved_tile: Tile | None = None
+        best_move_key: tuple[int, int, int] | None = None
+        for tile in bot._map.get_all_tiles():
+            if (tile.player != bot.general.player
+                    or tile.army < min_stack_army
+                    or tile.tile_index in bot.stealth_hunt_excluded_start_tile_indexes
+                    or (tile.isGeneral
+                        and not (orig_start_tile.isGeneral and threat is None))):
+                continue
+            distance = bot._map.get_distance_between(orig_start_tile, tile)
+            if distance > max_drift:
+                continue
+            key = (tile.army, -distance, -tile.tile_index)
+            if best_move_key is None or key > best_move_key:
+                best_move_key = key
+                moved_tile = tile
+        if moved_tile is not None:
+            first_unrevealed_reveal_idx = len(route_tiles) - 1
+            for idx in range(len(route_tiles)):
+                route_tile = route_tiles[idx]
+                if any(
+                        not candidate.discovered
+                        and (candidate == route_tile
+                             or candidate in route_tile.adjacents)
+                        for candidate in candidates):
+                    first_unrevealed_reveal_idx = idx
+                    break
+            join_end = min(
+                len(route_tiles),
+                first_unrevealed_reveal_idx + 1,
+                max_drift + 3)
+            join_index_by_tile: dict[int, int] = {}
+            for join_idx in range(join_end):
+                if route_tiles[join_idx].tile_index not in join_index_by_tile:
+                    join_index_by_tile[route_tiles[join_idx].tile_index] = join_idx
+            bridges = BotStealthAllIn._find_short_hunt_bridge(
+                bot,
+                moved_tile,
+                set(join_index_by_tile.keys()),
+                {candidate.tile_index for candidate in candidates},
+                max_drift + 2)
+            best_join_idx = -1
+            best_bridge: list[Tile] | None = None
+            best_cost: int | None = None
+            for target_index, bridge in bridges.items():
+                join_idx = join_index_by_tile[target_index]
+                cost = (len(bridge) - 1) + (len(route_tiles) - 1 - join_idx)
+                if (best_cost is None
+                        or cost < best_cost
+                        or (cost == best_cost and join_idx < best_join_idx)):
+                    best_cost = cost
+                    best_join_idx = join_idx
+                    best_bridge = bridge
+            if best_bridge is not None:
+                bridged_path = Path()
+                for tile in best_bridge + route_tiles[best_join_idx + 1:]:
+                    bridged_path.add_next(tile)
+                return moved_tile, bridged_path
+        return orig_start_tile, wrp_path
 
     # Tests/test_AllIn.py::AllInTests.test_should_commit_wrp_hunt_when_enemy_cannot_defend:
     # use a large non-general army unless the unthreatened general is the only strong launch tile.

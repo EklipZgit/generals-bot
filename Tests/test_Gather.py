@@ -1,4 +1,4 @@
-import logbook
+﻿import logbook
 import time
 import typing
 
@@ -1232,3 +1232,77 @@ b1   b1   b1   b1   b1   b1   bG1
 # 14f 25p 4s pre max-set generation fixes
 # 15f 24p 4s after max-set generation dominance/prio fixes
 # 19f 17p 7ig 26-12-04 after max-set generation dominance/prio fixes
+
+    def test_should_not_orphan_twos_when_spending_all_army_before_round_end(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_orphan_twos_when_spending_all_army_before_round_end___bklvDyUzT---1--59.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_orphan_twos_when_spending_all_army_before_round_end___bklvDyUzT---1--59.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 59, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=59)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 6 turns after turn 59
+        simHost.queue_player_moves_str(enemyGeneral.player, '18,4->18,5->19,5  15,2->14,2  19,0->19,1  19,2->20,2  15,3->14,3')  # replay moves: zzd_bot EK
+        # simHost.queue_player_moves_str(general.player, '2,8->3,8  3,5->4,5  4,6->4,3->5,3')  # replay line for Human.exe
+        movesSeen = []
+
+        def observe_moves():
+            move = simHost.sim.moves[general.player]
+            if move is not None:
+                movesSeen.append((simHost.sim.turn, move.source.x, move.source.y, move.dest.x, move.dest.y))
+
+        simHost.run_between_turns(observe_moves)
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=5)
+        self.assertNoFriendliesKilled(map, general)
+
+        capture28Index = next((i for i, (_, sx, sy, dx, dy) in enumerate(movesSeen) if (sx, sy, dx, dy) == (2, 8, 3, 8)), None)
+        gather29Index = next((i for i, (_, sx, sy, dx, dy) in enumerate(movesSeen) if (sx, sy, dx, dy) == (2, 9, 2, 8)), None)
+        if capture28Index is not None:
+            self.assertIsNotNone(gather29Index, f'2,8->3,8 orphaned 2,9; moves were {movesSeen}')
+            self.assertLess(gather29Index, capture28Index, f'2,9->2,8 must precede 2,8->3,8; moves were {movesSeen}')
+
+    def test_should_gather_trailing_twos_before_launching_general(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_gather_trailing_twos_before_launching_general___bklvDyUzT---1--69.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_gather_trailing_twos_before_launching_general___bklvDyUzT---1--69.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 69, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=69)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 6 turns after turn 69
+        simHost.queue_player_moves_str(enemyGeneral.player, '16,0->15,0->15,5')  # replay moves: zzd_bot EK
+        # simHost.queue_player_moves_str(general.player, '0,6->2,6->2,7  0,6->0,7->2,7')  # replay line for Human.exe
+        movesSeen = []
+
+        def observe_moves():
+            move = simHost.sim.moves[general.player]
+            if move is not None:
+                movesSeen.append((simHost.sim.turn, move.source.x, move.source.y, move.dest.x, move.dest.y))
+
+        simHost.run_between_turns(observe_moves)
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=5)
+        self.assertNoFriendliesKilled(map, general)
+
+        generalLaunchIndex = next((i for i, (_, sx, sy, dx, dy) in enumerate(movesSeen) if (sx, sy) == (0, 6)), None)
+        gather17Index = next((i for i, (_, sx, sy, dx, dy) in enumerate(movesSeen) if (sx, sy, dx, dy) == (1, 7, 1, 6)), None)
+        gather08StartIndex = next((i for i, (_, sx, sy, dx, dy) in enumerate(movesSeen) if (sx, sy, dx, dy) == (0, 8, 0, 7)), None)
+        gather08CompleteIndex = next((i for i, (_, sx, sy, dx, dy) in enumerate(movesSeen) if (sx, sy, dx, dy) == (0, 7, 0, 6)), None)
+        if generalLaunchIndex is not None:
+            self.assertIsNotNone(gather17Index, f'1,7->1,6 must precede launching the general; moves were {movesSeen}')
+            self.assertIsNotNone(gather08StartIndex, f'0,8->0,7 must precede launching the general; moves were {movesSeen}')
+            self.assertIsNotNone(gather08CompleteIndex, f'0,7->0,6 must complete the 0,8 gather before launching the general; moves were {movesSeen}')
+            self.assertLess(gather17Index, generalLaunchIndex, f'1,7->1,6 must precede launching the general; moves were {movesSeen}')
+            self.assertLess(gather08StartIndex, gather08CompleteIndex, f'0,8->0,7 must precede 0,7->0,6; moves were {movesSeen}')
+            self.assertLess(gather08CompleteIndex, generalLaunchIndex, f'0,8->0,6 must complete before launching the general; moves were {movesSeen}')

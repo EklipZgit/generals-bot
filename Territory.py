@@ -134,6 +134,7 @@ class TerritoryClassifier(object):
         self.needToUpdateAroundTiles = set()
 
         distanceRebuildStart = time.perf_counter()
+        playerStartTileIndexes = {}
         for player in self.map.players:
             if player.dead:
                 continue
@@ -143,6 +144,7 @@ class TerritoryClassifier(object):
                 if self.territoryMap[tile] == player.index:
                     startTiles.append(tile)
 
+            playerStartTileIndexes[player.index] = {tile.tile_index for tile in startTiles}
             self.territoryDistances[player.index] = SearchUtils.build_distance_map_matrix(self.map, startTiles)
 
         for team in self.team_indexes:
@@ -150,6 +152,19 @@ class TerritoryClassifier(object):
             for tile in self.map.pathable_tiles:
                 if self.map.is_player_on_team(self.territoryMap.raw[tile.tile_index], team):
                     startTiles.append(tile)
+
+            # Tests/test_Performance.py::PerformanceTests.test_should_pick_turn_150_move_within_budget:
+            # FFA teams are usually singleton teams. When the team seed set is exactly the player's
+            # seed set, the team BFS is bit-for-bit the same full-board scan already computed above.
+            # Copy that matrix instead of paying another O(V+E) BFS; unlike object aliasing, the copy
+            # keeps the player and team matrices independently safe if a consumer ever mutates one.
+            teamPlayers = [player for player in self.map.players if player.team == team]
+            if len(teamPlayers) == 1 and not teamPlayers[0].dead:
+                player = teamPlayers[0]
+                teamStartTileIndexes = {tile.tile_index for tile in startTiles}
+                if teamStartTileIndexes == playerStartTileIndexes[player.index]:
+                    self.territoryTeamDistances[team] = self.territoryDistances[player.index].copy()
+                    continue
 
             self.territoryTeamDistances[team] = SearchUtils.build_distance_map_matrix(self.map, startTiles)
 

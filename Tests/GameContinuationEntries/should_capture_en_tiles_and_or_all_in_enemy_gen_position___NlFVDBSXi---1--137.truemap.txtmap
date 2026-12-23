@@ -1,0 +1,59 @@
+|   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   
+    a1  a1  a1  M   M   M                                       M
+M   a1  a1  a1  a1  M                                   C44     C41
+aG5 a1  a1  C46 M               M           M       M           M
+M   a1  a1  a2  a2      M           M       M
+a1  a1  a1  a1  a2  a3  a2  M   C44     M   C47     M   M           M
+a1  a1  M   a1  a1  a1  a3  b27 b1  M   b1  b1  b4  M   b1  M       M
+a1  a1      M   a1  a2  a1  M   b1  M   M   M   b2  b2  b4  b1  M
+a1  a1          a48 a2  b2  b2  b1  M       b2      M   b1  b1  bG8 M
+a1  a1      M   a1  b1  M   b2  b1  b1  M   b1  b1  b1  b1  C46 M
+a1  a1  a1  M   a1  b1  b2  b2  b2  b1  b1  b1  b1  b1  b1  b2
+a1  C47 a1  a2  a1  a1      M   b1  M   b1  b1  b1  b2  M   b2
+M                       M       b1      b2  b1  M       M   b2  M
+C41             M       M   M           M   b1      M   b1  b2      M
+                                                    M   b1      M   M
+C45                                         b1  b1  b1  b1      M
+    M   M               M                   M   M   M   M           M
+M                                       C45 M
+                M                       M   M               M   M   M
+|   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   
+turn=137
+player_index=1
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=0
+mode=1v1
+aUsername=zzd_bot EK
+aStars=60
+aScore=110
+aTiles=48
+aStandingArmy=62
+aCityCount=1
+aGeneral=0,2
+aDead=False
+aLeftGame=False
+aLeftGameTurn=-1
+aAggressionFactor=53.0
+aDelta25Tiles=11
+aDelta25Score=61
+aCityGainedTurn=0
+aCityLostTurn=0
+aLastSeenMoveTurn=128
+aKnowsKingLocation=False
+bUsername=Human.exe
+bStars=68
+bScore=109
+bTiles=55
+bStandingArmy=54
+bCityCount=1
+bGeneral=16,7
+bDead=False
+bLeftGame=False
+bLeftGameTurn=-1
+bAggressionFactor=0
+bDelta25Tiles=20
+bDelta25Score=60
+bCityGainedTurn=0
+bCityLostTurn=0
+bLastSeenMoveTurn=137
+bKnowsKingLocation=False

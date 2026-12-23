@@ -61,12 +61,38 @@ class BotDefense:
         still meets the threat inside the deadline, the original leaves are redundant efficiency
         choices, not required defense, and must not force a move now.
         """
-        criticalLeaves = GatherTreeNode.get_tree_leaves_further_than_distance(
-            prunedGatherNodes,
-            threat.armyAnalysis.aMap,
-            threat.turns,
-            survivalThreshold,
-            sumPruned)
+        # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_capture_en_tiles_and_or_all_in_enemy_gen_position:
+        # use the same cumulative per-root deadline as the wait conflict instead of the aMap proxy:
+        # intermediate roots can collide on their arrival turn (14,7 at arrival 2 has slack when
+        # one move is needed), tail/general roots still enforce threat.turns, and upstream roots
+        # consume shared cumulative moves.
+        arrivalByTile = {tile: idx for idx, tile in enumerate(threat.path.tileList)}
+        rootsByTarget = {root.tile: root for root in prunedGatherNodes if root.gatherTurns > 0}
+        cumMoves = 0
+        criticalLeaves: typing.List[GatherTreeNode] = []
+        seenTiles: typing.Set[Tile] = set()
+        for arrival, tile in enumerate(threat.path.tileList):
+            root = rootsByTarget.get(tile)
+            if root is None:
+                continue
+            cumMoves += root.gatherTurns
+            deadline = min(threat.turns, arrival)
+            if cumMoves >= deadline:
+                for leaf in GatherTreeNode.get_tree_leaves([root]):
+                    if leaf.tile not in seenTiles:
+                        seenTiles.add(leaf.tile)
+                        criticalLeaves.append(leaf)
+        for root in prunedGatherNodes:
+            if root.gatherTurns > 0 and root.tile not in arrivalByTile:
+                for leaf in GatherTreeNode.get_tree_leaves_further_than_distance(
+                    [root],
+                    threat.armyAnalysis.aMap,
+                    threat.turns,
+                    survivalThreshold,
+                    sumPruned):
+                    if leaf.tile not in seenTiles:
+                        seenTiles.add(leaf.tile)
+                        criticalLeaves.append(leaf)
         # Tests/test_Defense.py::DefenseTests.test_finds_perfect_gather_defense_in_previously_failed_scenario:
         # lethal general defense has no economic substitute: delaying or weakening its forward
         # intercept positions can be immediately fatal even when a nominally sufficient backup
@@ -123,7 +149,10 @@ class BotDefense:
             if firstRoot is None:
                 firstRoot = root
             movesNeeded += root.gatherTurns
-            deadline = min(threat.turns, arrival - 1)
+            # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_capture_en_tiles_and_or_all_in_enemy_gen_position:
+            # intermediate threat tiles may be contested on the enemy arrival turn; threat.turns
+            # still makes the threatened tail one turn earlier.
+            deadline = min(threat.turns, arrival)
             if movesNeeded + 1 > deadline:
                 return firstRoot, tile, movesNeeded, deadline
         return None
@@ -197,6 +226,13 @@ class BotDefense:
                 threat for threat in threats
                 if threat.path.tail.tile != bot.general
                 or source not in bot.offense_evasion_sources_by_blocker.get(threat.path.start.tile, ())
+            ]
+        pinnedBlockers = getattr(bot, 'offense_pinned_blockers', None)
+        if pinnedBlockers:
+            threats = [
+                threat for threat in threats
+                if threat.path.tail.tile != bot.general
+                or threat.path.start.tile not in pinnedBlockers
             ]
         logbook.info(f'DEFENSE THREATS: threats count={len(threats)}')
 
@@ -290,7 +326,10 @@ class BotDefense:
             # Defer to the gather-defense analysis below -- it still returns this same intercept
             # (or another defense move) when the threat is genuinely urgent, but delays when
             # defense is trivially achievable, letting the better plan win.
-            conflictingPlanVt = BotDefense._get_conflicting_plan_option_value_per_turn(bot, interceptPath.tileSet)
+            # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_capture_en_tiles_and_or_all_in_enemy_gen_position:
+            # this non-urgent deferral still runs the gather-defense loop below, so same-turn
+            # expansion options must compete here instead of being overridden by the intercept.
+            conflictingPlanVt = BotDefense._get_conflicting_plan_option_value_per_turn(bot, interceptPath.tileSet, includeExpansionPlan=True)
             if conflictingPlanVt > vt:
                 bot.info(
                     f'def int move against {threat.path.start.tile} vt {vt:.2f} DEFERRED: intercept steals '
@@ -809,7 +848,10 @@ class BotDefense:
                             blockInfo.blocked_destinations,
                             lambda d: d in bt.path.tileSet))
                 interceptVt = intOption.econValue / max(intOption.length, 1) if intOption is not None else 0.0
-                conflictingPlanVt = (BotDefense._get_conflicting_plan_option_value_per_turn(bot, interceptPath.tileSet)
+                # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_capture_en_tiles_and_or_all_in_enemy_gen_position:
+                # the deferred fallback must not override a higher-value expansion option that
+                # already beat this intercept in the same-turn knapsack.
+                conflictingPlanVt = (BotDefense._get_conflicting_plan_option_value_per_turn(bot, interceptPath.tileSet, includeExpansionPlan=True)
                                      if interceptPath is not None else 0.0)
                 # Tests/test_CityContestation.py::test_should_retake_lost_city_instead_of_idling:
                 # the deferred-intercept fallback must meet the same vt>1.0 density bar as the
@@ -1638,9 +1680,9 @@ class BotDefense:
         return move
 
     @staticmethod
-    def _get_conflicting_plan_option_value_per_turn(bot: EklipZBot, interceptPathTiles: typing.Set[Tile]) -> float:
+    def _get_conflicting_plan_option_value_per_turn(bot: EklipZBot, interceptPathTiles: typing.Set[Tile], includeExpansionPlan: bool = False) -> float:
         """
-        Best econValue/length among pending city plan options that share tiles with the given
+        Best econValue/length among pending plan options that share tiles with the given
         intercept path -- i.e. plans the intercept would cannibalize by moving that army. These
         are the options that compete with the intercept in the normal option comparison (see
         BotExpansionOps.addlOptions: opt ntCity / enCity / quickKillCity vs opt int). The
@@ -1651,6 +1693,18 @@ class BotDefense:
         for planOption in (bot.city_capture_plan_option, bot.contest_city_plan_option, bot.quick_kill_city_plan_option):
             if planOption is not None and len(planOption.tileSet.intersection(interceptPathTiles)) > 0:
                 bestVt = max(bestVt, planOption.econValue / max(planOption.length, 1))
+
+        # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_capture_en_tiles_and_or_all_in_enemy_gen_position:
+        # only same-turn expansion options are valid competitors; intercept options inside the
+        # expansion plan are excluded because they are the defense option being compared, not
+        # ordinary expansion value that should defer it.
+        if includeExpansionPlan and bot.expansion_plan is not None and bot.expansion_plan.calculated_turn == bot._map.turn:
+            for opt in bot.expansion_plan.all_paths:
+                if (opt is not None
+                        and not isinstance(opt, InterceptionOptionInfo)
+                        and opt.length > 0
+                        and len(opt.tileSet.intersection(interceptPathTiles)) > 0):
+                    bestVt = max(bestVt, opt.econValue / opt.length)
         return bestVt
 
     @staticmethod
@@ -1764,6 +1818,13 @@ class BotDefense:
             for tile, threats in threatsWeCareAbout:
                 if len(threats) == 0:
                     continue
+
+                pinnedBlockers = getattr(bot, 'offense_pinned_blockers', None)
+                if pinnedBlockers and tile in pinnedBlockers:
+                    threats = [t for t in threats if t.path.tail.tile != bot.general]
+                    if len(threats) == 0:
+                        continue
+                    threatsWeCareAboutByTile[tile] = threats
 
                 if not bot._map.is_player_on_team_with(threats[0].threatPlayer, bot.targetPlayer) and bot.targetPlayer != -1 and not bot.territories.is_tile_in_friendly_territory(tile):
                     continue

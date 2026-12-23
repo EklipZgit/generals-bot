@@ -1,6 +1,8 @@
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
+from BotModules.BotCityOps import BotCityOps
 from BotModules.BotGatherOps import BotGatherOps
 from Gather.GatherPrune import prune_mst_to_army_with_values
 from Gather.GatherUtils import build_gather_capture_pure_value_matrix, convert_contiguous_tile_tree_to_gather_capture_plan
@@ -18,6 +20,108 @@ class GatherArmyAccountingTests(TestCase):
         for tile in tiles:
             tile.discovered = True
         return MapBase(0, None, ['friendly', 'enemy'], 152, [list(tiles)], '')
+
+
+    @staticmethod
+    def _build_city_priority_bot(tile_specs, territory_dists, intergeneral_distance=12, tiebreak_penalties=None):
+        """Build the narrow analyzer surface the neutral-city priority matrix consumes."""
+        max_x = max(tile_specs)
+        tiles = []
+        owned_tiles = []
+        for x in range(max_x + 1):
+            if x in tile_specs:
+                army, is_general, is_city, is_swamp = tile_specs[x]
+                tile = Tile(x, 0, tile=0, army=army, isGeneral=is_general, isCity=is_city,
+                            isSwamp=is_swamp, tileIndex=x)
+                owned_tiles.append(tile)
+            else:
+                tile = Tile(x, 0, tile=-1, army=0, tileIndex=x)
+            tiles.append(tile)
+        board = MapBase(0, None, ['friendly', 'enemy'], 152, [tiles], '')
+        for tile in tiles:
+            tile.discovered = True
+        board.reachable_tiles = set(owned_tiles)
+        general = next(tile for tile in owned_tiles if tile.isGeneral)
+
+        enemy_distances = MapMatrix(board, 1000)
+        territory_distances = MapMatrix(board, 1000)
+        for x, dist in territory_dists.items():
+            territory_distances.raw[x] = dist
+        gather_weights = MapMatrix(board, 0.0)
+        for x, penalty in (tiebreak_penalties or {}).items():
+            gather_weights.raw[x] = penalty
+
+        bot = SimpleNamespace(
+            _map=board,
+            general=general,
+            targetPlayer=1,
+            board_analysis=SimpleNamespace(
+                intergeneral_analysis=SimpleNamespace(bMap=enemy_distances),
+                inter_general_distance=intergeneral_distance,
+            ),
+            territories=SimpleNamespace(territoryDistances=[MapMatrix(board, 1000), territory_distances]),
+            city_capture_plan_tiles=set(),
+        )
+        return bot, board, gather_weights
+
+    def _build_neutral_city_value_matrix(self, bot, board, gather_weights):
+        with patch.object(BotGatherOps, 'get_gather_tiebreak_matrix', return_value=gather_weights):
+            priority = BotCityOps.build_neutral_city_capture_gather_priority_matrix(bot)
+        return build_gather_capture_pure_value_matrix(
+            board, 0, None, priority, useTrueValueGathered=True)
+
+    def test_neutral_city_priority_keeps_gatherable_tiles_positive_and_ordered(self):
+        """Forward penalties may prefer backwards fuel but cannot disconnect gatherable tiles."""
+        bot, board, gather_weights = self._build_city_priority_bot(
+            {
+                0: (1, True, False, False),
+                1: (2, False, False, False),
+                2: (3, False, False, False),
+                3: (3, False, False, False),
+                4: (2, False, False, False),
+                5: (1, False, False, False),
+            },
+            {1: 0, 2: 2, 3: 5, 4: 7, 5: 8},
+            tiebreak_penalties={1: -0.2, 2: -0.1, 3: -0.1, 4: -0.2, 5: -0.2},
+        )
+
+        values = self._build_neutral_city_value_matrix(bot, board, gather_weights)
+
+        for x in (1, 2, 3, 4):
+            self.assertGreaterEqual(values.raw[x] + 1e-9, 0.1, f'{x} should stay gatherable')
+        self.assertGreater(values.raw[3], values.raw[2])
+        self.assertLessEqual(values.raw[5], 0.0)
+
+    def test_neutral_city_priority_backwards_threes_outscore_forward_threes(self):
+        """The positional preference still strongly favors backwards 3s over forward 3s."""
+        bot, board, gather_weights = self._build_city_priority_bot(
+            {
+                0: (1, True, False, False),
+                1: (3, False, False, False),
+                4: (3, False, False, False),
+            },
+            {1: 1, 4: 8},
+        )
+
+        values = self._build_neutral_city_value_matrix(bot, board, gather_weights)
+
+        self.assertGreater(values.raw[4], values.raw[1] + 3.0)
+
+    def test_neutral_city_priority_large_backwards_stack_bonus_is_bounded(self):
+        """A backwards 14-stack gets a capped positional bonus, not runaway phantom value."""
+        bot, board, gather_weights = self._build_city_priority_bot(
+            {
+                0: (1, True, False, False),
+                6: (14, False, False, False),
+                8: (29, False, True, False),
+            },
+            {6: 7},
+        )
+
+        values = self._build_neutral_city_value_matrix(bot, board, gather_weights)
+
+        self.assertAlmostEqual(15.0, values.raw[6])
+        self.assertLess(values.raw[6], values.raw[8])
 
     def test_enemy_traversal_deducts_signed_army_cost_on_each_tile(self) -> None:
         """Moving 12 through defenders of 2 and 3 sends 4 to the destination."""

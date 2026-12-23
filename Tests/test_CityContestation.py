@@ -2085,3 +2085,67 @@ class CityContestationTests(TestBase):
             turnMoves[1].source.tile_index == map.At(12, 8).tile_index
             and turnMoves[1].dest.tile_index == map.At(13, 8).tile_index,
             f't421: the stale plan first move must not be resubmitted, got {turnMoves[1]}')
+
+    def test_should_prefer_capturing_enemy_tiles_when_contesting_predicted_city(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_prefer_capturing_enemy_tiles_when_contesting_predicted_city___dXSTI1De9---1--195.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_prefer_capturing_enemy_tiles_when_contesting_predicted_city___dXSTI1De9---1--195.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 195, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=195)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 195
+        simHost.queue_player_moves_str(enemyGeneral.player, '9,18->12,18->12,14  none  11,13->12,13  10,14->12,14->12,13  13,16->14,16  15,16->14,16  16,16->17,16  none  17,12->17,13  19,13->17,13->17,14->14,14->14,15z  14,14->13,14')  # replay moves: EklipZ
+        # simHost.queue_player_moves_str(general.player, '14,16->14,15  7,6->8,6  14,15->14,14->12,14  11,10->11,9  10,10->10,9  11,9->11,8  12,9->12,8  11,8->11,6->14,6->14,5->15,5  7,9->7,10  11,3->10,3  7,5->7,4  16,2->16,4  19,2->18,2->18,3  13,14->14,14  18,3->18,4')  # replay line for Human.exe
+        # proof: 14,16->14,17->14,18->13,18->12,18
+        # simHost.queue_player_moves_str(general.player, '14,16->14,17->14,18->13,18->12,18')  # proof line for Human.exe
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        # In live turn 195, (10,13) had just flipped from fog mountain on t194
+        # to predicted enemy city aC4 without a territory rescan, so
+        # territoryMap[10,13] was still -1 (neutral), which triggers the
+        # depth=7 quick_kill_city search. Reproduce that exact state here.
+        bot.territories.territoryMap[playerMap.At(10, 13)] = -1
+
+        enemyPlayer = enemyGeneral.player
+        turn195Move: list[Move | None] = [None]
+        turn195DestOwnerBeforeMove: list[int | None] = [None]
+        enemyTilesCaptured = [0]
+
+        def track_contest_moves() -> None:
+            if simHost.sim.turn >= 200:
+                return
+            move = simHost.sim.moves[general.player]
+            if move is None:
+                return
+            destTile = map.At(move.dest.x, move.dest.y)
+            if simHost.sim.turn == 195:
+                turn195Move[0] = move
+                turn195DestOwnerBeforeMove[0] = destTile.player
+            if destTile.player == enemyPlayer:
+                enemyTilesCaptured[0] += 1
+
+        simHost.run_between_turns(track_contest_moves)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=5)
+        self.assertNoFriendliesKilled(map, general)
+
+        self.assertIsNotNone(turn195Move[0], 't195: bot must submit a move contesting the predicted city')
+        move195 = turn195Move[0]
+        # t195 must not retreat backwards onto the friendly 1 tile (14,15);
+        # it must capture an enemy tile instead.
+        self.assertFalse(
+            move195.dest.x == 14 and move195.dest.y == 15,
+            f't195: move {move195.source.x},{move195.source.y}->{move195.dest.x},{move195.dest.y} '
+            f'retreats onto friendly 1 tile (14,15) instead of capturing enemy tiles')
+        self.assertEqual(enemyPlayer, turn195DestOwnerBeforeMove[0],
+                         f't195: move {move195.source.x},{move195.source.y}->{move195.dest.x},{move195.dest.y} '
+                         f'must capture an enemy tile (pre-move owner={turn195DestOwnerBeforeMove[0]})')
+        self.assertTrue(
+            winner == general.player or enemyTilesCaptured[0] >= 5,
+            f'expected win or >=5 enemy tiles captured in 5 moves, '
+            f'got winner={winner} enemyTilesCaptured={enemyTilesCaptured[0]}')

@@ -102,6 +102,15 @@ behavior, it is state, not a cache, and must round-trip through txtmap.
   the desired state; do not convert it to expected-failure/skip just to make
   test output green.
 
+## Test baselines and subTest accounting
+
+Baseline counts follow PyCharm's `methods + subtests` model. Use
+`RunUnittestBaseline.py` and its `BASELINE_COUNTS=` output (also available in
+`<name>_summary.txt` and the `SUBTEST_ACCOUNTING:` raw-output footer). Never
+derive passes as `Ran N - (failures + errors) - skipped` from raw unittest
+footers: `Ran N` counts methods only, while failure/error counts include
+individual `self.subTest(...)` iterations.
+
 ## Game economics
 
 Before changing gather/expansion/move-planning/offense/defense/all-in code —
@@ -212,6 +221,10 @@ simHost.set_move_assertions([
 - Bare `Tile` elements chain: each asserts the move's dest and, when the prior
   element resolved to a concrete dest, also that the source is that tile —
   write a hop route as a flat tile list.
+- Anywhere a `Tile` is accepted, an `(x, y)` coordinate pair works too
+  (including bare chaining elements and inside iterable sides) — prefer coord
+  pairs for readability, eg `[((15, 10), (14, 10)), (14, 11), (14, 12)]` for
+  a hop route.
 - `None` inside a tuple side is a wildcard; `None` as an element skips the
   turn and resets the chain.
 - It asserts the move the bot *submitted* (`sim.moves`), so a move later

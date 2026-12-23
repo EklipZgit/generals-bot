@@ -262,8 +262,21 @@ def dest_breadth_first_target(
         isInc = (baseTurn + dist) & 1 == 0 and dist > 0
 
         isTeam = map.is_player_on_team_with(searchingPlayer, current.player)
-        if preferCapture and not isTeam:  # and army > current.army // 3
-            negCaptures -= 1
+        notNegativeTile = noNegs or current not in negativeTiles
+
+        # Tests/test_CityContestation.py::CityContestationTests.test_should_prefer_capturing_enemy_tiles_when_contesting_predicted_city
+        # preferCapture capture-priority tiers: enemy captures and gathering
+        # friendly 3+ tiles share the best tier (higher nextArmy then breaks
+        # ties in favor of the friendly 3+ gather), neutral captures are
+        # second-best, and walking backwards over friendly 1/2 tiles is worst.
+        if preferCapture:  # and army > current.army // 3
+            if not isTeam:
+                if current.player != -1:
+                    negCaptures -= 2
+                else:
+                    negCaptures -= 1
+            elif notNegativeTile and current.army >= 3:
+                negCaptures -= 2
 
         # nextArmy is effectively "you must bring this much army to the tile next to me for this to kill"
         if (current.isCity and current.player != -1) or current.isGeneral:
@@ -275,8 +288,6 @@ def dest_breadth_first_target(
                 goalInc += 1
                 # if isInc:
                 #     nextArmy += int(goalInc * 2)
-
-        notNegativeTile = noNegs or current not in negativeTiles
 
         # we screw up the paths if we let negatives happen, we think a 1 can make it all the way across the map to capture a 1000...?
         if current.army > 0:
@@ -318,6 +329,19 @@ def dest_breadth_first_target(
                 f"Popped current {current.toString()}, army {nextArmy}, goalInc {goalInc}, targetArmy {targetArmy}, processing")
         if newDist <= maxDepth and not foundGoal:
             for nextMove in current.movable:  # new spots to try
+                # Tests/test_Performance.py::PerformanceTests.test_should_pick_turn_150_move_within_budget:
+                # first-pop claiming and the static discard checks below make these entries
+                # unconditionally stale before they are ever processed. Filtering them here is
+                # output-identical and avoids a large amount of duplicate heap work.
+                if visited.raw[nextMove.tile_index] is not None:
+                    continue
+                if skipTiles and nextMove in skipTiles:
+                    continue
+                if nextMove.isMountain or (
+                        noNeutralCities and nextMove.isCostlyNeutral and nextMove not in goalList) or (
+                        not nextMove.discovered and nextMove.isNotPathable
+                ):
+                    continue
                 heapq.heappush(frontier, ((newDist, negCaptures, 0 - nextArmy), nextMove, newDist, nextArmy, goalInc, current))
     if not noLog:
         logbook.info(
@@ -2334,6 +2358,10 @@ def breadth_first_dynamic_max_global_visited(
     """prioObj, distance (incl startDist), curTurns (starting at 0 per search), nextTile, fromTile"""
 
     fromTileLookup: MapMatrixInterface[typing.Tuple[typing.Any, Tile]] = MapMatrix(map, None)
+    fromTileLookupRaw = fromTileLookup.raw
+    heappush = heapq.heappush
+    heappop = heapq.heappop
+    perf_counter = time.perf_counter
 
     if isinstance(startTiles, dict):
         for tile in startTiles.keys():
@@ -2369,7 +2397,7 @@ def breadth_first_dynamic_max_global_visited(
             startVal = (dist, negCityCount, negEnemyTileCount, negArmySum, tile.x, tile.y, goalIncrement)
             heapq.heappush(frontier, (startVal, dist, 0, tile, None))
 
-    start = time.perf_counter()
+    start = perf_counter()
     iter = 0
     foundDist = 1000
     endNode = None
@@ -2383,21 +2411,21 @@ def breadth_first_dynamic_max_global_visited(
     while frontier:
         iter += 1
         if (iter & 128 == 0
-            and time.perf_counter() - start > maxTime
+            and perf_counter() - start > maxTime
                 # and not BYPASS_TIMEOUTS_FOR_DEBUGGING
         ) or iter > maxIterations:
-            logbook.info(f"BFS-DYNAMIC-MAX BREAKING EARLY @ {time.perf_counter() - start:.3f} iter {iter}")
+            logbook.info(f"BFS-DYNAMIC-MAX BREAKING EARLY @ {perf_counter() - start:.3f} iter {iter}")
             break
 
-        (prioVals, dist, curTurns, current, parent) = heapq.heappop(frontier)
+        (prioVals, dist, curTurns, current, parent) = heappop(frontier)
         # if dist not in visited[current.x][current.y] or visited[current.x][current.y][dist][0] > prioVals:
         # if current in globalVisitedSet or (skipTiles != None and current in skipTiles):
 
-        fromVal = fromTileLookup.raw[current.tile_index]
+        fromVal = fromTileLookupRaw[current.tile_index]
         if fromVal:
             continue
 
-        fromTileLookup.raw[current.tile_index] = (prioVals, parent)
+        fromTileLookupRaw[current.tile_index] = (prioVals, parent)
 
         newValue = valueFunc(current, prioVals)
         # if logResultValues:
@@ -2428,7 +2456,14 @@ def breadth_first_dynamic_max_global_visited(
         dist += 1
         curTurns += 1
         for next in current.movable:  # new spots to try
-            if next == parent:
+            # Tiles are canonical map objects, and parent was itself taken from a movable list;
+            # identity preserves exact equality semantics here without invoking Tile.__eq__ per edge.
+            if next is parent:
+                continue
+            # Tests/test_Performance.py::PerformanceTests.test_should_pick_turn_150_move_within_budget:
+            # first-pop claiming makes any later entry for this tile unconditionally stale; do not
+            # pay priorityFunc + heap insertion costs for a tile that is already claimed.
+            if fromTileLookupRaw[next.tile_index] is not None:
                 continue
             if (next.isMountain
                     or (noNeutralCities and next.isCostlyNeutral)
@@ -2446,9 +2481,9 @@ def breadth_first_dynamic_max_global_visited(
                     shouldSkip = skipFunc(next, nextVal)
                     if shouldSkip:
                         continue
-                heapq.heappush(frontier, (nextVal, dist, curTurns, next, current))
+                heappush(frontier, (nextVal, dist, curTurns, next, current))
     if not noLog:
-        logbook.info(f"BFS-DYNAMIC-MAX ITERATIONS {iter}, DURATION: {time.perf_counter() - start:.4f}, DEPTH: {depthEvaluated}")
+        logbook.info(f"BFS-DYNAMIC-MAX ITERATIONS {iter}, DURATION: {perf_counter() - start:.4f}, DEPTH: {depthEvaluated}")
     if foundDist >= 1000:
         return None
 
@@ -2978,6 +3013,11 @@ def breadth_first_dynamic_max_per_tile_per_distance_global_visited(
     # marginal dominance test below. Since first-pop claiming gives every tile exactly one
     # parent, a tile's branch lineage is fixed at claim time.
     branchMaxLookup: MapMatrixInterface[typing.Any] = MapMatrix(map, None)
+    fromTileLookupRaw = fromTileLookup.raw
+    branchMaxLookupRaw = branchMaxLookup.raw
+    heappush = heapq.heappush
+    heappop = heapq.heappop
+    perf_counter = time.perf_counter
 
     maxValuesDict = {}
 
@@ -3023,7 +3063,7 @@ def breadth_first_dynamic_max_per_tile_per_distance_global_visited(
             startVal = (dist, negCityCount, negEnemyTileCount, negArmySum, tile.x, tile.y, goalIncrement)
             heapq.heappush(frontier, (startVal, dist, 0, tile, None, startDict))
 
-    start = time.perf_counter()
+    start = perf_counter()
     iter = 0
     foundDist = 1000
     depthEvaluated = 0
@@ -3039,19 +3079,19 @@ def breadth_first_dynamic_max_per_tile_per_distance_global_visited(
     while frontier:
         iter += 1
         if iter & 63 == 0:
-            elapsed = time.perf_counter() - start
+            elapsed = perf_counter() - start
             if elapsed > maxTime and not BYPASS_TIMEOUTS_FOR_DEBUGGING or iter > maxIterations:
-                logbook.info(f"BFS-DYNAMIC-MAX-PER-TILE-PER-DIST BREAKING EARLY @ {time.perf_counter() - start:.3f} iter {iter}")
+                logbook.info(f"BFS-DYNAMIC-MAX-PER-TILE-PER-DIST BREAKING EARLY @ {perf_counter() - start:.3f} iter {iter}")
                 break
 
-        (prioVals, dist, curTurns, current, parent, maxDict) = heapq.heappop(frontier)
+        (prioVals, dist, curTurns, current, parent, maxDict) = heappop(frontier)
         # diagTile = (
         #         current.x,
         #         current.y
         # ) in {(7, 9), (5, 9)}
 
         # remove if visited set
-        fromVal = fromTileLookup.raw[current.tile_index]
+        fromVal = fromTileLookupRaw[current.tile_index]
         # fromVal = fromTileLookup.get(current.tile_index, None)
         if fromVal is not None:
             oldPrioVals, oldParent = fromVal
@@ -3061,14 +3101,14 @@ def breadth_first_dynamic_max_per_tile_per_distance_global_visited(
         if skipTiles and current in skipTiles:
             continue
 
-        fromTileLookup.raw[current.tile_index] = (prioVals, parent)
+        fromTileLookupRaw[current.tile_index] = (prioVals, parent)
         # fromTileLookup[current.tile_index] = (prioVals, parent)
 
         newValue = valueFunc(current, prioVals)
 
         parentBranchMax = None
         if parent is not None:
-            parentBranchMax = branchMaxLookup.raw[parent.tile_index]
+            parentBranchMax = branchMaxLookupRaw[parent.tile_index]
 
         branchMax = parentBranchMax
         if newValue:
@@ -3102,7 +3142,7 @@ def breadth_first_dynamic_max_per_tile_per_distance_global_visited(
                             f"+Tile {str(current)} from {parentString} at dist {dist} is new max value: {valuePrinter(newValue)}")
                     maxDict[dist] = newValue, prioVals, current
 
-        branchMaxLookup.raw[current.tile_index] = branchMax
+        branchMaxLookupRaw[current.tile_index] = branchMax
 
         if dist > depthEvaluated:
             depthEvaluated = dist
@@ -3112,10 +3152,17 @@ def breadth_first_dynamic_max_per_tile_per_distance_global_visited(
         dist += 1
         curTurns += 1
         for next in current.movable:  # new spots to try
-            if next == parent:
+            # Tiles are canonical map objects, and parent was itself taken from a movable list;
+            # identity preserves exact equality semantics here without invoking Tile.__eq__ per edge.
+            if next is parent:
                 continue
             # if next.tile_index in visited:
             #     continue
+            # Tests/test_Performance.py::PerformanceTests.test_should_pick_turn_150_move_within_budget:
+            # first-pop claiming makes any later entry for this tile unconditionally stale; do not
+            # pay priorityFunc + heap insertion costs for a tile that is already claimed.
+            if fromTileLookupRaw[next.tile_index] is not None:
+                continue
             if (next.isMountain
                     or (noNeutralCities and next.isCostlyNeutral)
                     or (not next.discovered and next.isNotPathable)):
@@ -3137,9 +3184,9 @@ def breadth_first_dynamic_max_per_tile_per_distance_global_visited(
                         continue
 
                 # visited.add(next.tile_index)
-                heapq.heappush(frontier, (nextPrio, dist, curTurns, next, current, maxDict))
+                heappush(frontier, (nextPrio, dist, curTurns, next, current, maxDict))
     if not noLog:
-        logbook.info(f"BFS-DYNAMIC-MAX ITERATIONS {iter}, DURATION: {time.perf_counter() - start:.4f}, DEPTH: {depthEvaluated}")
+        logbook.info(f"BFS-DYNAMIC-MAX ITERATIONS {iter}, DURATION: {perf_counter() - start:.4f}, DEPTH: {depthEvaluated}")
     if foundDist >= 1000:
         return {}
 
@@ -4067,27 +4114,32 @@ def breadth_first_foreach_dist_revisit_callback(
 def build_distance_map_matrix(map: MapBase, startTiles: typing.Iterable[Tile]) -> MapMatrixInterface[int]:
     distanceMap = MapMatrix(map, 1000)
 
+    # Tests/test_Performance.py::PerformanceTests.test_should_pick_turn_150_move_within_budget:
+    # queue tile indexes and read the already-written distance back out of the matrix rather
+    # than allocating a (Tile, dist) tuple for every edge relaxation. Discovery order and the
+    # obstacle-expansion rules are unchanged.
     frontier = deque()
     raw = distanceMap.raw
+    tiles_by_index = map.tiles_by_index
     for startTile in startTiles:
         raw[startTile.tile_index] = 0
-        frontier.append((startTile, 0))
+        frontier.append(startTile.tile_index)
 
-    dist: int
-    current: Tile
     while frontier:
-        (current, dist) = frontier.popleft()
-        newDist = dist + 1
+        current_index = frontier.popleft()
+        current = tiles_by_index[current_index]
+        newDist = raw[current_index] + 1
         for n in current.movable:  # new spots to try
-            if raw[n.tile_index] != 1000:
+            next_index = n.tile_index
+            if raw[next_index] != 1000:
                 continue
 
-            raw[n.tile_index] = newDist
+            raw[next_index] = newDist
 
             if n.isObstacle:
                 continue
 
-            frontier.append((n, newDist))
+            frontier.append(next_index)
 
     return distanceMap
 
@@ -4097,27 +4149,28 @@ def build_distance_map_matrix_with_max_depth(map: MapBase, startTiles: typing.It
 
     frontier = deque()
     raw = distanceMap.raw
+    tiles_by_index = map.tiles_by_index
     for startTile in startTiles:
         raw[startTile.tile_index] = 0
-        frontier.append((startTile, 0))
+        frontier.append(startTile.tile_index)
 
-    dist: int
-    current: Tile
     while frontier:
-        (current, dist) = frontier.popleft()
-        newDist = dist + 1
+        current_index = frontier.popleft()
+        current = tiles_by_index[current_index]
+        newDist = raw[current_index] + 1
         if newDist > maxDepth:
             break
         for n in current.movable:  # new spots to try
-            if raw[n.tile_index] != 1000:
+            next_index = n.tile_index
+            if raw[next_index] != 1000:
                 continue
 
-            raw[n.tile_index] = newDist
+            raw[next_index] = newDist
 
             if n.isObstacle:
                 continue
 
-            frontier.append((n, newDist))
+            frontier.append(next_index)
 
     return distanceMap
 
@@ -4142,27 +4195,28 @@ def build_distance_map_matrix_with_skip(map, startTiles, skipTiles=None, maxDept
 
     frontier = deque()
     raw = distanceMap.raw
+    tiles_by_index = map.tiles_by_index
     for startTile in startTiles:
         raw[startTile.tile_index] = 0
-        frontier.append((startTile, 0))
+        frontier.append(startTile.tile_index)
 
-    dist: int
-    current: Tile
     while frontier:
-        (current, dist) = frontier.popleft()
-        newDist = dist + 1
+        current_index = frontier.popleft()
+        current = tiles_by_index[current_index]
+        newDist = raw[current_index] + 1
         if newDist > maxDepth:
             break
         for n in current.movable:  # new spots to try
-            if raw[n.tile_index] != 1000:
+            next_index = n.tile_index
+            if raw[next_index] != 1000:
                 continue
 
-            raw[n.tile_index] = newDist
+            raw[next_index] = newDist
 
             if n.isObstacle or n in skipTiles:
                 continue
 
-            frontier.append((n, newDist))
+            frontier.append(next_index)
 
     return distanceMap
 

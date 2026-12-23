@@ -1,0 +1,60 @@
+|   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |
+    M               M                   M       M               M   M       C46
+M       C45                     M   M       M       M
+            M   M   M   M               M   b3  b3  b2  b2  M   b3  M   b3  b3
+        M                       M           b3      M   b2  b3  b3  M   b3  C43
+        M   M   M       M       M       b2  b2  b2  b2  b2  b2  b2  b2  bG21b3
+    M   M           b2  b2  b2  b3  b2  b2  b2  b3  b2  b1  b19 M       b2  b2
+                M       M   b2  b5      b2  b1  b1  b1  b1  b2  b3  M   b2  b2
+        M   M   M           b2      C47 b3  b1  M           b2  b3  b3  M   b3
+M       M               M   b2          M   b1  b2  M   b2  b2  b3  C40
+M           M   M   M   b1  b1      M       b1  b1      M   b2  b3  b3  M
+    M                           C47     b2  b1  b3  b3  b2  b2  b2  M       M
+                    M       M       b2  b2  b3  b2  b2  b2  M   b2  a3      C44
+C45             a2  a2  a2  a2  a2  a3  a3  C40 b2  M           M   a1  M
+                        M   M   a2  a3  M   a1  a2  M           M   a5  a3  a3
+        M   a2  a2  M   a2  M   M   a3  a1  a1  a1  b2  b2  a3  a3  a3  M
+    M   a2  a2  a2  a2  a2  a3  a3  a3  a3  M   a0  M   b2  M           M
+    M   a2  a2  a2  a2  a2  a3  a2  a2  a2  a2  a1  a1  a1  a1  a1  a1
+    a2  a2  a2  M   a2  a2  a2  a2  a2  a2  a2  a2  M   a2  M
+        a2  a2  a2  a2  a2  C46 a3  aC11a2  a2  aG9 a2  a2  M   M
+|   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |
+turn=212
+player_index=1
+PATHABLE_CITY_THRESHOLD=10
+mode=1v1
+bot_target_player=0
+aUsername=EklipZ
+aStars=70.0
+aScore=174
+aTiles=76
+aStandingArmy=98
+aCityCount=2
+aGeneral=12,18
+aDead=False
+aLeftGame=False
+aLeftGameTurn=-1
+aAggressionFactor=92.0
+aDelta25Tiles=0
+aDelta25Score=0
+aCityGainedTurn=184
+aCityLostTurn=0
+aLastSeenMoveTurn=154
+aKnowsKingLocation=False
+bUsername=Human.exe
+bStars=68.0
+bScore=218
+bTiles=84
+bStandingArmy=134
+bCityCount=1
+bGeneral=18,4
+bDead=False
+bLeftGame=True
+bLeftGameTurn=421
+bAggressionFactor=0.0
+bDelta25Tiles=0
+bDelta25Score=0
+bCityGainedTurn=0
+bCityLostTurn=0
+bLastSeenMoveTurn=200
+bKnowsKingLocation=False

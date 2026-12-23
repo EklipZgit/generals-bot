@@ -1,4 +1,4 @@
-import copy
+﻿import copy
 import random
 import typing
 from dataclasses import dataclass
@@ -3143,3 +3143,89 @@ class FFATests(TestBase):
         self.begin_capturing_logging()
         simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=1)
         self.assertNoFriendliesKilled(gameMap, general)
+
+    def test_should_take_safe_cities_and_expand_twos_while_turtling(self):
+        """
+        Live FFA turn 355 (replay XprsJrjrc, bot p5 Human.exe): three players remain and
+        FFA3 is in TURTLE after our credited kill, but no enemy tile is visible. The turtle
+        must still use invisible-safe expansion: immediately send 27,6 down the owned corridor
+        into neutral city 22,6, then capture neutral city 22,2, and spend border 2s on neutral
+        land enemies cannot observe (preferring 24,9->23,9 because it reveals hidden observer
+        tile 22,9 beside neutral city 22,8) instead of freezing into an owned-only gather on our general.
+        """
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_take_safe_cities_and_expand_twos_while_turtling___XprsJrjrc---5--355.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_take_safe_cities_and_expand_twos_while_turtling___XprsJrjrc---5--355.truemap.txtmap'
+
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 355, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=355)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 25 turns after turn 355
+        simHost.queue_player_moves_str(self.get_player_index_by_name(map, '123gen'), '5,3->5,5  None  None  5,5->5,7->4,7->4,8->8,8->8,10->11,10  None  11,10->12,10->12,11->13,11->13,10->15,10->15,11')  # replay moves: 123gen
+        simHost.queue_player_moves_str(self.get_player_index_by_name(map, 'asdaskdajskdj'), 'None  5,22->5,23->6,23  None  6,23->4,23->5,23  None  8,24->7,24->7,23->6,23->6,20->5,20->5,21  5,23->5,21  None  5,21->3,21->3,22  18,24->19,24->19,23->20,23')  # replay moves: asdaskdajskdj
+        # simHost.queue_player_moves_str(general.player, '24,8->24,7  25,9->25,7  29,7->28,7->28,6  22,4->23,4  27,0->28,0  23,7->24,7  23,6->24,6->24,7->26,7->26,6  25,3->25,4  23,4->25,4->25,5  23,6->23,5->25,5->25,6->28,6  28,0->28,1')  # replay line for Human.exe
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        # Fixture correctness: every currently visible bot-vision cell must exactly match
+        # ground truth. Fog-guessed cells are excluded because the bot legitimately guesses them.
+        mismatches: list[str] = []
+        visibleChecked = 0
+        for trueTile in map.tiles_by_index:
+            if trueTile is None:
+                continue
+            visionTile = playerMap.tiles_by_index[trueTile.tile_index]
+            if visionTile is None or not visionTile.visible:
+                continue
+            botTile = rawMap.tiles_by_index[trueTile.tile_index]
+            visibleChecked += 1
+            if (trueTile.player != botTile.player or trueTile.army != botTile.army
+                    or trueTile.isCity != botTile.isCity or trueTile.isMountain != botTile.isMountain):
+                mismatches.append(f'{trueTile.x},{trueTile.y}')
+        self.assertEqual([], mismatches,
+                         f'{len(mismatches)} visible-cell mismatches vs truemap: {mismatches[:10]}')
+        self.assertGreater(visibleChecked, 0, 'no bot-visible cells compared; transpose fixture unverified')
+        self.assertEqual([], [(t.x, t.y, t.player) for t in playerMap.tiles_by_index
+                              if t is not None and t.visible and t.player >= 0 and t.player != general.player])
+
+        # proof: correct play finishes both safe cities and the safe 2-expansions by turn 376.
+        # The first attack into 22,2 is deliberate neutral-city damage; the later convoy finishes it.
+        # simHost.make_player_afk(general.player)  # proof-only: script the correct line without bot compute
+        # simHost.queue_player_moves_str(general.player, '27,6->22,6  22,1->22,2  28,7->28,6->28,5->27,5->26,5->25,5->25,4->25,3->25,2->24,2->23,2->22,2  24,9->23,9  29,3->29,4  27,9->28,9  18,5->18,6  19,5->19,4')  # proof
+        simHost.set_move_assertions([
+            ((27, 6), (26, 6)),
+            ((26, 6), (25, 6)),
+            ((25, 6), (24, 6)),
+            ((24, 6), (23, 6)),
+            ((23, 6), (22, 6)),
+            ((22, 1), (22, 2)),
+            ((28, 7), (28, 6)),
+            ((28, 6), (28, 5)),
+            ((28, 5), (27, 5)),
+            ((27, 5), (26, 5)),
+            ((26, 5), (25, 5)),
+            ((25, 5), (25, 4)),
+            # 24,3 is a mountain, so the two equal-length convoy branches are 25,3/25,2/24,2
+            # and 24,4/23,4/23,3. Accept either branch at the fork while still asserting progress every turn.
+            ((25, 4), [(25, 3), (24, 4)]),
+            ([(25, 3), (24, 4)], [(25, 2), (23, 4)]),
+            ([(25, 2), (23, 4)], [(24, 2), (23, 3)]),
+            ([(24, 2), (23, 3)], (23, 2)),
+            ((23, 2), (22, 2)),
+            ((24, 9), (23, 9)),
+            ((29, 3), (29, 4)),
+            ((27, 9), (28, 9)),
+            ((18, 5), (18, 6)),
+            ((19, 5), (19, 4)),
+        ], player=general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=22)
+        self.assertNoFriendliesKilled(map, general)
+        for x, y in [(22, 6), (22, 2), (23, 9), (29, 4), (28, 9), (18, 6), (19, 4)]:
+            self.assertOwned(general.player, map.GetTile(x, y))
+        self.assertEqual(-1, map.GetTile(24, 10).player, 'must prefer revealing 23,9 over blind expansion into 24,10')
+        self.assertEqual(-1, map.GetTile(22, 8).player, '22,8 still has hidden non-obstacle observer tiles and must not be attacked')

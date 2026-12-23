@@ -101,6 +101,7 @@ class WinConditionAnalyzer(object):
         self.recommended_offense_plan_turns: int = 0
         self.recommended_city_defense_plan_turns: int = 0
         self.our_best_attack_plan: GatherCapturePlan | None = None
+        self.our_best_attack_plan_turn: int = -1
         self.all_in_plan: Path | None = None
         self.projected_loss_all_in_active: bool = False
         self.projected_loss_all_in_target: Tile | None = None
@@ -1982,9 +1983,11 @@ class WinConditionAnalyzer(object):
         self.basic_defense_forward_army = defense_plan.gathered_army
         self.basic_defense_forward_tiles = defense_plan.tileSet
 
-    def _get_rough_offense(self, perfTimer: PerformanceTimer):
+    def _get_rough_offense(self, perfTimer: PerformanceTimer) -> None:
+        """Prepare the current turn's rough attack plan for city and all-in evaluation."""
         attackTime = max(10, min(self.map.remainingCycleTurns, self.board_analysis.inter_general_distance + 5))
         self.our_best_attack_plan = None
+        self.our_best_attack_plan_turn = self.map.turn
         if self._verbose_logging_enabled: logbook.info(
             f'WCA_ROUGH_OFFENSE_START target={self.target_player_location} remainingCycleTurns={self.map.remainingCycleTurns} '
             f'interGeneralDistance={self.board_analysis.inter_general_distance} initialAttackTime={attackTime}'

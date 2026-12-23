@@ -21,6 +21,18 @@ from base.client.map import MapBase, Tile, TILE_EMPTY, TILE_OBSTACLE, Score, TIL
 from bot_ek0x45 import EklipZBot
 
 
+_MoveAssertionTile = Tile | tuple[int, int]
+_MoveAssertionSide = _MoveAssertionTile | typing.Iterable[_MoveAssertionTile] | None
+_MoveAssertion = (
+    _MoveAssertionTile
+    | tuple[int, int, bool]
+    | tuple[_MoveAssertionSide, _MoveAssertionSide]
+    | tuple[_MoveAssertionSide, _MoveAssertionSide, bool]
+    | None)
+_ExpectedMoveSide = Tile | typing.Iterable[Tile] | None
+_ExpectedMove = tuple[Tile, bool | None] | tuple[_ExpectedMoveSide, _ExpectedMoveSide, bool | None] | None
+
+
 def generate_player_map(player_index: int, map_raw: MapBase) -> MapBase:
     playerMap = [
             [Tile(x, y, tile=TILE_FOG, army=0, player=-1, tileIndex=y * map_raw.cols + x) for x in range(map_raw.cols)]
@@ -776,8 +788,7 @@ class GameSimulatorHost(object):
 
         self._between_turns_funcs: typing.List[typing.Callable] = []
 
-        self._expected_moves_list: list[
-            Tile | typing.Tuple[Tile | typing.Iterable[Tile] | None, Tile | typing.Iterable[Tile] | None] | None] | None = None
+        self._expected_moves_list: list[_ExpectedMove] | None = None
         self._expected_moves_index: int = 0
         self._expected_moves_player: int = -1
         self._expected_moves_prev_dest: Tile | None = None
@@ -1294,12 +1305,7 @@ class GameSimulatorHost(object):
 
     def set_move_assertions(
             self,
-            move_assertions: list[
-                Tile | typing.Tuple[int, int]
-                | typing.Tuple[
-                    Tile | typing.Tuple[int, int] | typing.Iterable[Tile | typing.Tuple[int, int]] | None,
-                    Tile | typing.Tuple[int, int] | typing.Iterable[Tile | typing.Tuple[int, int]] | None]
-                | None],
+            move_assertions: list[_MoveAssertion],
             player: int = -1) -> None:
         """
         Asserts the move a player submits each sim turn, raising AssertionError on the first turn the bot
@@ -1324,6 +1330,10 @@ class GameSimulatorHost(object):
         the true sim map once up front. Bare coordinate pairs chain exactly like bare tiles, so a hop route
         can be written `[((15, 10), (14, 10)), (14, 11), (14, 12)]`.
 
+        A third item in `(expectedSource, expectedDest, move_half)` or `(x, y, move_half)` also checks
+        the submitted move's `move_half` flag. Use `True` for a half move or `False` for a full move;
+        omitting the flag leaves it unchecked. `(x, y, move_half)` chains like a bare `(x, y)`.
+
         The asserted move is the one the bot submitted for the turn (`sim.moves`), evaluated before the turn
         resolves, so a move that is subsequently cancelled by a mutual attack still counts as having been
         chosen.
@@ -1335,8 +1345,7 @@ class GameSimulatorHost(object):
             player = self.sim.sim_map.player_index
         simMap = self.sim.sim_map
         # UnitTests/test_GameSimulatorMoveAssertions.py::GameSimulatorMoveAssertionsTests.*:
-        # coordinate pairs are normalized to true-map tiles once up front so the per-turn
-        # assertion machinery below only ever deals with Tiles.
+        # Resolve coordinates up front so the per-turn checker only compares tiles and flags.
         self._expected_moves_list = [
             self._normalize_move_assertion_element(element, simMap)
             for element in move_assertions]
@@ -1347,7 +1356,7 @@ class GameSimulatorHost(object):
         self.run_between_turns(self._assert_next_expected_move)
 
     @staticmethod
-    def _is_move_assertion_coord_pair(value: object) -> bool:
+    def _is_move_assertion_coord_pair(value: object) -> typing.TypeIs[tuple[int, int]]:
         """Return whether a move-assertion entry is an (x, y) coordinate pair rather than a (source, dest) spec."""
         return (isinstance(value, tuple)
                 and len(value) == 2
@@ -1356,22 +1365,33 @@ class GameSimulatorHost(object):
 
     @staticmethod
     def _normalize_move_assertion_element(
-            element: object,
-            simMap: MapBase) -> object:
-        """Resolve a bare coordinate pair or a (source, dest) spec's coordinate pairs into sim-map tiles."""
-        if element is None or isinstance(element, Tile):
-            return element
-        if GameSimulatorHost._is_move_assertion_coord_pair(element):
-            return simMap.At(element[0], element[1])
-        expectedSource, expectedDest = element
+            element: _MoveAssertion,
+            simMap: MapBase) -> _ExpectedMove:
+        """Resolve coordinates and preserve the optional move-half expectation."""
+        if element is None:
+            return None
+        if isinstance(element, Tile):
+            return element, None
+        expectedHalf: bool | None = None
+        if len(element) == 3:
+            first, second, expectedHalf = element
+            if not isinstance(expectedHalf, bool):
+                raise TypeError('the third item of a move assertion must be a bool')
+        else:
+            first, second = element
+        if isinstance(first, int) or isinstance(second, int):
+            if isinstance(first, int) and isinstance(second, int):
+                return simMap.At(first, second), expectedHalf
+            raise TypeError('bare move assertion coordinates must both be ints')
         return (
-            GameSimulatorHost._normalize_move_assertion_side(expectedSource, simMap),
-            GameSimulatorHost._normalize_move_assertion_side(expectedDest, simMap))
+            GameSimulatorHost._normalize_move_assertion_side(first, simMap),
+            GameSimulatorHost._normalize_move_assertion_side(second, simMap),
+            expectedHalf)
 
     @staticmethod
     def _normalize_move_assertion_side(
-            side: object,
-            simMap: MapBase) -> object:
+            side: _MoveAssertionSide,
+            simMap: MapBase) -> _ExpectedMoveSide:
         """Resolve coordinate pairs on one side of a (source, dest) spec into sim-map tiles."""
         if side is None or isinstance(side, Tile):
             return side
@@ -1397,24 +1417,31 @@ class GameSimulatorHost(object):
             self._expected_moves_prev_dest = None
             return
         actualMove: Move | None = self.sim.moves[self._expected_moves_player]
-        if isinstance(expected, Tile):
+        if len(expected) == 2:
+            expectedDest, expectedHalf = expected
             expectedSource = self._expected_moves_prev_dest
-            expectedDest: Tile | typing.Iterable[Tile] | None = expected
-            self._expected_moves_prev_dest = expected
         else:
-            expectedSource, expectedDest = expected
-            self._expected_moves_prev_dest = expectedDest if isinstance(expectedDest, Tile) else None
+            expectedSource, expectedDest, expectedHalf = expected
+        self._expected_moves_prev_dest = expectedDest if isinstance(expectedDest, Tile) else None
 
         expectedStr = f'{self._expected_side_str(expectedSource)}->{self._expected_side_str(expectedDest)}'
+        if expectedHalf is not None:
+            expectedStr += f' (move_half={expectedHalf})'
         if actualMove is None:
             raise AssertionError(
                 f'turn {self.sim.turn}: expected player {self._expected_moves_player} move {expectedStr} '
                 f'but no move was made')
+        # UnitTests/test_GameSimulatorMoveAssertions.py::test_half_move_assertions_reject_wrong_move_half
+        # Matching coordinates alone do not satisfy an explicit move_half flag.
         if not self._expected_side_matches(expectedSource, actualMove.source) \
-                or not self._expected_side_matches(expectedDest, actualMove.dest):
+                or not self._expected_side_matches(expectedDest, actualMove.dest) \
+                or (expectedHalf is not None and actualMove.move_half != expectedHalf):
+            actualStr = f'{actualMove.source.x},{actualMove.source.y}->{actualMove.dest.x},{actualMove.dest.y}'
+            if expectedHalf is not None:
+                actualStr += f' (move_half={actualMove.move_half})'
             raise AssertionError(
                 f'turn {self.sim.turn}: expected player {self._expected_moves_player} move {expectedStr} '
-                f'but got {actualMove.source.x},{actualMove.source.y}->{actualMove.dest.x},{actualMove.dest.y}')
+                f'but got {actualStr}')
 
     def _expected_side_matches(
             self,

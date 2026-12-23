@@ -10,6 +10,13 @@ from base.client.tile import Tile
 
 
 @dataclass(slots=True)
+class _InterceptEffect:
+    intercept_turn: int
+    damage_dealt: int
+    is_lethal: bool
+
+
+@dataclass(slots=True)
 class RoundPlanProjection:
     """
     A physically projected end-of-round state for one side. Unlike the
@@ -63,24 +70,39 @@ def _ordered_completable_options(
     return completable
 
 
-# Tests/test_ArmyInterception.py::ArmyInterceptionTests.test_should_intercept_threat_with_bigger_end_of_round_option and
-# UnitTests/test_city_round_projection.py::RoundProjectionTests.test_round_projection_excludes_captures_from_intercepted_enemy_stack -
-# a lethal interception removes the enemy source stack at the collision turn; later captures along that stack's path cannot happen.
+# Tests/test_ArmyInterception.py::ArmyInterceptionTests.test_should_intercept_threat_with_bigger_end_of_round_option,
+# Tests/test_ArmyInterception.py::ArmyInterceptionTests.test_should_always_intercept_at_the_point_adjacent_to_all_good_enemy_moves,
+# UnitTests/test_city_round_projection.py::RoundProjectionTests.test_round_projection_excludes_captures_from_intercepted_enemy_stack, and
+# UnitTests/test_city_round_projection.py::RoundProjectionTests.test_round_projection_applies_non_lethal_intercept_damage_to_enemy_path -
+# a lethal interception removes the enemy source stack at the collision turn; a non-lethal one still damages the moving stack.
 def _get_intercepted_threat_sources(
         potential: ExpansionPotential,
-        remainingCycleTurns: int) -> typing.Dict[Tile, int]:
-    """Return threat-source tiles destroyed by completable interception options, keyed to collision turn."""
-    intercepted: typing.Dict[Tile, int] = {}
+        remainingCycleTurns: int) -> typing.Dict[Tile, _InterceptEffect]:
+    """Return threat-source interception effects keyed by source tile."""
+    intercepted: typing.Dict[Tile, _InterceptEffect] = {}
     for option, completion in _ordered_completable_options(potential, remainingCycleTurns):
         if not isinstance(option, InterceptionOptionInfo):
             continue
         if option.intercept is None or option.intercept.target_tile is None:
             continue
-        if option.intercepting_army_remaining > 0:
+        isLethal = option.intercepting_army_remaining <= 0
+        damageDealt = max(0, option.friendly_army_reaching_intercept)
+        if not isLethal and damageDealt <= 0:
             continue
         interceptTurn = max(1, option.requiredDelay + option.worst_case_intercept_moves)
+        effect = _InterceptEffect(intercept_turn=interceptTurn, damage_dealt=damageDealt, is_lethal=isLethal)
         targetTile = option.intercept.target_tile
-        intercepted[targetTile] = min(intercepted.get(targetTile, interceptTurn), interceptTurn)
+        existing = intercepted.get(targetTile)
+        isBetter = (
+            existing is None
+            or (effect.is_lethal and not existing.is_lethal)
+            or (
+                effect.is_lethal == existing.is_lethal
+                and (
+                    effect.intercept_turn < existing.intercept_turn
+                    or (effect.intercept_turn == existing.intercept_turn and effect.damage_dealt > existing.damage_dealt))))
+        if isBetter:
+            intercepted[targetTile] = effect
     return intercepted
 
 
@@ -90,18 +112,21 @@ def _get_intercepted_threat_sources(
 def _iter_capturable_tiles(
         option: TilePlanInterface,
         sidePlayers: typing.Set[int],
-        interceptedSources: typing.Mapping[Tile, int] | None = None) -> typing.Iterable[Tile]:
+        interceptedSources: typing.Mapping[Tile, _InterceptEffect] | None = None) -> typing.Iterable[Tile]:
     """Yield the physically reachable tiles of an option in path order, truncated at death/interception."""
     startTile = option.start.tile if option.start is not None else None
-    interceptTurn = interceptedSources.get(startTile) if interceptedSources is not None and startTile is not None else None
+    effect = interceptedSources.get(startTile) if interceptedSources is not None and startTile is not None else None
 
     if isinstance(option, Path):
         node = option.start
         step = 0
         army = 1
         while node is not None:
-            if interceptTurn is not None and step >= interceptTurn:
-                break
+            if effect is not None:
+                if effect.is_lethal and step >= effect.intercept_turn:
+                    break
+                if not effect.is_lethal and step == effect.intercept_turn:
+                    army -= effect.damage_dealt
             tile = node.tile
             if tile.player in sidePlayers:
                 army += tile.army
@@ -124,7 +149,7 @@ def _iter_capturable_tiles(
             step += 1
         return
 
-    if interceptTurn is not None:
+    if effect is not None and effect.is_lethal:
         return
     yield from option.tileSet
 
@@ -138,8 +163,8 @@ def _project_side(
         turn: int,
         remainingCycleTurns: int,
         cycleTurns: int,
-        ownInterceptedSources: typing.Mapping[Tile, int] | None = None,
-        enemyInterceptedSources: typing.Mapping[Tile, int] | None = None) -> typing.Tuple[RoundPlanProjection, int]:
+        ownInterceptedSources: typing.Mapping[Tile, _InterceptEffect] | None = None,
+        enemyInterceptedSources: typing.Mapping[Tile, _InterceptEffect] | None = None) -> typing.Tuple[RoundPlanProjection, int]:
     """
     Project one side's end-of-round state. Returns the projection plus this side's
     share of the shared enemy-combat cost (armies on tiles taken from the opposing

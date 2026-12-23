@@ -604,9 +604,7 @@ class BotPathingUtils:
         enTeam = teams[bot.targetPlayer]
 
         if avoidUsingExpandables:
-            for mv in bot.leafMoves:
-                if mv.source.army - 1 <= mv.dest.army:
-                    continue
+            for mv in bot.captureLeafMoves:
                 refs = avoidExpandables.get(mv.source.tile_index, 0)
                 avoidExpandables[mv.source.tile_index] = refs + 1
                 refs = avoidExpandables.get(mv.dest.tile_index, 0)

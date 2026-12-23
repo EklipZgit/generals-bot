@@ -16,6 +16,7 @@ from Algorithms import WatchmanRouteUtils
 from BotModules.BotStateQueries import BotStateQueries
 from BotModules.BotTargeting import BotTargeting
 from BotModules.BotDefense import BotDefense
+from BotModules.BotGeneralSafety import get_reserved_tiles
 
 from BotModules.BotComms import BotComms
 from BotModules.BotGatherOps import BotGatherOps
@@ -274,6 +275,37 @@ class BotCombatOps:
         netEnCityPerTurn = 0.5 * (enCities - ourCitiesInTree)
         return max(0.0, enTileGatherPerTurn + netEnCityPerTurn)
 
+    # UnitTests/test_GatherKillAndTwoCandidateHunt.py::GatherKillAndTwoCandidateHuntTests.test_gather_kill_counts_the_visible_target_garrison -
+    # The gather values exclude the root tile. Price its garrison separately from movable defense.
+    @staticmethod
+    def _estimate_gather_attack_defense(
+            bot: EklipZBot,
+            enPlayer: int,
+            target: Tile,
+            attackTurns: int,
+            timeLimit: float) -> int:
+        """Estimate defense at arrival using the forecast and a reachable visible gather."""
+        tracker = bot.opponent_tracker
+        fogDef = max(0, tracker.get_approximate_fog_army_risk(enPlayer, inTurns=attackTurns))
+        visDefTurns, visDef = bot.win_condition_analyzer.get_dynamic_turns_visible_defense_against(
+            [target], attackTurns, asPlayer=enPlayer, timeLimit=timeLimit)
+        if visDefTurns > 0:
+            remainingFog = max(0, tracker.get_approximate_fog_army_risk(
+                enPlayer, inTurns=max(0, attackTurns - visDefTurns)))
+            fogDef = max(fogDef, visDef + remainingFog)
+
+        if target.visible and target.player == enPlayer:
+            turn = bot._map.turn
+            lastDefTurn = turn + attackTurns - 1
+            garrison = target.army
+            if target.isGeneral or target.isCity:
+                garrison += lastDefTurn // 2 - turn // 2
+            if not target.isDesert:
+                garrison += lastDefTurn // 50 - turn // 50
+            return garrison + fogDef
+
+        return fogDef
+
     # Tests/test_WinConditionAnalyzer.py::WinConditionAnalyzerTests.test_should_launch_max_army_kill_when_enemy_city_capture_leaves_general_weak and
     # UnitTests/test_GatherKillAndTwoCandidateHunt.py::GatherKillAndTwoCandidateHuntTests.test_guaranteed_gather_kill_launches_when_safe -
     # single-stack quick-kill searches cannot represent a whole-board max-army launch. Once the enemy general is narrow enough,
@@ -313,10 +345,8 @@ class BotCombatOps:
                 return None, None, 0.0
             if bot._map.turn < 50 or interGenDistForFilter > 22:
                 return None, None, 0.0
-            ourStanding = bot._map.players[bot.general.player].standingArmy
-            enStanding = bot._map.players[enPlayer].standingArmy
-            if ourStanding < 25 or ourStanding <= enStanding * 1.25:
-                return None, None, 0.0
+            # UnitTests/test_GatherKillAndTwoCandidateHunt.py::GatherKillAndTwoCandidateHuntTests.test_gather_kill_ignores_enemy_army_out_of_reach -
+            # Reachable offense and defense, not the scoreboard, decide whether this gather can kill.
             maxKillTurns = min(22, max(16, interGenDistForFilter + 4))
 
         interGenDist = bot._map.get_distance_between(bot.general, killTarget)
@@ -392,19 +422,7 @@ class BotCombatOps:
                 return None, 'no plan'
             gatherNodes, plan = built
             attackTurns = plan.length + extraSearchTurns
-            fogDefAll = max(0, bot.opponent_tracker.get_approximate_fog_army_risk(enPlayer, cityLimit=None, inTurns=attackTurns))
-            visDefTurns, visDefVal = bot.win_condition_analyzer.get_dynamic_turns_visible_defense_against(
-                [killTarget],
-                attackTurns,
-                asPlayer=enPlayer,
-                timeLimit=0.015)
-            enDef = fogDefAll
-            if visDefTurns > 0:
-                remFogDef = max(0, bot.opponent_tracker.get_approximate_fog_army_risk(
-                    enPlayer,
-                    cityLimit=None,
-                    inTurns=max(0, attackTurns - visDefTurns)))
-                enDef = max(enDef, visDefVal + remFogDef)
+            enDef = BotCombatOps._estimate_gather_attack_defense(bot, enPlayer, killTarget, attackTurns, 0.015)
             requiredOffense = enDef + 2 if isCommitted else enDef + max(6, int(enDef * 0.25))
             if plan.gathered_army < requiredOffense:
                 return None, f'{plan.gathered_army}v<{requiredOffense}d'
@@ -3165,7 +3183,8 @@ class BotCombatOps:
             return value >= neededVal
 
     @staticmethod
-    def determine_should_winning_all_in(bot: EklipZBot):
+    def determine_should_winning_all_in(bot: EklipZBot) -> bool:
+        """Choose temporary winning all-in from the current attack and its estimated defense."""
         # Tests/test_FFA.py::FFATests.test_should_attack_aggressor_without_overgathering_or_abandoning_general
         # and ::test_should_nonstop_all_in_weaker_player_when_three_left: while the FFA endgame
         # policy owns ANY forced mode (ALL_IN/RETALIATE/TURTLE/ECONOMY), the generic winning all-in
@@ -3185,32 +3204,36 @@ class BotCombatOps:
         targetPlayer = bot._map.players[bot.targetPlayer]
         if len(targetPlayer.tiles) == 0:
             return False
-        thisPlayer = bot._map.players[bot.general.player]
+        # UnitTests/test_GatherKillAndTwoCandidateHunt.py::GatherKillAndTwoCandidateHuntTests.test_winning_all_in_uses_attack_and_defense_at_arrival -
+        # On lag-throttled turns, only retain the current mode; do not launch using an old plan.
+        analyzer = bot.win_condition_analyzer
+        if analyzer.our_best_attack_plan_turn != bot._map.turn:
+            return bot.is_all_in_army_advantage and not bot.is_all_in_losing
 
-        ourArmy = thisPlayer.standingArmy
-        oppArmy = targetPlayer.standingArmy
+        attackArmy = 0
+        requiredArmy = 100
+        target = bot.targetPlayerExpectedGeneralLocation
+        plan = analyzer.our_best_attack_plan
+        if (plan is not None and plan.length > 0 and target is not None
+                and analyzer.target_player == bot.targetPlayer and analyzer.target_player_location == target):
+            attackArmy = plan.gathered_army
+            if attackArmy >= requiredArmy:
+                defense = BotCombatOps._estimate_gather_attack_defense(bot, bot.targetPlayer, target, plan.length, 0.005)
+                margin = max(3, (defense + 9) // 10) if bot.is_all_in_army_advantage else max(6, (defense + 3) // 4)
+                requiredArmy = max(100, defense + margin)
+                if attackArmy >= requiredArmy:
+                    bot.viewInfo.add_info_line(f'TEMP ALL IN ON: {attackArmy}a vs {defense}d/{plan.length}t')
+                    return True
 
-        for player in bot._map.players:
-            if player.index == bot.targetPlayer or player.index == bot.general.player:
-                continue
-
-            if bot._map.is_player_on_team_with(bot.targetPlayer, player.index):
-                oppArmy += player.standingArmy
-            elif bot._map.is_player_on_team_with(bot.general.player, player.index):
-                ourArmy += player.standingArmy
-
-        if ourArmy < 100:
-            return False
-
-        factoredArmyThreshold = oppArmy * 2 + bot.shortest_path_to_target_player.length
-
-        if bot.is_all_in_army_advantage:
-            factoredArmyThreshold = oppArmy * 1.4 + bot.shortest_path_to_target_player.length // 2
-
-        if ourArmy > factoredArmyThreshold:
-            bot.viewInfo.add_info_line(f"TEMP ALL IN ON ARMY ADV {ourArmy} vs {oppArmy} thresh({factoredArmyThreshold:.2f})")
-            return True
-
+        if bot.is_all_in_army_advantage and not bot.all_in_city_behind:
+            # Tests/test_AllIn.py::AllInTests.test_should_not_pull_forward_army_back_for_all_in_gather -
+            # Don't drop an incumbent's forward probe just because the rough general kill fails.
+            # This cannot start an all-in and does not preempt the normal defense/probe checks.
+            if (not bot.is_all_in_losing and not get_reserved_tiles(bot)
+                    and BotProbeHunt.can_keep_forward_probe(bot, set(bot.defensive_spanning_tree or ()))):
+                bot.viewInfo.add_info_line('TEMP ALL IN HOLD: forward fog probe')
+                return True
+            bot.viewInfo.add_info_line(f'TEMP ALL IN OFF: {attackArmy}a < {requiredArmy} needed')
         return False
 
     # @staticmethod

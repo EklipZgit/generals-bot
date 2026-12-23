@@ -454,6 +454,57 @@ def _get_probe_move_from(bot: 'EklipZBot', probe: Tile, state: ProbeHuntState, d
     return Move(probe, next_tile)
 
 
+def _current_probe_head(bot: 'EklipZBot', state: ProbeHuntState) -> Tile:
+    """Resolve the committed head using the last executed full move, without advancing state."""
+    executed = bot.get_last_executed_move()
+    if (executed is not None and executed.source.tile_index == state.probe_tile_index
+            and not executed.move_half):
+        return executed.dest
+    return bot._map.tiles_by_index[state.probe_tile_index]
+
+
+# Tests/test_AllIn.py::AllInTests.test_should_not_pull_forward_army_back_for_all_in_gather -
+# A defendable guessed general does not invalidate a short, affordable probe into enemy fog.
+def can_keep_forward_probe(bot: 'EklipZBot', defense_critical_tiles: set[Tile]) -> bool:
+    """Check local probe viability without selecting a move or modifying its commitment."""
+    if not is_enemy_general_unknown(bot) or bot._map.generals[bot.targetPlayer] is not None:
+        return False
+
+    probe: Tile | None = None
+    state = bot.probe_hunt
+    if state is not None and state.target_player == bot.targetPlayer:
+        head = _current_probe_head(bot, state)
+        if _is_eligible_probe_source(bot, head, defense_critical_tiles, minimum_army=2):
+            probe = head
+    if probe is None:
+        probe = find_probe(bot, defense_critical_tiles)
+    if probe is None:
+        return False
+
+    def is_enemy_fog(tile: Tile) -> bool:
+        return not tile.discovered and (
+            tile.player == bot.targetPlayer
+            or bot.territories.get_tile_territory(tile) == bot.targetPlayer)
+
+    max_fog_dist = max(2, probe.army // PROBE_ARMY_PER_FOG_DIST)
+    path = _bfs_path(bot, probe, is_enemy_fog, max_len=max_fog_dist,
+                     passable=lambda tile: tile not in defense_critical_tiles
+                     and _is_combat_passable(bot, tile, probe.army))
+    if path is None or len(path) < 2:
+        return False
+
+    army = probe.army
+    for tile in path[1:]:
+        army -= 1
+        if tile.player == probe.player:
+            army += tile.army
+        elif not bot._map.is_tile_on_team_with(tile, probe.player):
+            army -= tile.army
+        if army <= 1:
+            return False
+    return True
+
+
 def get_probe_move(bot: 'EklipZBot', defense_critical_tiles: typing.Set[Tile]) -> Move | None:
     """The probe move for this turn, or None. While this returns non-None the
     probe IS the move (ECONOMY_README.md probing-army rule): the funnel treats
@@ -481,12 +532,8 @@ def get_probe_move(bot: 'EklipZBot', defense_critical_tiles: typing.Set[Tile]) -
     exhaustedProbe: Tile | None = None
     state = bot.probe_hunt
     if state is not None and state.target_player == bot.targetPlayer:
-        executed = bot.get_last_executed_move()
-        if (executed is not None
-                and executed.source.tile_index == state.probe_tile_index
-                and not executed.move_half):
-            state.probe_tile_index = executed.dest.tile_index
-        probe = bot._map.tiles_by_index[state.probe_tile_index]
+        probe = _current_probe_head(bot, state)
+        state.probe_tile_index = probe.tile_index
         if _is_eligible_probe_source(bot, probe, defense_critical_tiles, minimum_army=2):
             move = _get_probe_move_from(bot, probe, state, defense_critical_tiles)
             if move is not None:

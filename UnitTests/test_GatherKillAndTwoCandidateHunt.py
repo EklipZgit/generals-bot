@@ -55,9 +55,19 @@ class GatherKillAndTwoCandidateHuntTests(TestBase):
             playerMapVision=gameMap,
             botInitOnly=True)
         bot = self.get_debug_render_bot(simHost, gameMap.player_index)
+        # The simulator rebuilds player vision during bot construction.
+        for tile in bot._map.get_all_tiles():
+            tile.discovered = True
+            tile.visible = True
+            if tile.player == -1 and tile.army == 0:
+                tile.army = 1
+        bot._map.update(bypassDeltas=True)
         return bot._map, bot
 
-    def _load_gather_kill_bot(self, extraTokens: dict[tuple[int, int], str] | None = None) -> tuple[MapBase, EklipZBot]:
+    def _load_gather_kill_bot(
+            self,
+            extraTokens: dict[tuple[int, int], str] | None = None,
+            width: int = 8) -> tuple[MapBase, EklipZBot]:
         tokens = {
             (0, 1): 'aG1',
             (1, 1): 'a1',
@@ -66,7 +76,7 @@ class GatherKillAndTwoCandidateHuntTests(TestBase):
         }
         if extraTokens is not None:
             tokens.update(extraTokens)
-        gameMap, bot = self._load_bot(tokens, width=8, height=3)
+        gameMap, bot = self._load_bot(tokens, width=width, height=3)
         gameMap.GetTile(0, 1).army = 80
         gameMap.GetTile(1, 1).army = 2
         gameMap.GetTile(2, 1).army = 2
@@ -141,7 +151,70 @@ class GatherKillAndTwoCandidateHuntTests(TestBase):
         self.assertEqual(1, bot.committed_gather_kill_player)
         self.assertEqual(107, bot.committed_gather_kill_arrival_turn)
         self.assertIsNotNone(bot.gatherNodes)
-        self.assertIn('QK GATHER KILL p1 73v>0d 7t', bot.viewInfo.infoLines)
+        self.assertIn('QK GATHER KILL p1 73v>4d 7t', bot.viewInfo.infoLines)
+
+    def test_gather_kill_ignores_enemy_army_out_of_reach(self) -> None:
+        gameMap, bot = self._load_gather_kill_bot({(27, 1): 'b1'}, width=28)
+        gameMap.GetTile(27, 1).army = 160
+        gameMap.players[1].standingArmy = 159
+        target = gameMap.GetTile(7, 1)
+
+        with patch.object(bot.opponent_tracker, 'get_approximate_fog_army_risk', return_value=0):
+            move, _, chance = BotCombatOps._check_for_guaranteed_gather_kill(
+                bot, 1, target, [target], None, False, 0)
+        self.assertIsNotNone(move)
+        self.assertEqual((move.source, move.dest), (gameMap.GetTile(0, 1), gameMap.GetTile(1, 1)))
+        self.assertEqual(1.0, chance)
+
+    def test_gather_kill_counts_the_visible_target_garrison(self) -> None:
+        gameMap, bot = self._load_gather_kill_bot({(27, 1): 'a1'}, width=28)
+        gameMap.GetTile(27, 1).army = 21
+        gameMap.players[0].standingArmy = 101
+        target = gameMap.GetTile(7, 1)
+        target.army = 75
+        gameMap.players[1].standingArmy = 74
+
+        with patch.object(bot.opponent_tracker, 'get_approximate_fog_army_risk', return_value=0):
+            result = BotCombatOps._check_for_guaranteed_gather_kill(
+                bot, 1, target, [target], None, False, 0)
+        self.assertEqual((None, None, 0.0), result)
+        self.assertIsNone(bot.committed_gather_kill_target)
+
+    def test_gather_kill_respects_tracker_defense_at_arrival(self) -> None:
+        gameMap, bot = self._load_gather_kill_bot()
+        target = gameMap.GetTile(7, 1)
+
+        def forecast(player: int, cityLimit: int | None = None, inTurns: int = 0) -> int:
+            return 80 if player == 1 and inTurns >= 7 else 0
+
+        with patch.object(bot.opponent_tracker, 'get_approximate_fog_army_risk', side_effect=forecast):
+            result = BotCombatOps._check_for_guaranteed_gather_kill(
+                bot, 1, target, [target], None, False, 0)
+        self.assertEqual((None, None, 0.0), result)
+        self.assertIsNone(bot.committed_gather_kill_target)
+
+    def test_winning_all_in_uses_attack_and_defense_at_arrival(self) -> None:
+        gameMap, bot = self._load_gather_kill_bot({(27, 1): 'b1'}, width=28)
+        gameMap.GetTile(0, 1).army = 160
+        gameMap.players[0].standingArmy = 161
+        gameMap.GetTile(27, 1).army = 200
+        gameMap.players[1].standingArmy = 199
+        target = gameMap.GetTile(7, 1)
+        bot.targetPlayer = 1
+        bot.targetPlayerExpectedGeneralLocation = target
+        analyzer = bot.win_condition_analyzer
+        analyzer.target_player = 1
+        analyzer.target_player_location = target
+        analyzer._get_rough_offense(bot.perf_timer)
+
+        with patch.object(bot.opponent_tracker, 'get_approximate_fog_army_risk', return_value=0):
+            self.assertTrue(BotCombatOps.determine_should_winning_all_in(bot))
+        with patch.object(bot.opponent_tracker, 'get_approximate_fog_army_risk', return_value=180):
+            self.assertFalse(BotCombatOps.determine_should_winning_all_in(bot))
+
+        # No stale attack estimate can switch into a mode on lag-throttled turns.
+        gameMap.turn += 1
+        self.assertFalse(BotCombatOps.determine_should_winning_all_in(bot))
 
     def test_gather_kill_prunes_side_leaves_below_defender_marginal_rate(self) -> None:
         # Enemy has 2 cities vs our 1 general (up 1 city => +0.5/t).

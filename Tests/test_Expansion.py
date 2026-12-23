@@ -1,4 +1,4 @@
-﻿import random
+import random
 import time
 import typing
 
@@ -3284,3 +3284,43 @@ bot_target_player=1
         # The 24-army forward stack must spend the launch window capturing through
         # the enemy frontier instead of draining the rebuilding general into a low-value trail.
         self.assertOwnedXY(7, 9, 'the forward stack must zigzag through the contiguous enemy frontier for ten turns before general movement is considered')
+
+    def test_should_split_to_make_proper_use_of_leafmoves(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_split_to_make_proper_use_of_leafmoves___JoxPe1uff---0--89.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_split_to_make_proper_use_of_leafmoves___JoxPe1uff---0--89.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 89, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=89)
+        map.At(general.x, general.y).army += 1
+        rawMap.At(general.x, general.y).army += 1
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 11 turns after turn 89
+        # simHost.queue_player_moves_str(general.player, '5,6->5,7->5,5  12,4->13,4->13,3->14,3->14,0->16,0')  # replay line for Human.exe
+        simHost.queue_player_moves_str(enemyGeneral.player, '5,11->5,8->7,8->7,7  3,14->2,14->2,13->1,13->1,12->0,12')  # replay moves: z@@@@@@c
+        # proof
+        # simHost.queue_player_moves_str(general.player, '5,6->5,7z')
+        # simHost.queue_player_moves_str(general.player, '5,6->5,7z  5,6->5,5  12,4->13,4->13,3->13,2->14,2->14,0->17,0')
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        simHost.set_move_assertions([
+            ((5,6), (5,7), True),
+            ((5,6), (5,5)),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ])
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=11)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertTileDifferentialGreaterThan(0, simHost, 'if you dont waste moves...')
+

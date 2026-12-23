@@ -413,6 +413,51 @@ class RoundProjectionTests(TestBase):
         self.assertEqual(11, outcome.friendly.tile_count, 'the interception capture is the enemy source tile, not the downstream city')
         self.assertEqual(1, outcome.friendly.city_count)
 
+    def test_round_projection_applies_non_lethal_intercept_damage_to_enemy_path(self) -> None:
+        """A 20-damage non-lethal intercept stops a 24-stack before the downstream friendly city."""
+        map, board = self._build_map()
+        pathTiles = [board[0][0], board[0][1], board[0][2], board[0][3], board[0][4]]
+        enemyStart = pathTiles[0]
+        enemyStart.player = 0
+        enemyStart.army = 24
+        for tile in pathTiles[1:]:
+            tile.player = 1
+            tile.army = 1
+        friendlyCity = pathTiles[-1]
+        friendlyCity.isCity = True
+
+        enemyPath = Path()
+        for tile in pathTiles:
+            enemyPath.add_next(tile)
+
+        board[1][0].player = 1
+        board[1][1].player = 1
+        interceptPath = Path()
+        interceptPath.add_next(board[1][0])
+        interceptPath.add_next(board[1][1])
+        interception = InterceptionOptionInfo(
+            interceptPath,
+            0.0,
+            2,
+            0.0,
+            3,
+            1,
+            1,
+            0,
+            0,
+            20)
+        interception.intercept = SimpleNamespace(target_tile=enemyStart)
+
+        friendly = self._team_stats(tiles=10, cities=1, score=50, teamPlayers=[1])
+        enemy = self._team_stats(tiles=5, cities=0, score=50, teamPlayers=[0])
+        friendlyPotential = ExpansionPotential(2, 0, 0, interception, [interception], 0.0, map.turn)
+        enemyPotential = ExpansionPotential(4, 0, 0, enemyPath, [enemyPath], 0.0, map.turn)
+        outcome = project_round_outcome(map, friendly, enemy, friendlyPotential, enemyPotential, 50)
+
+        self.assertLessEqual(outcome.enemy.tile_count, 6, 'at most the first pre-death friendly tile can be captured')
+        self.assertEqual(0, outcome.enemy.city_count)
+        self.assertEqual(1, outcome.friendly.city_count)
+
     def test_enemy_expansion_plan_truncates_negative_army_expected_path(self) -> None:
         """Enemy expansion pricing receives only the positive-army prefix, never the stronger friendly city."""
         width = 4

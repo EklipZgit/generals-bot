@@ -4,7 +4,7 @@ from base.client.map import MapBase
 
 
 class GameSimulatorMoveAssertionsTests(TestBase):
-    """set_move_assertions accepts (x, y) coordinate pairs anywhere it accepts Tiles."""
+    """Per-turn move assertions accept coordinates, chaining, and optional move-half flags."""
 
     def __init__(self, methodName: str = ...) -> None:
         MapBase.DO_NOT_RANDOMIZE = True
@@ -85,3 +85,32 @@ class GameSimulatorMoveAssertionsTests(TestBase):
         with self.assertRaises(AssertionError) as ctx:
             simHost.run_sim(run_real_time=False, turn_time=0.0, turns=3)
         self.assertIn('turn 2', str(ctx.exception))
+
+    def test_half_move_assertions_accept_explicit_and_chained_coordinates(self) -> None:
+        """Both tuple forms can assert move_half; omitting it leaves the flag unconstrained."""
+        gameMap, simHost = self._load_sim_host()
+        player = gameMap.player_index
+        simHost.queue_player_moves_str(player, '1,0->1,1z->1,2z->1,3->1,4z')
+        simHost.set_move_assertions([
+            ((1, 0), (1, 1), True),
+            (1, 2, True),
+            (1, 3, False),
+            (1, 4),
+        ])
+        simHost.run_sim(run_real_time=False, turn_time=0.0, turns=4)
+
+    def test_half_move_assertions_reject_wrong_move_half(self) -> None:
+        """Either flag value fails when the submitted move has the other value."""
+        for suffix, assertion, expectedHalf in (
+                ('', ((1, 0), (1, 1), True), True),
+                ('z', (1, 1, False), False),
+        ):
+            with self.subTest(expectedHalf=expectedHalf):
+                gameMap, simHost = self._load_sim_host()
+                player = gameMap.player_index
+                simHost.queue_player_moves_str(player, f'1,0->1,1{suffix}')
+                simHost.set_move_assertions([assertion])
+                with self.assertRaisesRegex(
+                        AssertionError,
+                        rf'turn 1: .*\(move_half={expectedHalf}\) but got 1,0->1,1 \(move_half={not expectedHalf}\)'):
+                    simHost.run_sim(run_real_time=False, turn_time=0.0, turns=1)

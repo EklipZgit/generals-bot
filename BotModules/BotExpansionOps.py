@@ -15,8 +15,15 @@ import logbook
 
 from ArmyAnalyzer import ArmyAnalyzer
 from BehaviorAlgorithms.FlowExpansion import ArmyFlowExpanderV2, get_tile_army_mapmatrix
-from BehaviorAlgorithms.ExpansionPlanPersistence import advance_and_revalue_options, extract_persisted_option, PersistedExpansionPlanOption, ReinjectedPlanOption
-from BehaviorAlgorithms.FlowExpansionCaptureOptimizer import calculate_schedule_terminal_unused_army
+from BehaviorAlgorithms.ExpansionPlanPersistence import (
+    advance_and_revalue_options,
+    extract_persisted_option,
+    is_leaf_split_schedule,
+    LeafSplitPlan,
+    PersistedExpansionPlanOption,
+    ReinjectedPlanOption,
+)
+from BehaviorAlgorithms.FlowExpansionCaptureOptimizer import calculate_schedule_terminal_unused_army, project_flow_expansion_moves_strict
 from BotModules.BotDefenseQueries import BotDefenseQueries
 from BotModules.BotStateQueries import BotStateQueries
 from BotModules.BotTimings import BotTimings
@@ -990,6 +997,70 @@ class BotExpansionOps:
         return defensivePath
 
     @staticmethod
+    def _build_flow_leaf_capture_options(
+            map: MapBase,
+            captureLeafMoves: typing.Iterable[Move],
+            turns: int,
+            negativeTiles: typing.AbstractSet[Tile],
+            offensiveMicroSources: typing.AbstractSet[Tile],
+            bonusMatrix: MapMatrixInterface[float],
+            armyMatrix: MapMatrixInterface[int],
+            allowHalf: bool,
+    ) -> list[Path]:
+        """Build one-hop leaf bids and affordable ordered splits for the Flow knapsack."""
+        plans: list[Path] = []
+        leavesBySource: dict[Tile, dict[Tile, Path]] = {}
+        armyRaw = armyMatrix.raw
+        bonusRaw = bonusMatrix.raw
+        canSplit = allowHalf and turns >= 2
+
+        def army_at(tile: Tile) -> int:
+            """Read the same defender belief the Flow graph uses."""
+            return armyRaw[tile.tile_index]
+
+        for leafMove in captureLeafMoves:
+            source, dest = leafMove.source, leafMove.dest
+            if (source in negativeTiles or dest in negativeTiles
+                    or source in offensiveMicroSources or dest in offensiveMicroSources
+                    or dest not in source.movable):
+                continue
+            sourceArmy = armyRaw[source.tile_index]
+            defender = armyRaw[dest.tile_index]
+            fullSend = sourceArmy - 1
+            if fullSend <= defender:
+                continue
+            halfSend = Tile.get_move_half_amount(sourceArmy)
+            moveHalf = allowHalf and leafMove.move_half and halfSend > defender
+            leafPath = Path((halfSend if moveHalf else fullSend) - defender)
+            leafPath.add_next(source)
+            leafPath.add_next(dest, move_half=moveHalf)
+            leafPath.econValue = (ITERATIVE_EXPANSION_EN_CAP_VAL if dest.player != -1 else 1.0) + bonusRaw[dest.tile_index]
+            plans.append(leafPath)
+            if canSplit and not dest.isGeneral:
+                leavesBySource.setdefault(source, {})[dest] = leafPath
+
+        # Tests/test_Expansion.py::ExpansionTests.test_should_split_to_make_proper_use_of_leafmoves:
+        # group once by source. Four distinct grid neighbors bound each local
+        # sort and each of the six pairs, so this stays O(N) in leaf moves.
+        for source, leaves in leavesBySource.items():
+            if len(leaves) < 2:
+                continue
+            destinations = sorted(leaves, key=lambda tile: (-leaves[tile].econValue, tile.tile_index))
+            for i, first in enumerate(destinations):
+                for second in destinations[i + 1:]:
+                    for head, followup in ((first, second), (second, first)):
+                        if not leaves[head].start.move_half:
+                            continue
+                        splitPath = LeafSplitPlan([Move(source, head, True), Move(source, followup)])
+                        if project_flow_expansion_moves_strict(
+                                splitPath.get_move_list(), map.player_index, map, army_at, turns, set()) is None:
+                            continue
+                        splitPath.econValue = leaves[head].econValue + leaves[followup].econValue
+                        plans.append(splitPath)
+                        break
+        return plans
+
+    @staticmethod
     def build_expansion_plan(
             bot: EklipZBot,
             timeLimit: float,
@@ -1369,22 +1440,22 @@ class BotExpansionOps:
                                 # consume the reserve through the fallback.
                                 if not reinjected.tileSet.isdisjoint(expansionNegatives):
                                     continue
+                                if is_leaf_split_schedule(reinjected):
+                                    splitMoves = reinjected.flow_paths[0]
+                                    if (not bot.expansion_allow_leaf_moves or BotStateQueries.is_all_in(bot)
+                                            or any(bot._map.is_tile_friendly(move.dest) or move.dest.isGeneral for move in splitMoves)
+                                            or project_flow_expansion_moves_strict(
+                                                list(splitMoves), bot.player.index, bot._map,
+                                                lambda tile: armyOverrideMatrix.raw[tile.tile_index],
+                                                remainingCycleTurns, set()) is None):
+                                        continue
                                 additionalOptionsToInclude.append(reinjected)
                                 bot.info(f'opt persisted {reinjected.econValue / max(reinjected.length, 1):.2f} ({reinjected.econValue:.1f}e/{reinjected.length}t) {reinjected}')
                         if bot.expansion_allow_leaf_moves:
-                            for leafMove in bot.captureLeafMoves:
-                                if leafMove.source.army - 1 <= leafMove.dest.army:
-                                    continue
-                                # One-hop leaf candidates are plain FE externals; skip any
-                                # that would move an offensive-micro source stack.
-                                if leafMove.source in omSources or leafMove.dest in omSources:
-                                    continue
-                                leafPath = Path(leafMove.source.army - leafMove.dest.army - 1)
-                                leafPath.add_next(leafMove.source)
-                                leafPath.add_next(leafMove.dest)
-                                leafPath.econValue = ITERATIVE_EXPANSION_EN_CAP_VAL if leafMove.dest.player != -1 else 1.0
-                                leafPath.econValue += bonusCapturePointMatrix.raw[leafMove.dest.tile_index]
-                                additionalOptionsToInclude.append(leafPath)
+                            additionalOptionsToInclude.extend(BotExpansionOps._build_flow_leaf_capture_options(
+                                bot._map, bot.captureLeafMoves, remainingCycleTurns, expansionNegatives,
+                                omSources, bonusCapturePointMatrix, armyOverrideMatrix,
+                                allowHalf=not BotStateQueries.is_all_in(bot)))
                         enemyAttackPathTiles = None
                         if bot.enemy_attack_path is not None:
                             enemyAttackPathTiles = bot.enemy_attack_path.tileSet
@@ -1452,17 +1523,21 @@ class BotExpansionOps:
 
                         addlOptions = list(optCollection.expansion_options)
                         # Persist this turn's selection for next turn's re-injection (see above).
-                        # Only solver-materialized flow plans (GatherCapturePlan) and re-injected
-                        # persisted continuations count; externals (intercepts, city plans, leaf
-                        # paths, edge-cap combos) pass through or are re-derived fresh every turn
-                        # and are deliberately excluded. Identity comparison works because
-                        # materialization returns external input objects unchanged.
-                        inputExternalIds = {id(o) for o in additionalOptionsToInclude if not isinstance(o, ReinjectedPlanOption)}
+                        # Only materialized fresh Flow plans (GatherCapturePlan), re-injected
+                        # continuations, and ordered leaf splits count; other externals
+                        # (intercepts, city plans, ordinary leaf paths, edge-cap combos) pass
+                        # through or are re-derived fresh every turn and are deliberately excluded.
+                        # Identity comparison works because materialization returns external input
+                        # objects unchanged.
+                        inputExternalIds = {
+                            id(o) for o in additionalOptionsToInclude
+                            if not isinstance(o, (ReinjectedPlanOption, LeafSplitPlan))
+                        }
                         newPersisted: typing.List[PersistedExpansionPlanOption] = []
                         for opt in optCollection.expansion_options:
                             if id(opt) in inputExternalIds:
                                 continue
-                            if not isinstance(opt, (GatherCapturePlan, ReinjectedPlanOption)):
+                            if not isinstance(opt, (GatherCapturePlan, ReinjectedPlanOption, LeafSplitPlan)):
                                 continue
                             extracted = extract_persisted_option(opt, bot._map.turn)
                             if extracted is not None:
@@ -2889,7 +2964,9 @@ class BotExpansionOps:
         maxUnusedArmy = bot.player.standingArmy / 60 + 1
         if unusedArmy is None or unusedArmy > maxUnusedArmy:
             return None
-        return OpportunisticExpansionCandidate(option, move, True)
+        # A split leaf schedule continues by re-bidding its validated remainder,
+        # not by giving this expansion option a curPath priority override.
+        return OpportunisticExpansionCandidate(option, move, not is_leaf_split_schedule(option))
 
     @staticmethod
     def commit_opportunistic_expansion_plan(

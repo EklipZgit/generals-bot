@@ -841,7 +841,7 @@ class BotCityOps:
                 return True
 
         if bot.defend_economy:
-            logbook.info("No proactive cities because defending economy :)")
+            bot.info("No proactive cities because defending economy :)")
             return False
 
         cityLeadWeight = 0
@@ -853,7 +853,7 @@ class BotCityOps:
 
         knowsWhereEnemyGenIs = bot.targetPlayer != -1 and bot._map.generals[bot.targetPlayer] is not None
         if knowsWhereEnemyGenIs and dist < 18:
-            logbook.info("Not proactively taking neutral cities because we know enemy general location and map distance isn't incredibly short")
+            bot.info("Not proactively taking neutral cities because we know enemy general location and map distance isn't incredibly short")
             return False
 
         player = bot._map.players[bot.general.player]
@@ -867,9 +867,9 @@ class BotCityOps:
                                     or (player.standingArmy > 60 + cityLeadWeight and (bot.target_player_gather_path is None or dist > 18))
                                     or (player.standingArmy > 70 + cityLeadWeight and (bot.target_player_gather_path is None or dist > 16))
                                     or (player.standingArmy > 85 + cityLeadWeight))):
-            logbook.info(f"Proactively taking cities! dist {dist}, safe {safeOnStandingArmy}, player.standingArmy {player.standingArmy}, cityLeadWeight {cityLeadWeight}")
+            bot.info(f"Proactively taking cities! dist {dist}, safe {safeOnStandingArmy}, player.standingArmy {player.standingArmy}, cityLeadWeight {cityLeadWeight}")
             return True
-        logbook.info(f"No proactive cities :(     dist {dist}, safe {safeOnStandingArmy}, player.standingArmy {player.standingArmy}, cityLeadWeight {cityLeadWeight}")
+        bot.info(f"No proactive cities :(     dist {dist}, safe {safeOnStandingArmy}, player.standingArmy {player.standingArmy}, cityLeadWeight {cityLeadWeight}")
         return False
 
     @staticmethod

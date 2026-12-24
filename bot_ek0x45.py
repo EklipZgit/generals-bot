@@ -146,8 +146,6 @@ class EklipZBot(object):
         self.force_city_take = False
         self._gen_distances: MapMatrixInterface[int] = None
         self._ally_distances: MapMatrixInterface[int] = None
-        self.defend_economy = False
-        self.was_defending_economy = False
         self._spawn_cramped: bool = False
         self.general_safe_func_set = {}
         self.clear_moves_func: typing.Union[None, typing.Callable] = None
@@ -427,6 +425,11 @@ class EklipZBot(object):
         self.last_recalculate_player_paths_turn: int = -1
         """Runtime-only same-turn dedupe for the expensive target/gather path rebuild."""
 
+        self.defend_economy = False
+        """If true, we have an economic lead to defend so play safe and defensive (but this doesn't mean gather nonstop)"""
+        self.was_defending_economy = False
+        """Last turns defend_economy value"""
+
         self.defensive_spanning_tree: typing.Set[Tile] = set()
         """Main defensive spanning tree using cities_in_play (cities not further from enemy than our gen is)."""
         self.last_central_defense_signature: tuple[int | None, tuple[tuple[int, int], ...]] | None = None
@@ -627,15 +630,14 @@ class EklipZBot(object):
         self.info_render_defense_spanning_tree: bool = True
         self.info_render_friendly_city_spanning_tree: bool = False
         self.info_render_flow_expand: bool = True
-        self.info_render_enemy_vision_data: bool = True
-        self.info_render_flow_analysis: bool = False
+        self.info_render_enemy_vision_data: bool = False
+        # TODO TODO
+        self.info_render_flow_analysis: bool = True
         """Render FlowAnalyzer min/max gather values on tiles: topRight=moves, midRight=army, bottomRight=capPoints, bottomMidLeft=depth."""
 
-    # STEP2: Stay in EklipZBotV2.py. Tiny object-display helper with no domain logic; keep on the outer bot shell unchanged.
     def __repr__(self):
         return str(self)
 
-    # STEP2: Stay in EklipZBotV2.py. Tiny object-display helper with no domain logic; keep on the outer bot shell unchanged.
     def __str__(self):
         return f'[eklipz_bot {str(self._map)}]'
 
@@ -1205,7 +1207,6 @@ class EklipZBot(object):
                     fog_risk, fog_army_comp, city_comp, expected_city_spanning_offset = self.opponent_tracker.get_immediate_fog_risk(self.targetPlayer, city_spanning_tree_tile_count)
                     self.viewInfo.add_stats_line(f'FogRisk {fog_risk} ({fog_army_comp}a/{city_comp}c -{expected_city_spanning_offset}c)')
 
-
                 with self.perf_timer.begin_move_event('Calc basic general defense'):
                     # Calculate basic defense against general and forward spanning tree
                     self.win_condition_analyzer.calculate_basic_defense_against_general(
@@ -1345,10 +1346,6 @@ class EklipZBot(object):
                 BotTimings.set_all_in_cycle_to_hit_with_current_timings(self, cycle)
                 self.viewInfo.add_info_line(f"GOING ARMY ADV TEMP ALL IN CYCLE {cycle}, PRESERVING CURPATH")
                 # self.timings = BotTimings.get_timings(self)
-                if self.targetPlayerObj.general is not None and not self.targetPlayerObj.general.visible:
-                    self.targetPlayerObj.general.army = 3
-                    BotEventHandlers.clear_fog_armies_around(self, self.targetPlayerObj.general)
-
                 if not is_lag_move:
                     with self.perf_timer.begin_move_event('all in change recalculate_player_paths'):
                         self.recalculate_player_paths(force=True)
@@ -2764,7 +2761,7 @@ class EklipZBot(object):
             if move is not None:
                 return move
 
-            moves = BotExpansionOps.prioritize_expansion_leaves(self, self.leafMoves)
+            moves = BotExpansionOps.prioritize_expansion_leaves(self, self.captureLeafMoves)
             if len(moves) > 0:
                 move = moves[0]
                 self.info(f"quickExpand leafMove {move}")
@@ -2776,7 +2773,7 @@ class EklipZBot(object):
             return expMove
 
         with self.perf_timer.begin_move_event(f'MAIN GATHER OUTER, negs {[str(t) for t in offenseNegativeTileSet]}'):
-            gathMove = BotGatherOps.try_find_gather_move(self, threat, offenseNegativeTileSet, self.leafMoves, needToKillTiles)
+            gathMove = BotGatherOps.try_find_gather_move(self, threat, offenseNegativeTileSet, self.captureLeafMoves, needToKillTiles)
 
         if gathMove is not None:
             # already logged / perf countered internally
@@ -2895,7 +2892,7 @@ class EklipZBot(object):
 
         if not BotStateQueries.is_all_in(self):
             with self.perf_timer.begin_move_event(f'No move found leafMove'):
-                leafMove = BotExpansionOps.find_leaf_move(self, self.leafMoves)
+                leafMove = BotExpansionOps.find_leaf_move(self, self.captureLeafMoves)
             if leafMove is not None:
                 self.info(f"No move found leafMove? {str(leafMove)}")
                 return leafMove
@@ -3077,8 +3074,10 @@ class EklipZBot(object):
                             continue
                         mv = Move(tile, nextTile)
                         self.leafMoves.append(mv)
-                        if tile.army - 1 > nextTile.army and tile.army > 1:
+                        if tile.army > 1 and tile.army - 1 > nextTile.army:
                             self.captureLeafMoves.append(mv)
+                            if tile.army > 2 and tile.army // 2 > nextTile.army:
+                                mv.move_half = True
                 if tile.army > largePlayerTileThreshold:
                     self.largePlayerTiles.append(tile)
 
@@ -3086,7 +3085,10 @@ class EklipZBot(object):
                 if tile.player == self.targetPlayer:
                     for nextTile in tile.movable:
                         if not self._map.is_tile_on_team_with(nextTile, self.targetPlayer) and not nextTile.isObstacle and tile.army - 1 > nextTile.army and tile.army > 1:
-                            self.targetPlayerLeafMoves.append(Move(tile, nextTile))
+                            mv = Move(tile, nextTile)
+                            if tile.army > 2 and tile.army // 2 > nextTile.army:
+                                mv.move_half = True
+                            self.targetPlayerLeafMoves.append(mv)
                 if tile.isCity and self._map.is_tile_enemy(tile):
                     # Tests/test_FFA.py FFA pacifism tests: unattackable enemies' cities are not
                     # valid capture targets for city kill/contest plans either.

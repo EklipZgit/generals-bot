@@ -3309,7 +3309,7 @@ bot_target_player=1
         self.begin_capturing_logging()
         simHost.set_move_assertions([
             ((5,6), (5,7), True),
-            ((5,6), (5,5)),
+            ((5,6), (5,5), False),
             None,
             None,
             None,

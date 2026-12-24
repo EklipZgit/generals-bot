@@ -3001,17 +3001,19 @@ AttributeError: 'Map' object has no attribute 'grid'
         skipOwnMove = self.player_index in self.traded_players_this_turn
         if self.last_player_index_submitted_move is not None and not skipOwnMove:
             # check for dropped moves and apply the tile diffs from the players move ahead of time to more easily recognize other players moves.
-            self.players[self.player_index].last_move = self._apply_last_player_move(self.last_player_index_submitted_move)
-            if self.last_player_index_submitted_move is not None:
-                src, dest, move_half = self.last_player_index_submitted_move
-
-                # already logged
+            lastExecutedMove = self._apply_last_player_move(self.last_player_index_submitted_move)
+            if lastExecutedMove is not None:
+                src, dest, _ = lastExecutedMove
                 self.set_tile_moved(
                     dest,
                     src,
                     fullFromDiffCovered=not src.delta.armyMovedHere,
                     fullToDiffCovered=not dest.delta.armyMovedHere,
                     byPlayer=self.player_index)
+                # UnitTests/test_FlowLeafSplitOptions.py::FlowLeafSplitOptionsTests.test_ordered_leaf_split_round_trips_and_advances_only_the_executed_head:
+                # set_tile_moved updates deltas but infers full sends for visible sources.
+                # Keep the exact flag validated against our submitted move instead.
+                self.players[self.player_index].last_move = lastExecutedMove
 
         skipCapturedPlayers: typing.List[int] = []
         for p in self.players:

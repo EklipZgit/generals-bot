@@ -227,6 +227,8 @@ class BotExplorationOps:
 
     @staticmethod
     def find_flank_defense_move(bot: EklipZBot, defenseCriticalTileSet: typing.Set[Tile], highPriority: bool = False) -> Move | None:
+        if BotTargeting.is_ffa_situation(bot):
+            return None
         # this is not called often enough for this to matter and the circular reference here is hell
         from BotModules.BotDefense import BotDefense
         pathToCheck = bot.sketchiest_potential_inbound_flank_path
@@ -250,13 +252,26 @@ class BotExplorationOps:
         coreNegs.update(bot.win_condition_analyzer.contestable_cities)
 
         if highPriority and pathToCheck:
-            winningMassivelyOnArmy = bot.opponent_tracker.winning_on_army(byRatio=1.4) and bot.opponent_tracker.winning_on_economy(byRatio=1.15)
-            winningMassivelyOnEcon = bot.opponent_tracker.winning_on_army(byRatio=1.1) and bot.opponent_tracker.winning_on_economy(byRatio=1.4)
-            winningInTheMiddle = bot.opponent_tracker.winning_on_army(byRatio=1.25) and bot.opponent_tracker.winning_on_economy(byRatio=1.05, offset=-25)
+            winningMassivelyOnArmy = bot.opponent_tracker.winning_on_army(byRatio=1.4) and bot.opponent_tracker.winning_on_economy(byRatio=1.15, offset=-15)
+            winningMassivelyOnEcon = bot.opponent_tracker.winning_on_army(byRatio=1.1) and bot.opponent_tracker.winning_on_economy(byRatio=1.4, offset=-15)
+            winningInTheMiddle = bot.opponent_tracker.winning_on_army(byRatio=1.25) and bot.opponent_tracker.winning_on_economy(byRatio=1.1, offset=-25)
             winningByEnoughToBeSuperCareful = winningMassivelyOnArmy or winningMassivelyOnEcon or winningInTheMiddle
 
-            flankIsCloserThanThreeFifths = bot.distance_from_general(pathToCheck.tail.tile) < 3 * bot.shortest_path_to_target_player.length // 5
-            if winningByEnoughToBeSuperCareful and flankIsCloserThanThreeFifths:
+            flankDist = bot.distance_from_general(pathToCheck.tail.tile)
+            # if only one en gen position, just worry about anything NEARLY closer to our gen than halfway point. Get more aggressive the less confident we are in en gen position.
+            thresh = (6 * bot.shortest_path_to_target_player.length) // 11
+            thresh = (3 * bot.shortest_path_to_target_player.length) // 5
+            numEnGenPos = len(bot.alt_en_gen_positions[bot.targetPlayer])
+            if numEnGenPos > 4:
+                thresh = (3 * bot.shortest_path_to_target_player.length) // 5
+            elif numEnGenPos > 2:
+                thresh = (4 * bot.shortest_path_to_target_player.length) // 7
+            elif numEnGenPos > 1:
+                thresh = (5 * bot.shortest_path_to_target_player.length) // 9
+
+
+            flankIsCloserThanSafe = flankDist < thresh
+            if winningByEnoughToBeSuperCareful and flankIsCloserThanSafe:
                 if bot.likely_kill_push:
                     bot.info(f'bypassing superCareful flank gath because we think a kill push is incoming')
                     return None
@@ -288,6 +303,7 @@ class BotExplorationOps:
                     #         forcedHalf = True
                     #     bot.info(f'superCareful flank gath for {turns}t: {move} ({valGathered} in {turnsUsed}t). Half {forcedHalf}')
                     if move:
+                        bot.info(f'superCareful hiPri: {move} - winnOnArmy {str(winningMassivelyOnArmy)[0]} or winnOnEcon {str(winningMassivelyOnEcon)[0]} or winnMiddle {str(winningInTheMiddle)[0]}')
                         return move
 
                 # leafMove = BotExplorationOps._get_vision_expanding_available_move(bot, coreNegs, pathToCheck)

@@ -4238,3 +4238,30 @@ whoever has less extra troops will always get ahead
                     self.assertTrue(
                         pushedNorth,
                         f'{enPathName}: bot never counter-pushed the blocking stack north after the capture line revealed itself')
+
+    def test_should_not_be_flank_gathing_or_defense_moving_end_of_round_when_no_danger(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_be_flank_gathing_or_defense_moving_end_of_round_when_no_danger___btiT01nNu---0--1346.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_be_flank_gathing_or_defense_moving_end_of_round_when_no_danger___btiT01nNu---0--1346.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 1346, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=1346)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 4 turns after turn 1346
+        # simHost.queue_player_moves_str(general.player, '1,14->2,14  5,10->5,9  13,9->13,8  16,11->17,11')  # replay line for Human.exe
+        simHost.queue_player_moves_str(enemyGeneral.player, '4,8->4,7  17,13->17,11')  # replay moves: zzd_bot EK
+
+        #proof
+        # simHost.queue_player_moves_str(general.player, '1,14->2,14  3,3->3,5->4,5')  # proper line = reveal flank with en cap move and then cap tiles
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=4)
+        self.assertNoFriendliesKilled(map, general)
+
+        self.assertTileDifferentialGreaterThan(16, simHost, 'should cap rest of round fam')
+
+

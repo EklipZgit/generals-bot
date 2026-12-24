@@ -81,7 +81,7 @@ class BotGatherOps:
         if (
                 BM.BotDefense.BotDefense.get_approximate_fog_risk_deficit(bot) < 10
                 and not bot._map.remainingPlayers > 2
-                and not bot.opponent_tracker.winning_on_economy(byRatio=1.1, cityValue=0)
+                # and not bot.opponent_tracker.winning_on_economy(byRatio=1.1, cityValue=0)
         ):
             logbook.info("Forced enemyGather to true due to NOT winning_on_economy(by tiles only) and winning_on_army")
             enemyGather = True

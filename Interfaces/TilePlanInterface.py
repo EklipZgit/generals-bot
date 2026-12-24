@@ -109,14 +109,14 @@ class TilePlanInterface(ABC):
     def flow_paths(self) -> tuple[tuple[Move, ...], ...]:
         """Segmented executable schedule in submission order, if known.
 
-        Each inner tuple is one contiguous run of the plan's ordered moves
-        (a gather chain, a capture segment, or a split/continuation leg).
-        Flattening every tuple must reproduce get_move_list() exactly.  Plans
-        without explicit segmentation return () so callers fall back to
+        Each inner tuple is one ordered execution segment (a contiguous gather
+        or capture run, or dependent leaf-split departures). Only its head is
+        independently executable. Flattening the tuples reproduces get_move_list().
+        Plans without explicit segmentation return () so callers fall back to
         treating the whole move list as a single run; only flow-expansion
         routed plans (FlowExpansionCapturePlan, ReinjectedPlanOption carrying
-        segment_starts) populate real segments.  Concrete default keeps every
-        existing TilePlanInterface subclass source-compatible.
+        segment_starts, LeafSplitPlan) populate real segments. Concrete default
+        keeps every existing TilePlanInterface subclass source-compatible.
         """
         return ()
 

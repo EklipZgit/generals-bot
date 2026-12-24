@@ -6,6 +6,7 @@ import logbook
 
 from Interfaces.TilePlanInterface import TilePlanInterface, PathMove
 from Models import Move
+from Path import MoveListPath
 from base.client.tile import Tile
 from BehaviorAlgorithms.FlowExpansionCaptureOptimizer import FlowExpansionCapturePlan
 from BehaviorAlgorithms.IterativeExpansion import ITERATIVE_EXPANSION_EN_CAP_VAL
@@ -26,14 +27,42 @@ if typing.TYPE_CHECKING:
 # re-injects them next turn as raw additional knapsack options with values recalculated
 # on the current board, so a committed plan can only be dropped on recalculated merit.
 #
-# Deliberately NOT persisted (all re-derived fresh every turn anyway):
-# leaf-move Paths, two-move edge-cap combinations, intercepts, city contestation,
-# recapture, quick-kill, FFA options.
+# Selected split leaf schedules also persist so their dependent follow-up can
+# resume as one execution segment. Deliberately NOT persisted (all re-derived
+# fresh every turn anyway): ordinary one-move leaf Paths, two-move edge-cap
+# combinations, intercepts, city contestation, recapture, quick-kill, FFA options.
 #
 # Chain-breaking rules (per design):
 # - any turn the expansion knapsack does not run clears the store
 # - army bonus turns (round boundary) treat the previous turn as None — regen
 #   invalidates the army accounting the plan was priced on.
+
+
+class LeafSplitPlan(MoveListPath):
+    """An ordered same-source split: the full follow-up spends the half-send's remainder."""
+
+    __slots__ = ()
+
+    @property
+    def flow_paths(self) -> tuple[tuple[Move, ...], ...]:
+        """Expose both moves as one dependent segment, with only its first move ready."""
+        moves = tuple(self.get_move_list())
+        return (moves,) if moves else ()
+
+    def pop_flow_segment_head(self, move_index: int) -> Move | None:
+        """Consume the head of the single dependent segment."""
+        return self.pop_first_move() if move_index == 0 and self.length > 0 else None
+
+    def clone(self) -> LeafSplitPlan:
+        """Clone the ordered schedule and its projected sends."""
+        moves = self.get_move_list()
+        clone = LeafSplitPlan([Move(m.source, m.dest, m.move_half) for m in moves])
+        for copied, original in zip(clone.get_move_list(), moves):
+            copied.army_moved = original.army_moved
+        clone.value = self.value
+        clone.econValue = self.econValue
+        clone.requiredDelay = self.requiredDelay
+        return clone
 
 
 class PersistedExpansionPlanOption:
@@ -431,6 +460,19 @@ class ReinjectedPlanOption(TilePlanInterface):
     def __repr__(self) -> str:
         return str(self)
 
+
+def is_leaf_split_schedule(plan: TilePlanInterface) -> bool:
+    """Identify a fresh or re-injected two-capture leaf split with one ready head."""
+    if plan.length != 2 or not isinstance(plan, (LeafSplitPlan, ReinjectedPlanOption)):
+        return False
+    paths = plan.flow_paths
+    if len(paths) != 1 or len(paths[0]) != 2:
+        return False
+    head, followup = paths[0]
+    return (head.move_half and not followup.move_half
+            and head.source == followup.source and head.dest != followup.dest)
+
+
 def classify_last_move(
         segments: tuple[tuple[Move, ...], ...],
         last_move: Move | None,
@@ -449,6 +491,9 @@ def classify_last_move(
       even when it also matches another segment's head.  This is what stops an
       out-of-order move from silently skipping the dependency that was supposed
       to feed that tile (e.g. a split root whose onward move is still pending).
+      A repeated departure at this same segment's head source is not non-head
+      merely because it shares that source, but it must still exactly match the
+      head's coords AND half flag to advance; any other spend invalidates below.
     - Otherwise an exact head match (source+dest coords and half flag) consumes
       that head and returns its flat index; all other segments are preserved.
     - A move spending army from a head tile with a DIFFERENT dest or half
@@ -465,8 +510,11 @@ def classify_last_move(
     for seg in segments:
         if not seg:
             continue
-        for m in seg[1:]:
-            non_head_sources.add(m.source.tile_index)
+        # Tests/test_Expansion.py::ExpansionTests.test_should_split_to_make_proper_use_of_leafmoves:
+        # the second departure shares this segment's head source but is not
+        # independently executable. Below, only the exact head move can advance it.
+        head_source = seg[0].source.tile_index
+        non_head_sources.update(m.source.tile_index for m in seg[1:] if m.source.tile_index != head_source)
         terminal_dests.add(seg[-1].dest.tile_index)
     if last_src in non_head_sources or last_src in terminal_dests:
         return None, True
@@ -513,8 +561,8 @@ def advance_and_prune_cached_flow_options(
     Passive city/army increments do not appear in changed_tiles; only ownership
     changes and unexplained interaction deltas do.
 
-    Segmented flow plans (FlowExpansionCapturePlan / segmented ReinjectedPlanOption)
-    carry independent executable segment heads, so ``last_move`` is classified against
+    Segmented flow plans (FlowExpansionCapturePlan / segmented ReinjectedPlanOption /
+    LeafSplitPlan) carry independent executable segment heads, so ``last_move`` is classified against
     every segment head - not just the first move - via ``classify_last_move``.  A match
     consumes only that segment's head (``pop_flow_segment_head``) and exempts just the
     matched source/destination from invalidation; an out-of-order move from a non-head
@@ -533,7 +581,7 @@ def advance_and_prune_cached_flow_options(
         # Segmented flow plans expose their executable segmentation; duck-typed
         # cache mocks that are not real flow plans keep the legacy first-move path.
         flow_paths: tuple[tuple[Move, ...], ...] = ()
-        if isinstance(option, (FlowExpansionCapturePlan, ReinjectedPlanOption)):
+        if isinstance(option, (FlowExpansionCapturePlan, ReinjectedPlanOption, LeafSplitPlan)):
             flow_paths = option.flow_paths
         if flow_paths:
             match_index, invalid = classify_last_move(flow_paths, last_move)

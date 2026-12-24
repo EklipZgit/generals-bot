@@ -1761,11 +1761,11 @@ class BotDefense:
                         continue
 
                     # UnitTests/test_ArmyInterceptionUnit.py::test_should_not_take_literal_lifetimes_to_load_intercepts
-                    # (and _do_infinite_intercepts_costing_tons_of_time): target_player_gather_path is
+                    # (and _do_infinite_intercepts_costing_tons_of_time): shortest_path_to_target_player is
                     # None when the target player is unreachable this turn; treat every threat as
                     # relatively close (infinite target distance) so the staleness prunes below just
                     # don't apply - inclusion stays bounded by limit/timeCut instead of crashing.
-                    targetPathLen = bot.target_player_gather_path.length if bot.target_player_gather_path is not None else 1000000
+                    targetPathLen = bot.shortest_path_to_target_player.length if bot.shortest_path_to_target_player is not None else 1000000
                     isCloseThreat = threats[0].turns <= targetPathLen / 4 and bot.board_analysis.intergeneral_analysis.aMap.raw[tile.tile_index] < targetPathLen / 2
 
                     if isFfa and threatArmy.last_seen_turn < bot._map.turn - 4 and not isCloseThreat:
@@ -3540,14 +3540,14 @@ class BotDefense:
             enGathAmt = oppStats.approximate_army_gathered_this_cycle
             bot.fog_risk_amount = fogRisk
 
-        numFog = BotPathingUtils.get_undiscovered_count_on_path(bot, bot.target_player_gather_path)
+        numFog = BotPathingUtils.get_undiscovered_count_on_path(bot, bot.shortest_path_to_target_player)
         if numFog > len(bot.defensive_spanning_tree) // 2:
             # TODO why was this even fucking added? I am trying to understand why we'd choose not to defend just because we didn't explore where the enemy general is? the fuck?
             bot.viewInfo.add_info_line(f'WOULD HAVE bypassed fog risk due to unknown path {numFog} vs {len(bot.defensive_spanning_tree) // 2}')
             # return
 
         if bot.fog_risk_amount > 0:
-            if cycleTurnsLeft > bot.target_player_gather_path.length + 5 and bot.fog_risk_amount > defenseWorth and bot._map.turn > 80:
+            if cycleTurnsLeft > bot.shortest_path_to_target_player.length + 5 and bot.fog_risk_amount > defenseWorth and bot._map.turn > 80:
                 bot.viewInfo.add_info_line(f'high fog risk, fog_risk_amount {bot.fog_risk_amount} in {pushRiskTurns} (gath {enGathAmt}) vs {defenseWorth} - {cycleTurnsLeft} vs len {bot.target_player_gather_path.length}')
                 bot.high_fog_risk = True
                 if bot.win_condition_analyzer.is_winning_and_defending_economic_lead_wont_lose_economy():
@@ -3718,14 +3718,17 @@ class BotDefense:
     def get_approximate_fog_risk_deficit(bot: EklipZBot) -> int:
         cycleTurnsLeft = bot.timings.get_turns_left_in_cycle(bot._map.turn)
 
-        pathWorth = BotStateQueries.get_player_army_amount_on_path(bot, bot.target_player_gather_path, bot.general.player)
-        pushRiskTurns = cycleTurnsLeft - bot.target_player_gather_path.length
+        pathWorth = BotStateQueries.get_player_army_amount_on_path(bot, bot.shortest_path_to_target_player, bot.general.player)
+        teams = bot._map.team_ids_by_player_index
+        team = teams[bot.player.index]
+        altWorth = sum(t.army for t in bot.defensive_spanning_tree if teams[t.player] == team)
+        pushRiskTurns = cycleTurnsLeft - bot.shortest_path_to_target_player.length
         pushRiskTurns = 0
 
         if bot.targetPlayer != -1:
-            fogRisk = bot.opponent_tracker.get_approximate_fog_army_risk(bot.targetPlayer, inTurns=pushRiskTurns)
-            deficit = fogRisk - pathWorth - pushRiskTurns // 2
-            bot.viewInfo.add_stats_line(f'get_approximate_fog_risk_deficit {deficit} based on fogRisk {fogRisk} (our path {pathWorth}) in turns {pushRiskTurns}')
+            fogRisk = bot.opponent_tracker.get_approximate_fog_army_risk(bot.targetPlayer, inTurns=pushRiskTurns, cityLimit=3)
+            deficit = fogRisk - max(pathWorth, altWorth) - pushRiskTurns // 2
+            bot.viewInfo.add_stats_line(f'fog risk deficit {deficit} based on fogRisk {fogRisk} (our path {pathWorth}, tree {altWorth}) in turns {pushRiskTurns}')
             return deficit
 
         return 0
@@ -3749,7 +3752,7 @@ class BotDefense:
 
         genPlayer = bot._map.players[bot.general.player]
 
-        if BotDefense.check_should_defend_economy_based_on_large_tiles(bot, ):
+        if BotDefense.check_should_defend_economy_based_on_large_tiles(bot):
             bot.defend_economy = True
             return True
 
@@ -3758,7 +3761,7 @@ class BotDefense:
             bot.defend_economy = True
             if not bot.was_defending_economy:
                 # bot.currently_forcing_out_of_play_gathers = True
-                bot.timings = BotTimings.get_timings(bot, )
+                bot.timings = BotTimings.get_timings(bot)
             return True
 
         if bot.timings.get_turn_in_cycle(bot._map.turn) < bot.timings.launchTiming:
@@ -3794,7 +3797,7 @@ class BotDefense:
 
                 if not bot.currently_forcing_out_of_play_gathers:
                     bot.currently_forcing_out_of_play_gathers = True
-                    bot.timings = BotTimings.get_timings(bot, )
+                    bot.timings = BotTimings.get_timings(bot)
 
                 return True
             else:
@@ -4126,7 +4129,7 @@ class BotDefense:
         if len(flankThreatTiles) < flankThreatPath.length // 5 + 1:
             return None
 
-        capture_first_value_func = BotGatherOps.get_capture_first_tree_move_prio_func(bot, )
+        capture_first_value_func = BotGatherOps.get_capture_first_tree_move_prio_func(bot)
 
         move = None
         offset = 0

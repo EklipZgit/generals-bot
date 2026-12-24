@@ -177,7 +177,7 @@ class BotExpansionOps:
     def get_optimal_city_or_general_plan_move(bot: EklipZBot, timeLimit: float = 4.0) -> Move | None:
         calcedThisTurn = False
         if bot._map.turn < 50 and bot._map.is_2v2:
-            BotComms.send_2v2_tip_to_ally(bot, )
+            BotComms.send_2v2_tip_to_ally(bot)
 
         source = bot.general
         if len(bot.player.cities) > 0:
@@ -189,7 +189,7 @@ class BotExpansionOps:
             distMap = BotExpansionOps.get_expansion_weight_matrix(bot, mult=10)
             skipTiles = set()
         else:
-            distMap, skipTiles = BotExpansionOps.get_first_25_expansion_distance_priority_map(bot, )
+            distMap, skipTiles = BotExpansionOps.get_first_25_expansion_distance_priority_map(bot)
         # Tests/test_FFA.py::test_should_not_attack_unprovoked_enemies_in_early_ffa: the f25 plan
         # BFS treats skipTiles as impassable, which keeps city-expand plans from routing through
         # (and thereby capturing) unattackable revealed enemy land.
@@ -682,7 +682,7 @@ class BotExpansionOps:
                 and bot.expansion_plan.enemy_capture_value_equivalents > bot.expansion_plan.neut_tiles_captured // 3
                 and bot.expansion_plan.enemy_capture_value_equivalents * 2 + bot.expansion_plan.neut_tiles_captured > turnsLeft - 2
                 and value / turnsLeft > cutoffVt
-                and BotTimings.calculate_greedy_turns_available(bot, ) > 0
+                and BotTimings.calculate_greedy_turns_available(bot) > 0
                 and bot.last_leaf_gather_move is not None
                 and bot.last_leaf_gather_move.dest in bot.target_player_gather_targets
         ):
@@ -891,7 +891,7 @@ class BotExpansionOps:
                     path = swapPath
 
             move = path.get_first_move()
-            if BotStateQueries.is_all_in(bot, ) and move.move_half:
+            if BotStateQueries.is_all_in(bot) and move.move_half:
                 bot.viewInfo.add_info_line(f'because we\'re all in, will NOT move-half...')
                 move.move_half = False
             if BotPathingUtils.is_move_safe_valid(bot, move):
@@ -2387,7 +2387,7 @@ class BotExpansionOps:
                 rePlanLength,
                 bot.board_analysis,
                 bot.territories.territoryMap,
-                bonusCapturePointMatrix=BotExpansionOps.get_expansion_weight_matrix(bot, ),
+                bonusCapturePointMatrix=BotExpansionOps.get_expansion_weight_matrix(bot),
                 includeExpansionSearch=True,
                 tileIslands=bot.tileIslandBuilder,
                 negativeTiles=negExpandTiles,
@@ -2468,7 +2468,7 @@ class BotExpansionOps:
         queue = SearchUtils.HeapQueue()
         analysis = bot.board_analysis.intergeneral_analysis
 
-        expansionMap = BotExpansionOps.get_expansion_weight_matrix(bot, )
+        expansionMap = BotExpansionOps.get_expansion_weight_matrix(bot)
 
         if distPriorityMap is None:
             distPriorityMap = analysis.bMap
@@ -3070,7 +3070,7 @@ class BotExpansionOps:
 
     @staticmethod
     def make_second_25_move(bot: EklipZBot, offenseNegativeTileSet: typing.Set[Tile]) -> Move | None:
-        if bot._map.turn >= 100 or BM.BotTargeting.BotTargeting.is_ffa_situation(bot, ) or bot.completed_first_100 or bot._map.is_2v2 or bot.targetPlayer == -1:
+        if bot._map.turn >= 100 or BM.BotTargeting.BotTargeting.is_ffa_situation(bot) or bot.completed_first_100 or bot._map.is_2v2 or bot.targetPlayer == -1:
             return None
 
         foundEnemy = SearchUtils.any_where(bot.targetPlayerObj.tiles, lambda t: t.visible)
@@ -3091,7 +3091,7 @@ class BotExpansionOps:
                 if foundMove:
                     return move
 
-        expansionMap = BotExpansionOps.get_expansion_weight_matrix(bot, )
+        expansionMap = BotExpansionOps.get_expansion_weight_matrix(bot)
         nearbyGeneralCapturePaths = [
             move.dest
             for move in bot.captureLeafMoves
@@ -3339,8 +3339,8 @@ class BotExpansionOps:
 
         @return:
         """
-        if BM.BotTargeting.BotTargeting.is_ffa_situation(bot, ):
-            return BotExpansionOps._get_avoid_other_players_expansion_matrix(bot, ), set()
+        if BM.BotTargeting.BotTargeting.is_ffa_situation(bot):
+            return BotExpansionOps._get_avoid_other_players_expansion_matrix(bot), set()
 
         numberStartTargets = 2
 
@@ -3443,7 +3443,7 @@ class BotExpansionOps:
         if bot._expansion_value_matrix is None:
             logbook.info(f'rebuilding expansion weight matrix for turn {bot._map.turn}')
             if BotStateQueries.is_still_ffa_and_non_dominant(bot):
-                bot._expansion_value_matrix = BotExpansionOps._get_avoid_other_players_expansion_matrix(bot, )
+                bot._expansion_value_matrix = BotExpansionOps._get_avoid_other_players_expansion_matrix(bot)
             else:
                 bot._expansion_value_matrix = BotExpansionOps._get_standard_expansion_capture_weight_matrix(bot)
 

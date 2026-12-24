@@ -258,9 +258,11 @@ class BotExplorationOps:
             winningByEnoughToBeSuperCareful = winningMassivelyOnArmy or winningMassivelyOnEcon or winningInTheMiddle
 
             flankDist = bot.distance_from_general(pathToCheck.tail.tile)
+            # ORIG WAS THIS, NO WEIGHTING FOR HOW WELL WE KNOW ENEMY GEN POSITION
+            # thresh = (3 * bot.shortest_path_to_target_player.length) // 5
+
             # if only one en gen position, just worry about anything NEARLY closer to our gen than halfway point. Get more aggressive the less confident we are in en gen position.
             thresh = (6 * bot.shortest_path_to_target_player.length) // 11
-            thresh = (3 * bot.shortest_path_to_target_player.length) // 5
             numEnGenPos = len(bot.alt_en_gen_positions[bot.targetPlayer])
             if numEnGenPos > 4:
                 thresh = (3 * bot.shortest_path_to_target_player.length) // 5
@@ -268,7 +270,6 @@ class BotExplorationOps:
                 thresh = (4 * bot.shortest_path_to_target_player.length) // 7
             elif numEnGenPos > 1:
                 thresh = (5 * bot.shortest_path_to_target_player.length) // 9
-
 
             flankIsCloserThanSafe = flankDist < thresh
             if winningByEnoughToBeSuperCareful and flankIsCloserThanSafe:
@@ -366,7 +367,7 @@ class BotExplorationOps:
         genPlayer = bot._map.players[bot.general.player]
         behindOnCities = genPlayer.cityCount < bot._map.players[bot.targetPlayer].cityCount
 
-        if not BotStateQueries.is_all_in(bot, ):
+        if not BotStateQueries.is_all_in(bot):
             if bot.explored_this_turn:
                 logbook.info("(skipping new exploration because already explored this turn)")
                 return None
@@ -394,7 +395,7 @@ class BotExplorationOps:
         turns = bot.timings.cycleTurns - turnInCycle - 7
         minArmy = max(12, int(genPlayer.standingArmy ** 0.75) - 10)
         bot.info(f"Forcing explore to t{turns} and minArmy to {minArmy}")
-        if BotStateQueries.is_all_in(bot, ) and not bot.is_all_in_army_advantage and not bot.all_in_city_behind:
+        if BotStateQueries.is_all_in(bot) and not bot.is_all_in_army_advantage and not bot.all_in_city_behind:
             turns = 15
             minArmy = int(genPlayer.standingArmy ** 0.83) - 10
             bot.info(f"Forcing explore to t{turns} and minArmy to {minArmy} because BotStateQueries.is_all_in(self, )")
@@ -498,7 +499,7 @@ class BotExplorationOps:
         targetPlayer = bot._map.players[bot.targetPlayer]
         stillDontKnowAboutEnemyCityPosition = len(targetPlayer.cities) + 1 < targetPlayer.cityCount
         stillHaveSomethingToSearchFor = (
-                (BotStateQueries.is_all_in(bot, ) or bot.finishing_exploration or demolishingTargetPlayer)
+                (BotStateQueries.is_all_in(bot) or bot.finishing_exploration or demolishingTargetPlayer)
                 and (not bot.targetPlayerExpectedGeneralLocation.isGeneral or stillDontKnowAboutEnemyCityPosition)
         )
 
@@ -572,7 +573,7 @@ class BotExplorationOps:
         if bot.targetPlayer == -1:
             return None
 
-        if BotStateQueries.is_all_in(bot, ):
+        if BotStateQueries.is_all_in(bot):
             path = BotExplorationOps.explore_target_player_undiscovered(bot, defenseCriticalTileSet, onlyHuntGeneral=True)
             if path is not None:
                 bot.info(f'all-in exploration move...? {str(path)}')

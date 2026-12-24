@@ -235,7 +235,7 @@ class BotCityOps:
         """
         negativeTiles = negativeTiles.copy()
 
-        if BotStateQueries.is_all_in(bot, ) and not bot.all_in_city_behind:
+        if BotStateQueries.is_all_in(bot) and not bot.all_in_city_behind:
             return None, None, None
         logbook.info(f"------------\n     CAPTURE_CITIES (force_city_take {bot.force_city_take}), negative_tiles {str(negativeTiles)}\n--------------")
         killSearchDist = 3
@@ -1988,7 +1988,7 @@ class BotCityOps:
 
                 if targetCity.isNeutral and turnsLeft - prunedTurns < 10 and notLateGame and not bot._map.is_walled_city_game and targetCity.army > 10:
                     bot.info(
-                        f"GC PROBABLY TOO SLOW? {str(targetCity)} {move} t{prunedTurns}/{gatherTurns}/{gatherDist}  prun{prunedValue + armyAlreadyPrepped}/pre{gatherValue + armyAlreadyPrepped}/req{targetGatherArmy + armyAlreadyPrepped} -proact {BotCityOps.should_proactively_take_cities(bot, )}")
+                        f"GC PROBABLY TOO SLOW? {str(targetCity)} {move} t{prunedTurns}/{gatherTurns}/{gatherDist}  prun{prunedValue + armyAlreadyPrepped}/pre{gatherValue + armyAlreadyPrepped}/req{targetGatherArmy + armyAlreadyPrepped} -proact {BotCityOps.should_proactively_take_cities(bot)}")
                     bot.viewInfo.evaluatedGrid[targetCity.x][targetCity.y] = 300
                     # return None, None, None
 
@@ -2079,7 +2079,7 @@ class BotCityOps:
                         bot.curPath = path
 
                 bot.info(
-                    f"GC {str(targetCity)} {move} t{prunedTurns}/{gatherTurns}/{gatherDist}  prun{prunedValue + armyAlreadyPrepped}/pre{gatherValue + armyAlreadyPrepped}/req{targetGatherArmy + armyAlreadyPrepped} -proact {BotCityOps.should_proactively_take_cities(bot, )}")
+                    f"GC {str(targetCity)} {move} t{prunedTurns}/{gatherTurns}/{gatherDist}  prun{prunedValue + armyAlreadyPrepped}/pre{gatherValue + armyAlreadyPrepped}/req{targetGatherArmy + armyAlreadyPrepped} -proact {BotCityOps.should_proactively_take_cities(bot)}")
                 bot.viewInfo.evaluatedGrid[targetCity.x][targetCity.y] = 300
                 BotCityOps._apply_city_capture_plan_value(bot, planOption, targetCity)
                 return path, move, planOption
@@ -2427,7 +2427,7 @@ class BotCityOps:
                     despiteReason = 'lowrisk'
                 bot.viewInfo.add_stats_line(f'ALLOW neut cities DESPITE ({despiteReason}) danger {risk} in {threatTurns} > {defAfterCity} ({defValue} + cityDefVal {cityDefVal}) (defTurns {defTurns}, cycleLeft {cycleLeft}, distPenalty {distPenalty}, enDistPenalty {enDistPenalty}, rtOffs {roundTimingOffset})')
 
-        proactivelyTakeCity = BotCityOps.should_proactively_take_cities(bot, ) or forceNeutralCapture
+        proactivelyTakeCity = BotCityOps.should_proactively_take_cities(bot) or forceNeutralCapture
         safeFromThreat = (
                 bot.threat is None
                 or bot.threat.threatType != ThreatType.Kill
@@ -2694,7 +2694,7 @@ class BotCityOps:
             maxTime=0.05,
             gatherTurns=gathTurns,
             useTrueValueGathered=True,
-            priorityMatrix=BotGatherOps.get_gather_tiebreak_matrix(bot, ),
+            priorityMatrix=BotGatherOps.get_gather_tiebreak_matrix(bot),
             negativeSet=negs)
 
         numCaptures = BotGatherOps.get_number_of_captures_in_gather_tree(bot, gatherNodes)
@@ -2709,7 +2709,7 @@ class BotCityOps:
                 maxTime=0.05,
                 gatherTurns=cycleTurns,
                 useTrueValueGathered=True,
-                priorityMatrix=BotGatherOps.get_gather_tiebreak_matrix(bot, ),
+                priorityMatrix=BotGatherOps.get_gather_tiebreak_matrix(bot),
                 negativeSet=negs)
 
             if gatherNodes is not None:

@@ -418,14 +418,15 @@ class MapBase(object):
         self.pathable_tiles: typing.Set[Tile] = set()
         """Tiles PATHABLE from the general spawn on the map, including neutral cities but not including mountains/undiscovered obstacles"""
 
-        self._passability_fingerprint: typing.Tuple[int, ...] = ()
+        self._passability_fingerprint: typing.Tuple[int, ...] | None = ()
         """Tile indexes of every isObstacle tile, snapshotted at the end of each
         update_reachable. The distance-matrix BFS consumes exactly movable+isObstacle,
         so any flip anywhere invalidates the cached matrices - unlike the old
         len(pathable_tiles) proxy, which was blind to flips outside the generals'
         reachable flood (live ffa 6MUtL8Xax t409-420: fog-converted TILE_OBSTACLE
         predictions deep in fog never changed the count, stale matrices crashed
-        LoopDetector._walk_downhill every turn)."""
+        LoopDetector._walk_downhill every turn). None marks a mid-turn fog reset
+        whose obstacle layout can change again before the next snapshot."""
 
         self.reachable_tiles: typing.Set[Tile] = set()
         """
@@ -4209,6 +4210,10 @@ AttributeError: 'Map' object has no attribute 'grid'
 
         if curTile.isObstacle != wasObstacle:
             self.distance_mapper.recalculate()
+            # UnitTests/test_LoopDetector.py::LoopDetectorUnitTests.test_should_not_throw_when_fog_obstacle_returns:
+            # Distances can be rebuilt before the next update_reachable sees the
+            # original obstacle layout again. Invalidate that comparison too.
+            self._passability_fingerprint = None
 
         # Tests/test_ArmyTracker.py::ArmyTrackerTests.test_reset_wrong_undiscovered_fog_guess_clears_general_refs -
         # live ffa bVK2OP478 t137: when the reset clears a fog-pinned general's

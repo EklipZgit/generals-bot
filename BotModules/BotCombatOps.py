@@ -603,8 +603,8 @@ class BotCombatOps:
 
             thisPlayerDepth = alwaysCheckKingKillWithinRange
 
-            if bot.target_player_gather_path is not None and bot.targetPlayer == enPlayer:
-                thisPlayerDepth = min(thisPlayerDepth, bot.target_player_gather_path.length // 3)
+            if bot.shortest_path_to_target_player is not None and bot.targetPlayer == enPlayer:
+                thisPlayerDepth = min(thisPlayerDepth, bot.shortest_path_to_target_player.length // 3)
 
             attackNegTiles = set()
             targetArmy = 1
@@ -619,8 +619,8 @@ class BotCombatOps:
                 if not bot._map.players[threat.threatPlayer].knowsKingLocation:
                     tilesOppHasntSeen = set([
                         t for t in bot.player.tiles
-                        if bot._map.get_distance_between(enemyGeneral, t) <= bot.target_player_gather_path.length
-                           and bot._map.get_distance_between(bot.general, t) < bot.target_player_gather_path.length // 3
+                        if bot._map.get_distance_between(enemyGeneral, t) <= bot.shortest_path_to_target_player.length
+                           and bot._map.get_distance_between(bot.general, t) < bot.shortest_path_to_target_player.length // 3
                     ])
                     closeTilesOppHasSeen = set()
                     for tile in bot.armyTracker.tiles_ever_owned_by_player[threat.threatPlayer]:
@@ -1854,7 +1854,7 @@ class BotCombatOps:
                     includeGatherPriorityAsEconValues=True,
                     includeCapturePriorityAsEconValues=True,
                     tilesToHalf=citiesToHalf,
-                    timeLimit=min(0.05, BotTimings.get_remaining_move_time(bot, )),
+                    timeLimit=min(0.05, BotTimings.get_remaining_move_time(bot)),
                     logDebug=False,
                     viewInfo=bot.viewInfo if bot.info_render_gather_values else None)
                 # else:
@@ -2101,7 +2101,7 @@ class BotCombatOps:
     #             engine.time_limit = 0.02
 
     #     engine.friendly_has_kill_threat = friendlyHasKillThreat
-    #     engine.enemy_has_kill_threat = enemyHasKillThreat and not BotDefense.should_abandon_king_defense(bot, )
+    #     engine.enemy_has_kill_threat = enemyHasKillThreat and not BotDefense.should_abandon_king_defense(bot)
     #     if bot.disable_engine:
     #         depth = 0
     #         engine.time_limit = 0.00001
@@ -2755,7 +2755,7 @@ class BotCombatOps:
     #     friendlyHasKillThreat = kingKillPath is not None
 
     #     if time_limit is None:
-    #         time_limit = BotTimings.get_remaining_move_time(bot, )
+    #         time_limit = BotTimings.get_remaining_move_time(bot)
 
     #     if time_limit < 0.06:
     #         logbook.info(f'not enough time left ({time_limit:.3f}) for end of turn scrim. Returning none.')
@@ -3060,129 +3060,6 @@ class BotCombatOps:
         return bot.is_all_in_losing
 
     @staticmethod
-    def worth_attacking_target(bot: EklipZBot) -> bool:
-        timingFactor = 1.0
-        if bot._map.turn < 50:
-            bot.viewInfo.add_info_line("Not worth attacking, turn < 50")
-            return False
-
-        knowsWhereEnemyGeneralIs = bot.targetPlayer != -1 and bot._map.generals[bot.targetPlayer] is not None
-
-        if bot.targetPlayer == -1:
-            shouldAttack = bot._map.remainingPlayers == 2
-            bot.viewInfo.add_info_line(f"FFA no tiles path worth attacking: {shouldAttack}")
-            return shouldAttack
-
-        frStats = bot._map.get_team_stats(bot.general.player)
-        enStats = bot._map.get_team_stats(bot.targetPlayer)
-
-        wPStanding = frStats.standingArmy * 0.9
-        oppStanding = enStats.standingArmy
-        wPIncome = frStats.tileCount + frStats.cityCount * 30
-        wOppIncome = enStats.tileCount * 1.2 + enStats.cityCount * 35 + 5
-        if bot._map.turn >= 100 and wPStanding < oppStanding and wPIncome > wOppIncome:
-            bot.viewInfo.add_info_line("NOT WORTH ATTACKING TARGET BECAUSE wPStanding < oppStanding and wPIncome > wOppIncome")
-            bot.viewInfo.add_info_line(
-                f"NOT WORTH ATTACKING TARGET BECAUSE {wPStanding}     <  {oppStanding}        and   {wPIncome} >   {wOppIncome}")
-            return False
-
-        if bot.target_player_gather_path is None:
-            logbook.info("ELIM due to no path")
-            return False
-        value = BotStateQueries.get_player_army_amount_on_path(bot, bot.target_player_gather_path, bot._map.player_index, 0, bot.target_player_gather_path.length)
-        logbook.info(
-            f"Player army amount on path: {value}   TARGET PLAYER PATH IS REVERSED ? {bot.target_player_gather_path.toString()}")
-        subsegment = bot.get_value_per_turn_subsegment(bot.target_player_gather_path)
-        logbook.info(f"value per turn subsegment = {subsegment.toString()}")
-        subsegmentTargets = subsegment.tileSet
-
-        lengthRatio = len(bot.target_player_gather_targets) / max(1, len(subsegmentTargets))
-
-        sqrtVal = 0
-        if value > 0:
-            sqrtVal = value ** 0.5
-            logbook.info(f"value ** 0.5 -> sqrtVal {sqrtVal}")
-        if frStats.tileCount < 60:
-            sqrtVal = value / 2.0
-            logbook.info(f"value / 2.3  -> sqrtVal {sqrtVal}")
-        sqrtVal = min(20, sqrtVal)
-
-        dist = int((len(subsegmentTargets)) + sqrtVal)
-        factorTurns = 50
-        if dist > 25 or frStats.tileCount > 110:
-            factorTurns = 100
-        turnOffset = bot._map.turn + dist
-        factorScale = turnOffset % factorTurns
-        if factorScale < factorTurns / 2:
-            logbook.info("factorScale < factorTurns / 2")
-            timingFactor = scale(factorScale, 0, factorTurns / 2, 0, 0.40)
-        else:
-            logbook.info("factorScale >>>>>>>>> factorTurns / 2")
-            timingFactor = scale(factorScale, factorTurns / 2, factorTurns, 0.30, 0)
-
-        if bot.lastTimingFactor != -1 and bot.lastTimingFactor < timingFactor:
-            logbook.info(
-                f"  ~~~  ---  ~~~  lastTimingFactor {'%.3f' % bot.lastTimingFactor} <<<< timingFactor {'%.3f' % timingFactor}")
-            factor = bot.lastTimingFactor
-            bot.lastTimingFactor = timingFactor
-            timingFactor = factor
-        bot.lastTimingTurn = bot._map.turn
-
-        if frStats.tileCount > 200:
-            timingFactor = 0.1
-
-        alreadyAttacking = False
-        if bot._map.turn - 3 < bot.lastTargetAttackTurn:
-            timingFactor *= 0.3
-            alreadyAttacking = True
-            logbook.info("already attacking :)")
-
-        if frStats.standingArmy < 5 and timingFactor > 0.1:
-            return False
-        logbook.info(
-            f"OoOoOoOoOoOoOoOoOoOoOoOoOoOoOoOoOoOoO\n   {bot._map.turn}  oOo  timingFactor {'%.3f' % timingFactor},  factorTurns {factorTurns},  turnOffset {turnOffset},  factorScale {factorScale},  sqrtVal {'%.1f' % sqrtVal},  dist {dist}")
-
-        playerEffectiveStandingArmy = frStats.standingArmy - 9 * (frStats.cityCount - 1)
-        if bot.target_player_gather_path.length < 2:
-            logbook.info(
-                f"ELIM due to path length {bot.distance_from_general(bot.targetPlayerExpectedGeneralLocation)}")
-            return False
-
-        targetPlayerArmyThreshold = bot._map.players[bot.targetPlayer].standingArmy + dist / 2
-        if frStats.standingArmy < 70:
-            timingFactor *= 2
-            timingFactor = timingFactor ** 2
-            if knowsWhereEnemyGeneralIs:
-                timingFactor += 0.05
-            rawNeeded = playerEffectiveStandingArmy * 0.62 + playerEffectiveStandingArmy * timingFactor
-            rawNeededScaled = rawNeeded * lengthRatio
-            neededVal = min(targetPlayerArmyThreshold, rawNeededScaled)
-            if alreadyAttacking:
-                neededVal *= 0.75
-            logbook.info(
-                f"    --   playerEffectiveStandingArmy: {playerEffectiveStandingArmy},  NEEDEDVAL: {'%.1f' % neededVal},            VALUE: {value}")
-            logbook.info(
-                f"    --                                     rawNeeded: {'%.1f' % rawNeeded},  rawNeededScaled: {'%.1f' % rawNeededScaled},  lengthRatio: {'%.1f' % lengthRatio}, targetPlayerArmyThreshold: {'%.1f' % targetPlayerArmyThreshold}")
-            return value > neededVal
-        else:
-            if knowsWhereEnemyGeneralIs:
-                timingFactor *= 1.5
-                timingFactor += 0.03
-            expBase = playerEffectiveStandingArmy * 0.15
-            exp = 0.68 + timingFactor
-            expValue = playerEffectiveStandingArmy ** exp
-            rawNeeded = expBase + expValue
-            rawNeededScaled = rawNeeded * lengthRatio
-            neededVal = min(targetPlayerArmyThreshold, rawNeededScaled)
-            if alreadyAttacking:
-                neededVal *= 0.75
-            logbook.info(
-                f"    --    playerEffectiveStandingArmy: {playerEffectiveStandingArmy},  NEEDEDVAL: {'%.1f' % neededVal},            VALUE: {value},      expBase: {'%.2f' % expBase},   exp: {'%.2f' % exp},       expValue: {'%.2f' % expValue}")
-            logbook.info(
-                f"    --                                      rawNeeded: {'%.1f' % rawNeeded},  rawNeededScaled: {'%.1f' % rawNeededScaled},  lengthRatio: {'%.1f' % lengthRatio}, targetPlayerArmyThreshold: {'%.1f' % targetPlayerArmyThreshold}")
-            return value >= neededVal
-
-    @staticmethod
     def determine_should_winning_all_in(bot: EklipZBot) -> bool:
         """Choose temporary winning all-in from the current attack and its estimated defense."""
         # Tests/test_FFA.py::FFATests.test_should_attack_aggressor_without_overgathering_or_abandoning_general
@@ -3381,7 +3258,7 @@ class BotCombatOps:
                 bot.viewInfo.add_targeted_tile(generalAdj)
                 enemyGenAdj.append(generalAdj)
 
-        pathWorth = BotStateQueries.get_player_army_amount_on_path(bot, bot.target_player_gather_path, bot.general.player)
+        pathWorth = BotStateQueries.get_player_army_amount_on_path(bot, bot.shortest_path_to_target_player, bot.general.player)
 
         if bot._map.turn >= 50 and bot.timings.in_launch_timing(bot._map.turn) and (
                 bot.targetPlayer != -1 or bot._map.remainingPlayers <= 2):

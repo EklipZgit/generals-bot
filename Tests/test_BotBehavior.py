@@ -4264,4 +4264,24 @@ whoever has less extra troops will always get ahead
 
         self.assertTileDifferentialGreaterThan(16, simHost, 'should cap rest of round fam')
 
+    def test_should_not_be_flank_gathing_or_defense_moving_end_of_round_when_no_danger__50(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_be_flank_gathing_or_defense_moving_end_of_round_when_no_danger__50___btiT01nNu---0--1350.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_be_flank_gathing_or_defense_moving_end_of_round_when_no_danger__50___btiT01nNu---0--1350.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 1350, fill_out_tiles=True)
 
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=1350)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 50 turns after turn 1350
+        # simHost.queue_player_moves_str(general.player, '12,0->12,1  15,8->15,9->14,9  16,13->16,14  14,10->14,9->13,9->13,8  13,7->13,8->12,8->12,9->11,9  11,6->11,10  11,11->11,10  12,1->12,2  14,2->13,2  11,10->8,10->8,11  9,11->7,11  8,13->8,12->7,12  7,13->7,12  7,11->5,11->5,13  5,9->7,9->7,10->6,10  2,14->3,14  6,10->5,10->5,13->4,13  0,10->0,12  0,4->1,4  0,13->0,12  4,10->4,11  0,12->1,12  none  6,5->5,5  1,13->1,12')  # replay line for Human.exe
+        simHost.queue_player_moves_str(enemyGeneral.player, '14,14->14,15  15,12->15,14  17,14->16,14  15,14->15,15  17,15->14,15  13,13->13,14->14,14->14,17  15,18->14,18->14,17->12,17->12,18->8,18->8,16->6,16->6,15->5,15->5,13->6,13  4,11->5,11  6,13->5,13->5,10  none  2,16->2,14->3,14  4,12->5,12  2,5->1,5->1,4  1,11->0,11  3,11->4,11  none  3,5->5,5  14,13->16,13')  # replay moves: zzd_bot EK
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=50)
+        self.assertNoFriendliesKilled(map, general)
+
+        self.skipTest("TODO add asserts for should_not_be_flank_gathing_or_defense_moving_end_of_round_when_no_danger__50")

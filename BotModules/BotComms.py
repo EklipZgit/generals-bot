@@ -114,7 +114,7 @@ class BotComms:
             return
 
         bot.viewInfo.add_info_line(str(chatUpdate))
-        if BotComms.is_2v2_teammate_still_alive(bot, ) and chatUpdate.is_team_chat:
+        if BotComms.is_2v2_teammate_still_alive(bot) and chatUpdate.is_team_chat:
             if bot.teamed_with_bot:
                 BotComms.handle_bot_chat(bot, chatUpdate)
             else:

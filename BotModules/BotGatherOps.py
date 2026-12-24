@@ -15,7 +15,6 @@ from BotModules.BotRepetition import BotRepetition
 
 from BotModules.BotPathingUtils import BotPathingUtils
 from BotModules.BotRendering import BotRendering
-from ArmyAnalyzer import ArmyAnalyzer
 from DangerAnalyzer import ThreatObj, ThreatType
 from Gather import GatherTreeNode
 from Path import Path, MoveListPath
@@ -332,9 +331,10 @@ class BotGatherOps:
             includeGatherTreeNodesThatGatherNegative = bot.defend_economy
             pruneToValuePerTurn = False
             distancePriorities = bot.board_analysis.intergeneral_analysis.bMap
-            if bot.defend_economy:
+            deficit = BM.BotDefense.BotDefense.get_approximate_fog_risk_deficit(bot)
+            remainingCycleTurns = bot._map.remainingCycleTurns
+            if bot.defend_economy and deficit - bot.shortest_path_to_target_player.length > bot._map.cycleTurn:
                 turnInCycle = bot.timings.get_turn_in_cycle(bot._map.turn)
-                remainingCycleTurns = bot._map.remainingCycleTurns
                 centralDefensePoint = bot.board_analysis.central_defense_point
                 centralDefenseDistance = bot.distance_from_general(centralDefensePoint)
                 splitTurns = bot.timings.splitTurns

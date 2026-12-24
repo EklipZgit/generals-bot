@@ -625,3 +625,35 @@ aC5
                 f'no non-obstacle downhill neighbor - _walk_downhill would crash here')
         # post-flip the interior right column is truly cut off
         self.assertEqual(UNREACHABLE, raw[map.GetTile(5, 3).tile_index])
+
+    def test_should_not_throw_when_fog_obstacle_returns(self) -> None:
+        """Restore the fog obstacle after caching paths through its temporary opening."""
+        mapFile = 'GameContinuationEntries/should_not_throw_when_fog_obstacle_returns___h6ZmmF-nn---1--426.txtmap'
+        map, _ = self.load_map_and_general(mapFile, turn=426, respect_undiscovered=True)
+        blocker = map.At(7, 2)
+        start = map.At(6, 2)
+        enemyGeneralTile = map.At(9, 0)
+
+        # The bot saw a fog obstacle here on t426; the txtmap's aM2 marker
+        # records predicted ownership, so apply the server tile type explicitly.
+        map.update_visible_tile(7, 2, TILE_OBSTACLE, 0)
+        map.update_reachable()
+        self.assertTrue(blocker.isUndiscoveredObstacle)
+        closedDistance = map.distance_mapper.get_distance_between(enemyGeneralTile, start)
+        self.assertGreater(closedDistance, 5)
+        self.assertLess(closedDistance, UNREACHABLE)
+
+        # Fog cleanup briefly opens the shortcut, and a mid-turn query caches it.
+        map.update_turn(427)
+        map.reset_wrong_undiscovered_fog_guess(blocker)
+        self.assertFalse(blocker.isObstacle)
+        self.assertEqual(5, map.distance_mapper.get_distance_between(enemyGeneralTile, start))
+
+        map.update_turn(428)
+        map.update_visible_tile(7, 2, TILE_OBSTACLE, 0)
+        map.update_reachable()
+        self.assertTrue(blocker.isUndiscoveredObstacle)
+
+        distances = map.distance_mapper.get_tile_dist_matrix(enemyGeneralTile)
+        path = LoopDetector(map)._walk_downhill(distances, start, enemyGeneralTile)
+        self.assertEqual(closedDistance, len(path) - 1)

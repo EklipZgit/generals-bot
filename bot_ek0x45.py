@@ -632,7 +632,7 @@ class EklipZBot(object):
         self.info_render_flow_expand: bool = True
         self.info_render_enemy_vision_data: bool = False
         # TODO TODO
-        self.info_render_flow_analysis: bool = True
+        self.info_render_flow_analysis: bool = False
         """Render FlowAnalyzer min/max gather values on tiles: topRight=moves, midRight=army, bottomRight=capPoints, bottomMidLeft=depth."""
 
     def __repr__(self):

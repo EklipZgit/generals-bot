@@ -332,3 +332,98 @@ class OffenseAnalyzerTests(TestBase):
                     self.assertIsNotNone(path)
                     self.assertEqual(map.At(enemyX, 0), path.tail.tile)
                     self.assertEqual(7, path.length)
+
+    def test_should_avoid_contested_tiles_on_low_chance_quick_kill(self) -> None:
+        """Send the attacking stack around the opponent without taking the contested shortcut."""
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_avoid_contested_tiles_on_low_chance_quick_kill___PxTjpeGda---0--143.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_avoid_contested_tiles_on_low_chance_quick_kill___PxTjpeGda---0--143.truemap.txtmap'
+        variants = [
+            (
+                'recorded',
+                '9,10->9,11->11,11  16,7->15,7  17,7->17,6  9,15->8,15  11,16->10,16  11,17->12,17',
+                '10,9->11,9->11,10->14,10->14,11->15,11->15,12',
+                ((14, 11), (15, 11)),
+                ((15, 12),),
+            ),
+            (
+                'chase',
+                '9,10->9,11->14,11  16,7->15,7  17,7->17,6',
+                '10,9->11,9->11,10->14,10->14,9->16,9',
+                ((14, 9), (15, 9)),
+                ((16, 9), (15, 8)),
+            ),
+        ]
+        for enPathName, enPath, frProof, followup, exits in variants:
+            with self.subTest(enPath=enPathName):
+                map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 143, fill_out_tiles=True)
+                rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=143)
+                # The snapshot has the pre-move board but the post-selection route cursor.
+                # Restore the unexecuted hop from the recorded t142 route before resuming t143.
+                route_key = 'bot_stealth_committed_route'
+                _, _, remaining_route = rawMap.resume_data[route_key].partition('] ')
+                rawMap.resume_data[route_key] = f'[0a 23t] 10,9->{remaining_route}'
+
+                self.enable_search_time_limits_and_disable_debug_asserts()
+                simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+                # replay moves for the 8 turns after turn 143
+                # simHost.queue_player_moves_str(general.player, '10,9->11,9->11,11  0,2->0,3  13,11->14,11->14,10  1,6->2,6  8,8->8,9')  # replay line for Human.exe
+                simHost.queue_player_moves_str(enemyGeneral.player, enPath)
+                # proof: the branch-specific safe continuation avoids the contested shortcut.
+                # simHost.queue_player_moves_str(general.player, frProof)
+                simHost.set_move_assertions([
+                    ((10, 9), (11, 9)),
+                    (11, 10),
+                    (12, 10),
+                    (13, 10),
+                    (14, 10),
+                    *followup,
+                    (followup[-1], exits),
+                ])
+                launch_army = map.At(10, 9).army
+                self.get_debug_render_bot(simHost, general.player)
+
+                self.begin_capturing_logging()
+                simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=8)
+                self.assertNoFriendliesKilled(map, general)
+                exit_tile = max(
+                    (map.At(*coords) for coords in exits),
+                    key=lambda tile: tile.army if tile.player == general.player else -1,
+                )
+                self.assertOwned(general.player, exit_tile)
+                self.assertGreater(exit_tile.army, launch_army // 2)
+
+    def test_should_quick_kill_through_a_survivable_blocker(self) -> None:
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_quick_kill_through_a_survivable_blocker___fO2SQUz32---1--190.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_quick_kill_through_a_survivable_blocker___fO2SQUz32---1--190.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 190, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=190)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 9 turns after turn 190
+        simHost.queue_player_moves_str(enemyGeneral.player, '15,9->15,10->16,10->15,10->15,11  3,10->3,9  12,6->13,6  6,10->6,9  3,11->2,11  4,12->4,13')  # replay moves: zzd_bot release
+        # simHost.queue_player_moves_str(general.player, '15,8->15,7->16,7->15,7  none  15,7->15,12')  # replay line for Human.exe
+        # proof: the direct attack has enough army to fight through the blocker.
+        # simHost.queue_player_moves_str(general.player, '15,8->15,14->17,14->17,15')
+        simHost.set_move_assertions([
+            ((15, 8), (15, 9)),
+            (15, 10),
+            (15, 11),
+            (15, 12),
+            (15, 13),
+            # Either corner keeps the same capture timing.
+            ((15, 13), [(15, 14), (16, 13)]),
+            ([(15, 14), (16, 13)], (16, 14)),
+            (17, 14),
+            (17, 15),
+        ])
+        self.get_debug_render_bot(simHost, general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=9)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertOwned(general.player, enemyGeneral)
+        self.assertEqual(general.player, winner)

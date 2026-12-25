@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import BotModules as BM
 import logbook
 import SearchUtils
+from Army import Army
 from base.client.map import Tile
 import typing
 
@@ -27,6 +28,50 @@ class FfaClearKillCandidate:
 
 
 class BotStateQueries:
+    @staticmethod
+    def forward_tactical_sources(bot: EklipZBot) -> list[Tile]:
+        """Existing large armies plus a still capture-capable stack we just moved in enemy land."""
+        sources = set(bot.largePlayerTiles)
+        last_move = bot._map.players[bot._map.player_index].last_move
+        if last_move is not None:
+            _, dest, _ = last_move
+            if (dest is not None and dest.player == bot._map.player_index and dest.army > 1
+                    and (territory := bot.territories.get_tile_territory(dest)) >= 0
+                    and not bot._map.is_player_on_team_with(territory, dest.player)
+                    and any(not bot._map.is_tile_on_team_with(tile, dest.player)
+                            and not tile.isObstacle and not tile.isNotPathable and tile.army < dest.army - 1
+                            for tile in dest.movable)):
+                sources.add(dest)
+        return sorted(sources, key=lambda tile: tile.tile_index)
+
+    @staticmethod
+    def forward_tactical_blockers(
+            bot: EklipZBot, source: Tile, target: int, unattackable: typing.AbstractSet[int] = frozenset(),
+    ) -> tuple[Army, ...]:
+        """Return nearby, reachable enemy stacks too large to be ordinary ungathered fog tiles."""
+        max_contact_distance = 10
+        fog_queue_max: dict[int, int] = {}
+        nearby: list[Army] = []
+        for army in bot.armyTracker.armies.values():
+            player = army.player
+            tile = army.tile
+            blocker_size = army.value + 1  # Army.value excludes the one that cannot move.
+            if (army.scrapped or player < 0 or player in unattackable or bot._map.players[player].dead
+                    or not bot._map.is_player_on_team_with(player, target)
+                    or army.value <= 0 or blocker_size * 2 < source.army
+                    or abs(source.x - tile.x) + abs(source.y - tile.y) > max_contact_distance
+                    or not (tile.visible or (army.last_seen_turn > 0 and 0 < bot._map.turn - army.last_seen_turn <= 5))):
+                continue
+            if player not in fog_queue_max:
+                fog_queue_max[player] = bot.opponent_tracker.get_player_gather_queue(player).cur_max_tile_size
+            if blocker_size > fog_queue_max[player]:
+                nearby.append(army)
+        if not nearby:
+            return ()
+        distances = SearchUtils.build_distance_map_matrix_with_max_depth(bot._map, (source,), max_contact_distance)
+        return tuple(sorted((army for army in nearby if distances[army.tile] <= max_contact_distance),
+                            key=lambda army: army.tile.tile_index))
+
     @staticmethod
     def is_all_in(bot: EklipZBot):
         return bot.is_all_in_losing or bot.is_all_in_army_advantage or bot.all_in_city_behind

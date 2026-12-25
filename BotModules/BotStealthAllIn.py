@@ -14,6 +14,7 @@ import logbook
 import Gather
 import SearchUtils
 from Algorithms import WatchmanRouteUtils
+from Behavior.OffenseAnalyzer import OffenseAnalysisMove, OffenseEvasionResult
 from BotModules.BotCombatOps import BotCombatOps
 from BotModules.BotDefense import BotDefense
 from BotModules.BotRepetition import BotRepetition
@@ -79,6 +80,8 @@ class StealthAllInState:
     """True while committed_route is a truncated safe-front segment that must re-check on completion."""
     is_desperation_dive: bool = False
     """True when this plan gave up verifying the kill and committed the route anyway (losing all-in)."""
+    is_offensive_evasion: bool = False
+    """True while following a constrained safe-candidate path rather than blind WRP replay."""
     is_relaxed_dive: bool = False
     """True while the plan is rebased onto a forward stack that already passes the relaxed
     losing-all-in kill check (predicted general stack, not full projected fog defense)."""
@@ -360,6 +363,16 @@ class BotStealthAllIn:
                 candidates,
                 threat)
         route_length = wrp_path.length if wrp_path is not None else 0
+        # Tests/test_OffenseAnalyzer.py::OffenseAnalyzerTests.test_should_open_evasion_instead_of_diving_through_blocker:
+        # A blocker need not reach the general to intercept this hunt's first hop.
+        first_move = wrp_path.get_first_move() if wrp_path is not None else None
+        if first_move is not None:
+            evasion = bot.offense_micro_results.get(first_move.source)
+            if (evasion is not None
+                    and evasion.overlay.target_player == enemy_player
+                    and evasion.enemy_contact_turns[first_move.dest] <= 1):
+                bot.viewInfo.add_info_line(f'Hunt rejected: {first_move.dest} contested')
+                wrp_path = None
         route_safety = (
             BotStealthAllIn._evaluate_route_safety(
                 bot,
@@ -1525,6 +1538,56 @@ class BotStealthAllIn:
                     bot.curPathPrio = -1
                 return defense_move
 
+        # Tests/test_OffenseAnalyzer.py::OffenseAnalyzerTests.test_should_avoid_contested_tiles_on_low_chance_quick_kill:
+        # Correct a committed low-chance candidate route before the wall detour can codify a
+        # contested shortcut. Safe hops remain committed when no replacement is actionable.
+        analysis: OffenseEvasionResult | None = None
+        low_analysis_active = False
+        if not state.is_desperation_dive and bot.targetPlayer >= 0:
+            analysis = bot.offense_micro_results.get(head_tile)
+            if state.is_offensive_evasion and (analysis is None or analysis.safe_kill_paths is None):
+                enemy_player = bot.targetPlayer
+                candidates = tuple(bot.alt_en_gen_positions[enemy_player])
+                fog_reserve = bot.opponent_tracker.get_approximate_fog_army_risk(enemy_player, cityLimit=None, inTurns=0)
+                tracked_army = bot.armyTracker.get_recently_tracked_fog_army_amount(enemy_player)
+                analysis = BotCombatOps.analyze_low_chance_quick_kill(
+                    bot, head_tile, enemy_player, candidates, defense_critical_tiles,
+                    max(route.length, bot.board_analysis.inter_general_distance // 2),
+                    max(1, fog_reserve - tracked_army), 0.5,
+                )
+            if (analysis is not None and analysis.safe_kill_paths is not None
+                    and analysis.overlay.target_player == bot.targetPlayer):
+                low_analysis_active = True
+                safe_paths = analysis.safe_kill_paths
+                safe_next = (next_move.dest in analysis.friendly_abusable
+                             and analysis.enemy_contact_turns[next_move.dest] > 1)
+                # Keep a safe committed hop unless there is new information making a
+                # replacement actionable; never turn around just because the list reorders.
+                target = route.tail.tile
+                lost_target = state.is_offensive_evasion and (
+                    target.discovered or target.isObstacle
+                    or not bot.armyTracker.valid_general_positions_by_player[bot.targetPlayer][target]
+                    or not bot._map.is_tile_on_team_with(target, bot.targetPlayer)
+                )
+                if not safe_next or (lost_target and safe_paths):
+                    replacement_paths = {
+                        target: path for target, path in safe_paths.items()
+                        if (path.tileSet - {path.start.tile}).isdisjoint(defense_critical_tiles)
+                    }
+                    replacement = BotCombatOps.best_safe_quick_kill(replacement_paths)
+                    if replacement is not None:
+                        route = state.committed_route = replacement.clone()
+                        state.is_offensive_evasion = True
+                        state.is_truncated_front = False
+                        state.committed_route_army_snapshot = BotStealthAllIn._snapshot_route_enemy_army(bot, route)
+                        next_move = route.get_first_move()
+                        assert next_move is not None
+                        reason = 'avoid contest' if not safe_next else 'target no longer plausible'
+                        bot.viewInfo.add_info_line(f'Stealth detour {next_move.dest}: {reason}')
+                    elif not safe_next:
+                        BotStealthAllIn._abort_committed_route(bot, 'offense_contested_no_safe_kill')
+                        return None
+
         # Tests/test_AllIn.py::AllInTests.test_should_keep_diving_general_candidates_after_revealing_empty_tile:
         # the route was priced off what we knew at commit time; committed replay is blind,
         # so when vision reveals a large enemy stack sitting ON the remaining route that
@@ -1570,12 +1633,18 @@ class BotStealthAllIn:
                     and (rejoin_index in wall_index_set
                          or route_tiles[rejoin_index] == detour_start)):
                 rejoin_index += 1
+            detour_blocked = wall_tiles
+            if first_wall == 1 and low_analysis_active and analysis is not None:
+                detour_blocked = wall_tiles | {
+                    tile for tile in bot._map.tiles_by_index
+                    if tile not in analysis.friendly_abusable
+                }
             detour = BotStealthAllIn._find_wall_detour(
                 bot,
                 detour_start,
                 wall_tile,
                 route_tiles[rejoin_index] if rejoin_index < len(route_tiles) else None,
-                wall_tiles,
+                detour_blocked,
                 wall_min)
             if detour is not None:
                 new_route = Path()
@@ -1618,6 +1687,8 @@ class BotStealthAllIn:
         bot.viewInfo.add_info_line(
             f"STEALTH_ALLIN_ROUTE_MOVE turn={bot._map.turn} "
             f"move={next_move} remaining={route.length} replay=False")
+        if state.is_offensive_evasion and low_analysis_active and analysis is not None:
+            return OffenseAnalysisMove(next_move, analysis.overlay)
         return next_move
 
     @staticmethod
@@ -1677,6 +1748,10 @@ class BotStealthAllIn:
                 bot, resume_data.get('bot_stealth_is_truncated_front', 'False')),
             is_desperation_dive=BotStateQueries.parse_bool(
                 bot, resume_data.get('bot_stealth_is_desperation_dive', 'False')),
+            # Tests/test_OffenseAnalyzer.py::OffenseAnalyzerTests.test_should_avoid_contested_tiles_on_low_chance_quick_kill:
+            # constrained-candidate execution is decision-relevant committed-route state.
+            is_offensive_evasion=BotStateQueries.parse_bool(
+                bot, resume_data.get('bot_stealth_is_offensive_evasion', 'False')),
             committed_route_army_snapshot=(
                 BotStealthAllIn._parse_route_army_snapshot(
                     bot,

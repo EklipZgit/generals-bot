@@ -85,7 +85,8 @@ class StealthAllInResumeTests(TestBase):
             used_normal_gather_fallback_turns=2,
             generation=3,
             is_undefendable_hunt=False,
-            is_truncated_front=True)
+            is_truncated_front=True,
+            is_offensive_evasion=True)
         bot.stealth_all_in_generation = 7
 
         resumeData = TextMapLoader.load_data_from_string(
@@ -113,6 +114,7 @@ class StealthAllInResumeTests(TestBase):
         self.assertEqual(2, restored.used_normal_gather_fallback_turns)
         self.assertFalse(restored.is_undefendable_hunt)
         self.assertTrue(restored.is_truncated_front)
+        self.assertTrue(restored.is_offensive_evasion)
         self.assertIsNone(restored.wrp_job)
         self.assertIsNone(restored.last_route_move)
 

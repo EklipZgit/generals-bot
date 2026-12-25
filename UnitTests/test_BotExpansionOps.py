@@ -760,7 +760,7 @@ class OffensiveMicroDiscoveryTests(TestBase):
 
     # 9x5 board (5-char cells): our general (0,0), enemy general (8,0), a35 OM
     # source (5,2), enemy stacks at (6,3) near / (5,3) adjacent / (8,4) unused,
-    # and a20 at (0,4) which is below BotProbeHunt.PROBE_MIN_ARMY.
+    # and a20 at (0,4) which is neither large nor recently moved.
     _OM_CELLS = {
         (0, 0): 'aG1', (8, 0): 'bG1',
         (5, 2): 'a35',
@@ -787,6 +787,7 @@ class OffensiveMicroDiscoveryTests(TestBase):
             blocker_values: dict[Tile, int],
             large_tiles: list[Tile],
             last_seen_turn: int = 0,
+            fog_max: int = 0,
     ) -> tuple[SimpleNamespace, list[str]]:
         general = map.generals[map.player_index]
         board = BoardAnalyzer(map, general, None)
@@ -803,7 +804,7 @@ class OffensiveMicroDiscoveryTests(TestBase):
             _map=map,
             armyTracker=tracker,
             board_analysis=board,
-            opponent_tracker=SimpleNamespace(),
+            opponent_tracker=SimpleNamespace(get_player_gather_queue=lambda player: SimpleNamespace(cur_max_tile_size=fog_max)),
             perf_timer=timer,
             territories=SimpleNamespace(get_tile_territory=lambda tile: 1, territoryMap=None),
             largePlayerTiles=large_tiles,
@@ -819,7 +820,7 @@ class OffensiveMicroDiscoveryTests(TestBase):
         map, _, _ = self._load_om_map()
         src = map.At(5, 2)
         too_small = map.At(0, 4)
-        bot, _ = self._om_bot(map, {map.At(6, 3): 11}, [src, too_small])
+        bot, _ = self._om_bot(map, {map.At(6, 3): 18}, [src])
 
         with patch.object(BotExpansionOpsModule.BotStateQueries, 'get_ffa_unattackable_players', return_value=None):
             BotExpansionOpsModule.BotExpansionOps._discover_offensive_micro(bot, set())
@@ -827,7 +828,7 @@ class OffensiveMicroDiscoveryTests(TestBase):
             self.assertIsNotNone(result)
             self.assertGreater(len(result.options), 0)
             self.assertTrue(all(not option.is_kill_threat for option in result.options))
-            # a20 is below PROBE_MIN_ARMY and must never be analyzed.
+            # a20 is neither large nor the stack we just moved, so it is not analyzed.
             self.assertNotIn(too_small, bot.offense_micro_results)
 
             # Same-turn rebuild reuses the cached result object.
@@ -837,17 +838,18 @@ class OffensiveMicroDiscoveryTests(TestBase):
     def test_discover_offensive_micro_caches_zero_option_result(self) -> None:
         map, _, _ = self._load_om_map()
         src = map.At(5, 2)
-        # An adjacent super-stack contests every tile the source could reach: the
-        # analysis still runs and caches, just with zero published options.
-        bot, _ = self._om_bot(map, {map.At(5, 3): 60}, [src])
+        blocker = map.At(5, 3)
+        # Every departure except the occupied tile is reserved: there is no escape.
+        blocked = set(src.movable) - {blocker}
+        bot, _ = self._om_bot(map, {blocker: 60}, [src])
 
         with patch.object(BotExpansionOpsModule.BotStateQueries, 'get_ffa_unattackable_players', return_value=None):
-            BotExpansionOpsModule.BotExpansionOps._discover_offensive_micro(bot, set())
+            BotExpansionOpsModule.BotExpansionOps._discover_offensive_micro(bot, blocked)
             result = bot.offense_micro_results.get(src)
             self.assertIsNotNone(result)
             self.assertEqual(0, len(result.options))
 
-            BotExpansionOpsModule.BotExpansionOps._discover_offensive_micro(bot, set())
+            BotExpansionOpsModule.BotExpansionOps._discover_offensive_micro(bot, blocked)
             self.assertIs(result, bot.offense_micro_results[src])
 
     def test_discover_offensive_micro_rejects_weak_and_stale_blockers(self) -> None:
@@ -862,7 +864,7 @@ class OffensiveMicroDiscoveryTests(TestBase):
         map, _, _ = self._load_om_map()
         stale_tile = map.At(6, 3)
         stale_tile.visible = False
-        bot, _ = self._om_bot(map, {stale_tile: 11}, [map.At(5, 2)], last_seen_turn=4)
+        bot, _ = self._om_bot(map, {stale_tile: 18}, [map.At(5, 2)], last_seen_turn=4)
         with patch.object(BotExpansionOpsModule.BotStateQueries, 'get_ffa_unattackable_players', return_value=None):
             BotExpansionOpsModule.BotExpansionOps._discover_offensive_micro(bot, set())
         self.assertNotIn(map.At(5, 2), bot.offense_micro_results)
@@ -871,12 +873,45 @@ class OffensiveMicroDiscoveryTests(TestBase):
         map, _, _ = self._load_om_map()
         fresh_tile = map.At(6, 3)
         fresh_tile.visible = False
-        bot, _ = self._om_bot(map, {fresh_tile: 11}, [map.At(5, 2)], last_seen_turn=5)
+        bot, _ = self._om_bot(map, {fresh_tile: 18}, [map.At(5, 2)], last_seen_turn=5)
         with patch.object(BotExpansionOpsModule.BotStateQueries, 'get_ffa_unattackable_players', return_value=None):
             BotExpansionOpsModule.BotExpansionOps._discover_offensive_micro(bot, set())
         result = bot.offense_micro_results.get(map.At(5, 2))
         self.assertIsNotNone(result)
         self.assertGreater(len(result.options), 0)
+
+    def test_discover_offensive_micro_keeps_moved_capture_capable_stack(self) -> None:
+        """A recently moved capture-capable stack is a tactical source even below the large-tile list."""
+        cases = [
+            ('moved blocker above fog max analyzes', 7, 4, 4, True, False, True),
+            ('fog-max-sized blocker does not analyze', 7, 4, 5, True, False, False),
+            ('blocker below half source does not analyze', 7, 2, 0, True, False, False),
+            ('not moved and not large does not analyze', 7, 4, 4, False, False, False),
+            ('below-thirty large source analyzes at equal half', 20, 9, 9, False, True, True),
+        ]
+        for name, source_army, blocker_value, fog_max, moved, large, expect_analysis in cases:
+            with self.subTest(case=name):
+                map, _, _ = self._load_om_map()
+                src = map.At(5, 2)
+                src.army = source_army
+                blocker_tile = map.At(6, 3)
+                if moved:
+                    map.players[map.player_index].last_move = (map.At(4, 2), src, True)
+                bot, _ = self._om_bot(
+                    map,
+                    {blocker_tile: blocker_value},
+                    [src] if large else [],
+                    fog_max=fog_max,
+                )
+                with patch.object(BotExpansionOpsModule.BotStateQueries, 'get_ffa_unattackable_players', return_value=None):
+                    BotExpansionOpsModule.BotExpansionOps._discover_offensive_micro(bot, set())
+                result = bot.offense_micro_results.get(src)
+                if expect_analysis:
+                    self.assertIsNotNone(result)
+                    if hasattr(result.overlay, 'enemy_sources'):
+                        self.assertIn(blocker_tile, result.overlay.enemy_sources)
+                else:
+                    self.assertIsNone(result)
 
     def test_build_expansion_plan_reserves_om_source_and_offers_options(self) -> None:
         _FakeFlowExpander.instances.clear()
@@ -888,7 +923,7 @@ class OffensiveMicroDiscoveryTests(TestBase):
         timer.begin_move(map.turn)
         tracker = ArmyTracker(map, timer, None)
         blocker = Army(map.At(6, 3))
-        blocker.value = 11
+        blocker.value = 18
         tracker.armies[map.At(6, 3)] = blocker
         info_lines: list[str] = []
         flow_plan = _PlanOption('om_flow', 8.8)
@@ -905,7 +940,9 @@ class OffensiveMicroDiscoveryTests(TestBase):
             _map=map,
             armyTracker=tracker,
             board_analysis=board,
-            opponent_tracker=SimpleNamespace(did_player_already_attack_this_round=lambda player: False),
+            opponent_tracker=SimpleNamespace(
+                did_player_already_attack_this_round=lambda player: False,
+                get_player_gather_queue=lambda player: SimpleNamespace(cur_max_tile_size=0)),
             timings=SimpleNamespace(cycleTurns=50, launchTiming=30, get_turn_in_cycle=lambda turn: turn % 50),
             city_expand_plan=None,
             perf_timer=timer,

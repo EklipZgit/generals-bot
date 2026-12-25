@@ -887,6 +887,9 @@ class BotRendering:
             data.append(f'bot_stealth_is_undefendable_hunt={stealthState.is_undefendable_hunt}')
             data.append(f'bot_stealth_is_truncated_front={stealthState.is_truncated_front}')
             data.append(f'bot_stealth_is_desperation_dive={stealthState.is_desperation_dive}')
+            # Tests/test_OffenseAnalyzer.py::OffenseAnalyzerTests.test_should_avoid_contested_tiles_on_low_chance_quick_kill:
+            # a mid-route txtmap resume must retain whether execution is constrained by offensive evasion.
+            data.append(f'bot_stealth_is_offensive_evasion={stealthState.is_offensive_evasion}')
             data.append(f'bot_stealth_gather_fallback_turns={stealthState.used_normal_gather_fallback_turns}')
             # Tests/test_AllIn.py::AllInTests.test_should_keep_diving_general_candidates_after_revealing_empty_tile:
             # mid-route resumes need the commit-time army baseline so a wall revealed between

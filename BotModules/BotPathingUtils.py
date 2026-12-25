@@ -6,6 +6,7 @@ import typing
 import BotModules as BM
 import SearchUtils
 from Behavior.ArmyInterceptor import InterceptionOptionInfo
+from BehaviorAlgorithms.LaunchPlanOption import CommittedFogLaunch
 from BotModules.BotStateQueries import BotStateQueries
 from BotModules.BotRepetition import BotRepetition
 from DangerAnalyzer import ThreatObj
@@ -76,6 +77,20 @@ class BotPathingUtils:
 
         if bot.curPath is None:
             return (False, None)
+
+        if isinstance(bot.curPath, CommittedFogLaunch):
+            path = bot.curPath
+            reason = BM.BotExpansionOps.BotExpansionOps.get_fog_launch_invalid_reason(bot, path, defenseCriticalTileSet)
+            if reason is not None:
+                bot.viewInfo.add_info_line(f'FOG replan: {reason}')
+                bot.curPath = None
+                bot.curPathPrio = -1
+                return (False, None)
+            move = path.get_first_move()
+            if move is not None:
+                if path.length == path.contact.march_moves:
+                    BM.BotExpansionOps.BotExpansionOps.mark_fog_launch_departure(bot, path)
+                return (True, move)
 
         nextMove = bot.curPath.get_first_move()
 

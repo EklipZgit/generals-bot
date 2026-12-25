@@ -1,0 +1,59 @@
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+a1             M         M    M    a3   a3   a3        M    M                             M
+a1   M    a1   a1   a2   a2   a2   a3   M    a3   a2                  M         M         M
+a1   a1   a1   M    a2   a2   a2   a2   a2   a2   a2   a1   a1   M    M                        M
+a1   a1   a1   M    a2   a2   a2   M              M    a1   C48            M
+a3   aG5  a1   a1   a1   a1   M         M    M         a1   a2             M    b4   b2
+a3   M    aC4  M    a2   M                   M    M    a4   a2        a2   b3   b4   b2        M
+a3   a1   a1   a1   M                        b2        M    a3   a3   a2   b4        b2   a3
+a3   a1   M    M                   M    M    b1   b2   M    C48  a2   a3   a3   a3   b2   b3
+a3   a1   a1   a1   a1   a1   a3   a2   a4   C48  b3   M         a2   M    b4   b2   b2   b1   b1
+a4   C47  a106 a1   M    a2   a3   a2   a2   a1   b4   b4   M    a2   b2   b2   b2   b2   M    b1
+a2   a1   a1   a1   a1   a1   M    a2   a2   a5   M    a3   b4   b3   b3   M    b2   M    b1   b1
+M    a1   b96  b1   b1   b1   b1   b1   b1   b1   b1   b1   b1   b1   b1   b2   b2   M    b1   b1
+M    M    C47       a1   a1   b1   M    M    b2   b2   a2   b4   M    bC7  b1   b1   b1   b1   b3
+          M    M    a1   M         M    M    M    b2   b2   a2   b2   b2   b3   M    M    b1   b3
+               a3   a2        M    b2   b2   b2   b2   b3   a2   M    b2   b2   M    M    b1   M
+                    M         M    b2   b2   b3   b3   b3   a2   a2   M    b2   b3   b3   b1   M
+M         M                        C48  b2   C47  b2   b3        C42  b1   b1   b1   b1   bG11 b3
+     M                             b4   b2        b2   a3   a1   a1   b1   b1   b1   b1   b2   M
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+turn=441
+player_index=0
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=1
+mode=1v1
+aUsername=Human.exe
+aStars=76
+aScore=305
+aTiles=103
+aStandingArmy=202
+aCityCount=2
+aGeneral=1,4
+aDead=False
+aLeftGame=False
+aLeftGameTurn=-1
+aAggressionFactor=0
+aDelta25Tiles=0
+aDelta25Score=-18
+aCityGainedTurn=0
+aCityLostTurn=0
+aLastSeenMoveTurn=441
+aKnowsKingLocation=False
+bUsername=zzd_bot EK
+bStars=70
+bScore=304
+bTiles=99
+bStandingArmy=205
+bCityCount=2
+bGeneral=18,16
+bDead=False
+bLeftGame=False
+bLeftGameTurn=-1
+bAggressionFactor=558.5
+bDelta25Tiles=7
+bDelta25Score=-19
+bCityGainedTurn=330
+bCityLostTurn=0
+bLastSeenMoveTurn=441
+bKnowsKingLocation=False

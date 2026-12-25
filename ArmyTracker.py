@@ -2009,7 +2009,10 @@ class ArmyTracker(object):
                 logbook.info(f'(TEMP NOT IG???) IGNORING maps determined unexplained emergence of {emergedAmount} by player {emergingPlayer} on tile {repr(tile)} because it was a discovered city..?')
                 # continue
 
-            if existingArmy and existingArmy.player == tile.player and existingArmy.value + 1 > tile.army:
+            # Tests/test_ArmyTracker.py::ArmyTrackerTests.test_should_clear_fog_source_on_positive_reveal_below_prediction -
+            # A stale prediction can exceed the visible stack even when the delta shows an arrival.
+            # Only a negative delta can justify pushing the tracked army back into fog.
+            if emergedAmount < 0 and existingArmy and existingArmy.player == tile.player and existingArmy.value + 1 > tile.army:
                 logbook.info(f'TODO CHECK IF EVER CALLED splitting existingArmy back into fog 2 - emerged {emergedAmount} by player {emergingPlayer} on tile {repr(tile)} because it appears to have been a move INTO fog. Will be tracked via emergence.')
                 self.try_split_fogged_army_back_into_fog(existingArmy, trackingArmies)
                 skip.add(tile)

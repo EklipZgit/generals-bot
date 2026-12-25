@@ -15,14 +15,8 @@ if typing.TYPE_CHECKING:
 
 
 @dataclass(slots=True)
-class InferredGeneralClearKillCandidate:
-    """
-    Viable inferred-general clear-kill evaluation for one enemy whose general location is
-    unknown, produced by BotStateQueries._eval_inferred_general_clear_kill. Carries the found
-    attack path stats plus the conservative hunt budget derived from how far the enemy's
-    remaining valid-general region extends past that path, so
-    get_ffa_clear_kill_enemy_player can pick the best opportunity deterministically.
-    """
+class FfaClearKillCandidate:
+    """A viable clear-kill path and its projected fog defense at arrival."""
     player_index: int
     path_length: int
     path_value: float
@@ -98,40 +92,36 @@ class BotStateQueries:
     @staticmethod
     def get_ffa_clear_kill_enemy_player(bot: EklipZBot) -> int:
         """
-        Returns the one enemy player we can clearly kill right now while exclusive targeting is
-        active: their general location is known, we have a decisive standing-army advantage over
-        them, and their general is reachable within ~12 turns. -1 if nobody qualifies.
+        Returns the enemy we can clearly kill while exclusive targeting is active, or -1.
+        Known generals within 12 turns of ours keep priority, but both known and inferred
+        targets require a concrete attack path that beats projected fog defense at arrival.
 
-        Tests/test_FFA.py::test_should_snap_kill_nearby_ffa_general_after_enemy_army_loss: enemies
-        whose general location is UNKNOWN but who are still seen and alive also qualify when their
-        remaining valid-general region is small and can be hunted inside a conservative 10-turn
-        army budget - see _eval_inferred_general_clear_kill. A known-general clear kill keeps
-        priority; the inferred branch only fills the gap for enemies the bot cannot yet pinpoint.
+        Tests/test_FFA.py::test_should_snap_kill_nearby_ffa_general_after_enemy_army_loss:
+        Unknown generals can also qualify when their candidate region fits the hunt budget.
         @param bot:
         @return:
         """
         bestPlayer = -1
-        bestArmyRatio = 1.3
-        inferredBest: InferredGeneralClearKillCandidate | None = None
-        ourStats = bot._map.get_team_stats(bot._map.player_index)
+        bestKnownKey: tuple[float, int, int] | None = None
+        inferredBest: FfaClearKillCandidate | None = None
         for player in bot._map.players:
             if player.dead or player.index == bot._map.player_index or player.index in bot._map.teammates or len(player.tiles) == 0:
                 continue
             enGen = bot._map.generals[player.index]
             if enGen is not None and enGen.isGeneral:
-                enStats = bot._map.get_team_stats(player.index)
-                if enStats.standingArmy <= 0:
+                if bot._map.get_distance_between(bot.general, enGen) > 12:
                     continue
-                armyRatio = ourStats.standingArmy / enStats.standingArmy
-                genDist = bot._map.get_distance_between(bot.general, enGen)
-                if genDist > 12:
-                    continue
-                if armyRatio >= bestArmyRatio:
-                    bestArmyRatio = armyRatio
-                    bestPlayer = player.index
+                # UnitTests/test_FfaClearKill.py::FfaClearKillTests.test_known_general_rejects_missing_or_outmatched_attack_path:
+                # A nearby general still needs a route with enough army left at arrival.
+                known = BotStateQueries._eval_ffa_clear_kill(bot, player.index, knownGeneral=enGen)
+                if known is not None:
+                    knownKey = (max(0, known.fog_risk) - known.path_value, known.hunt_turns, known.player_index)
+                    if bestKnownKey is None or knownKey < bestKnownKey:
+                        bestKnownKey = knownKey
+                        bestPlayer = player.index
                 continue
 
-            inferred = BotStateQueries._eval_inferred_general_clear_kill(bot, player.index)
+            inferred = BotStateQueries._eval_ffa_clear_kill(bot, player.index)
             if inferred is None:
                 continue
             if inferredBest is None:
@@ -154,39 +144,36 @@ class BotStateQueries:
         return -1
 
     @staticmethod
-    def _eval_inferred_general_clear_kill(bot: EklipZBot, playerIndex: int) -> InferredGeneralClearKillCandidate | None:
-        """
-        Tests/test_FFA.py::test_should_snap_kill_nearby_ffa_general_after_enemy_army_loss
-        UnitTests/test_FfaClearKill.py: evaluates an alive, seen enemy whose general location
-        is unknown as an FFA clear-kill candidate. The enemy's remaining valid-general region
-        (ArmyTracker.valid_general_positions_by_player) must be nonempty and at most 12 tiles,
-        a friendly stack >5 must sit within manhattan 10 of some candidate, and a real
-        assembled-force path to the region must exist. The region must also be localized
-        enough to hunt inside a conservative 10-turn budget: huntTurns =
-        path.length + 2*maxExtraDistance, where maxExtraDistance is the farthest any candidate
-        sits from the found path; the projected fog army risk is evaluated at huntTurns and
-        the path's army must still exceed it after paying 2*maxExtraDistance army for the
-        diversion, so broad, scattered, or unreachable regions cannot qualify.
-        @param bot:
-        @param playerIndex: enemy player index with unknown general location.
-        @return: InferredGeneralClearKillCandidate or None if not viable.
-        """
-        candidates = [t for t in bot.armyTracker.valid_general_positions_by_player[playerIndex]]
-        if len(candidates) == 0 or len(candidates) > 12:
-            return None
+    def _eval_ffa_clear_kill(
+            bot: EklipZBot,
+            playerIndex: int,
+            knownGeneral: Tile | None = None) -> FfaClearKillCandidate | None:
+        """Find a route that beats the enemy's fog budget at the time of the kill.
 
-        hasNearbyStack = False
-        for stack in bot._map.players[bot.general.player].tiles:
-            if stack.army <= 5:
-                continue
-            for candidate in candidates:
-                if abs(stack.x - candidate.x) + abs(stack.y - candidate.y) <= 10:
-                    hasNearbyStack = True
+        A known general is the sole target. For an inferred general, require a local
+        stack and a compact candidate region and budget extra turns and army to hunt it.
+        """
+        if knownGeneral is not None:
+            candidates = [knownGeneral]
+            maxTurns = 12
+        else:
+            candidates = list(bot.armyTracker.valid_general_positions_by_player[playerIndex])
+            if len(candidates) == 0 or len(candidates) > 12:
+                return None
+            maxTurns = 10
+
+            hasNearbyStack = False
+            for stack in bot._map.players[bot.general.player].tiles:
+                if stack.army <= 5:
+                    continue
+                for candidate in candidates:
+                    if abs(stack.x - candidate.x) + abs(stack.y - candidate.y) <= 10:
+                        hasNearbyStack = True
+                        break
+                if hasNearbyStack:
                     break
-            if hasNearbyStack:
-                break
-        if not hasNearbyStack:
-            return None
+            if not hasNearbyStack:
+                return None
 
         fogRiskNow = bot.opponent_tracker.get_approximate_fog_army_risk(playerIndex, inTurns=0)
         path = SearchUtils.dest_breadth_first_target(
@@ -194,34 +181,35 @@ class BotStateQueries:
             candidates,
             targetArmy=max(1, fogRiskNow),
             maxTime=0.01,
-            maxDepth=10,
+            maxDepth=maxTurns,
             searchingPlayer=bot.general.player,
             additionalIncrement=0.5,
             noLog=True)
-        if path is None or path.length <= 0 or path.length > 10:
+        if path is None or path.length <= 0 or path.length > maxTurns:
             return None
 
         maxExtraDistance = 0
-        for candidate in candidates:
-            closestDist = None
-            for pathTile in path.tileList:
-                dist = bot._map.get_distance_between_or_none(candidate, pathTile)
-                if dist is not None and (closestDist is None or dist < closestDist):
-                    closestDist = dist
-            if closestDist is None:
-                return None
-            if closestDist > maxExtraDistance:
-                maxExtraDistance = closestDist
+        if knownGeneral is None:
+            for candidate in candidates:
+                closestDist = None
+                for pathTile in path.tileList:
+                    dist = bot._map.get_distance_between_or_none(candidate, pathTile)
+                    if dist is not None and (closestDist is None or dist < closestDist):
+                        closestDist = dist
+                if closestDist is None:
+                    return None
+                if closestDist > maxExtraDistance:
+                    maxExtraDistance = closestDist
 
-        huntTurns = path.length + 2 * maxExtraDistance
-        if huntTurns > 10:
+        huntTurns = path.length + path.requiredDelay + 2 * maxExtraDistance
+        if huntTurns > maxTurns:
             return None
 
         fogRiskAtKill = bot.opponent_tracker.get_approximate_fog_army_risk(playerIndex, inTurns=huntTurns)
         if path.value - 2 * maxExtraDistance <= max(0, fogRiskAtKill):
             return None
 
-        return InferredGeneralClearKillCandidate(
+        return FfaClearKillCandidate(
             player_index=playerIndex,
             path_length=path.length,
             path_value=path.value,

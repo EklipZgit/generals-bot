@@ -52,7 +52,7 @@ from BehaviorAlgorithms.FlowExpansionGatherOptimizer import (
 from Models.GatherTreeNode import GatherTreeNode
 from Models import Move
 from BehaviorAlgorithms.IterativeExpansion import ArmyFlowExpanderLastRun, FlowExpansionPlanOptionCollection, ITERATIVE_EXPANSION_EN_CAP_VAL
-from BehaviorAlgorithms.LaunchPlanOption import LaunchPlanOption
+from BehaviorAlgorithms.LaunchPlanOption import FogInterceptLaunchOption, LaunchPlanOption
 from Interfaces import MapMatrixInterface, TilePlanInterface
 from MapMatrix import MapMatrix
 from Path import MoveListPath, Path
@@ -3347,6 +3347,7 @@ class ArmyFlowExpanderV2:
         for opt in additional_options:
             if opt is None:
                 continue
+            required_launch = isinstance(opt, FogInterceptLaunchOption)
             # A deferred launch must fit its work after its legal start; slack before
             # then remains available for compatible work in the same solve.
             if isinstance(opt, LaunchPlanOption):
@@ -3363,7 +3364,7 @@ class ArmyFlowExpanderV2:
                 continue
 
             # Skip options with no economic value
-            if opt.econValue <= 0:
+            if opt.econValue <= 0 and not required_launch:
                 if self.log_debug:
                     logbook.info(
                         f"External option skipped non-positive econ: type={type(opt).__name__} "
@@ -3374,7 +3375,8 @@ class ArmyFlowExpanderV2:
             # cheap unconditional value gate before the threat-block scan; pricing
             # mode keeps even raw-ineligible externals so penalization below can
             # determine which were valid pricing baselines.
-            if not preserve_pricing_baselines and not _is_eligible_knapsack_option(total_turns, opt.econValue, turns):
+            if not preserve_pricing_baselines and not (
+                    required_launch or _is_eligible_knapsack_option(total_turns, opt.econValue, turns)):
                 continue
 
             if self._is_plan_blocked_by_threat_blocking_tiles(opt):
@@ -3395,7 +3397,7 @@ class ArmyFlowExpanderV2:
             # penalty when the plan is selected downstream.
             recapture_penalty = ExpandUtils.get_tile_plan_recapture_penalty(self.map, opt, self.map.player_index)
             penalized_econ = opt.econValue - recapture_penalty
-            if penalized_econ <= 0:
+            if penalized_econ <= 0 and not required_launch:
                 if self.log_debug:
                     logbook.info(
                         f"External option skipped non-positive penalized econ: type={type(opt).__name__} "
@@ -3406,7 +3408,7 @@ class ArmyFlowExpanderV2:
             # but positive externals only survive as metadata wrappers (the
             # solver feed rejects them into pricing_baselines downstream), so
             # skip building the tile footprint we would never use.
-            eligible = _is_eligible_knapsack_option(total_turns, penalized_econ, turns)
+            eligible = required_launch or _is_eligible_knapsack_option(total_turns, penalized_econ, turns)
             if not eligible and not preserve_pricing_baselines:
                 continue
 
@@ -3517,7 +3519,9 @@ class ArmyFlowExpanderV2:
         for index, option in enumerate(options):
             if option.length > turn_budget:
                 keep[index] = False
-            elif objective_values[index] <= 0:
+            elif objective_values[index] <= 0 and not (
+                    isinstance(option.item, ExternalPlanOption)
+                    and isinstance(option.item.plan, FogInterceptLaunchOption)):
                 keep[index] = False
 
         # Identical physical footprints produce identical conflicts; only the
@@ -4067,11 +4071,12 @@ class ArmyFlowExpanderV2:
             for ext_opt in external_options:
                 weight = ext_opt.turns
                 econ = ext_opt.econ_value
+                required_launch = isinstance(ext_opt.plan, FogInterceptLaunchOption)
                 # Tests/test_Expansion.py::ExpansionTests.test_should_bound_flow_expansion_work_at_round_start_in_large_ffa:
                 # same hard weight/value gate as flow entries, applied before any
                 # footprint work; econ-infeasible externals with a feasible weight
                 # stay available as pricing baselines only.
-                if not _is_eligible_knapsack_option(weight, econ, turn_budget):
+                if not required_launch and not _is_eligible_knapsack_option(weight, econ, turn_budget):
                     if econ <= 0:
                         nonpositive_count += 1
                     else:
@@ -4109,7 +4114,7 @@ class ArmyFlowExpanderV2:
                 # turns. Capture tiles are never island-expanded: captures are tile-exact
                 # resources (a captured neutral is captured; other plans cannot also capture it,
                 # and no army pooling exists on hostile ground).
-                expand_islands = ext_opt.turns > 1
+                expand_islands = ext_opt.turns > 1 and not isinstance(ext_opt.plan, FogInterceptLaunchOption)
                 for tile in ext_opt.tile_set:
                     island = self.island_builder.tile_island_lookup.raw[tile.tile_index] if self.island_builder is not None else None
                     if island is None or not expand_islands or island.team != self.team:
@@ -4264,11 +4269,15 @@ class ArmyFlowExpanderV2:
                 # on qualifying boards; small boards without a super-extreme option
                 # early in the round and bypassed callers keep the original
                 # unfiltered feed and item order.
+                require_launch = any(
+                    isinstance(item, ExternalPlanOption) and isinstance(item.plan, FogInterceptLaunchOption)
+                    for item in items)
                 fixed_indices, remainder, exact_budget = (
+                    ([], list(range(len(items))), turn_budget)
+                    if require_launch or not allow_pre_filter else
                     self._preselect_knapsack_options(
                         tile_plan_options, groups, turn_budget,
-                        freedTurnPrice, pricing_baselines, view_info)
-                    if allow_pre_filter else ([], list(range(len(items))), turn_budget))
+                        freedTurnPrice, pricing_baselines, view_info))
                 if fixed_indices or len(remainder) != len(items):
                     exact_feed_options = [tile_plan_options[i] for i in remainder]
                     exact_feed_groups = [groups[i] for i in remainder]
@@ -4300,6 +4309,10 @@ class ArmyFlowExpanderV2:
                         freed_turn_price=freedTurnPrice,
                         pricing_baselines=(tile_plan_options + pricing_baselines
                                            if fixed_indices and freedTurnPrice > 0.0 else pricing_baselines),
+                        required_option_indices=tuple(
+                            index for index, option in enumerate(exact_options)
+                            if isinstance(option.item, ExternalPlanOption)
+                            and isinstance(option.item.plan, FogInterceptLaunchOption)),
                     )
                     chosen_items.extend(tile_plan_result.chosen_items)
                     max_value += tile_plan_result.max_value

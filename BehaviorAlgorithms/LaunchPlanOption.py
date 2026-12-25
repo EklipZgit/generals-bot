@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import typing
+from dataclasses import dataclass
 
+from BehaviorAlgorithms.ExpansionPlanPersistence import ReinjectedPlanOption
 from Interfaces.TilePlanInterface import PathMove, TilePlanInterface
 from Models import Move
-from Path import Path
+from Path import MoveListPath, Path
 from base.client.tile import Tile
 
 
@@ -93,3 +95,48 @@ class LaunchPlanOption(TilePlanInterface):
 
     def __str__(self) -> str:
         return f'Launch({self.econValue:.2f}v/{self.length}t, +{self.followup_captures} projected, start@{self.launch_turn}: {self.path})'
+
+
+@dataclass(slots=True, frozen=True)
+class FogLaunchContact:
+    """One forecast enemy arrival and the march needed to meet it."""
+    turn: int
+    enemy_army: int
+    player: int
+    march_moves: int  # Zero for friendly-only fallback staging.
+
+
+class FogInterceptLaunchOption(LaunchPlanOption):
+    """A ready-to-start ordered gather and march, with no abstract captures."""
+    __slots__ = ('contact',)
+
+    def __init__(self, moves: list[Move], turn: int, econ_value: float,
+                 contact: FogLaunchContact, friendly_army: int) -> None:
+        path = MoveListPath(moves)
+        path.value = friendly_army
+        super().__init__(path, 0, turn, econ_value)
+        self.contact: FogLaunchContact = contact
+
+    @property
+    def gather_turns(self) -> int:
+        """Moves before the column departs, including all staging moves if unfunded."""
+        return max(0, self.length - self.contact.march_moves)
+
+    def clone(self) -> FogInterceptLaunchOption:
+        """Copy the concrete schedule without dropping the fog contact forecast."""
+        return FogInterceptLaunchOption(self.get_move_list(), self.launch_turn, self.econValue,
+                                        self.contact, int(self.path.value))
+
+
+class CommittedFogLaunch(ReinjectedPlanOption):
+    """One dependent segment so only acknowledged moves advance the launch."""
+    __slots__ = ('contact',)
+
+    def __init__(self, moves: list[Move], econ_value: float, contact: FogLaunchContact) -> None:
+        super().__init__(moves, [], econ_value, len(moves), paths=(tuple(moves),))
+        self.contact: FogLaunchContact = contact
+
+    def clone(self) -> CommittedFogLaunch:
+        """Preserve the forecast when cloning the ordered remainder."""
+        return CommittedFogLaunch([move for move in self.get_move_list() if move is not None],
+                                  self.econValue, self.contact)

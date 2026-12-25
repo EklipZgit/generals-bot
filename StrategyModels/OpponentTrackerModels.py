@@ -130,4 +130,5 @@ class PlayerMoveCategory(Enum):
     VisibleGather = 3
     VisibleCapture = 4
     Wasted = 5
+    FogRetraversal = 6
 

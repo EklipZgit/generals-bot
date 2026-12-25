@@ -1,4 +1,4 @@
-import logbook
+﻿import logbook
 import random
 import typing
 from unittest.mock import patch
@@ -4310,3 +4310,62 @@ whoever has less extra troops will always get ahead
         self.assertNoFriendliesKilled(map, general)
 
         self.assertOwnedXY(7, 5)
+
+    def test_should_intercept_visible_general_threat_before_stealth_hunt(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        previousRandomState = random.getstate()
+        self.addCleanup(random.setstate, previousRandomState)
+        random.seed(0)
+        mapFile = 'GameContinuationEntries/should_intercept_visible_general_threat_before_stealth_hunt___PxTjpeGda---0--441.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_intercept_visible_general_threat_before_stealth_hunt___PxTjpeGda---0--441.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 441, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=441)
+        # The live dump is taken after dispatch: rewind this turn's hunt decision,
+        # so the sim re-evaluates the hunt instead of resuming its consumed route.
+        rawMap.resume_data.pop('bot_stealth_committed_route')
+        rawMap.resume_data.pop('bot_stealth_hunt_last_evaluation_turn')
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 1 turns after turn 441
+        # simHost.queue_player_moves_str(general.player, '2,9->2,8')  # replay line for Human.exe
+        simHost.queue_player_moves_str(enemyGeneral.player, '2,11->2,10')  # replay moves: zzd_bot EK
+        # proof
+        # simHost.queue_player_moves_str(general.player, '2,9->2,10')
+        self.get_debug_render_bot(simHost, general.player)
+        self.begin_capturing_logging()
+        simHost.set_move_assertions([((2, 9), (2, 10), False)])
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=1)
+        self.assertNoFriendliesKilled(map, general)
+
+    def test_should_gather_to_main_launch_line_before_incoming_attack(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_gather_to_main_launch_line_before_incoming_attack___PxTjpeGda---0--469.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_gather_to_main_launch_line_before_incoming_attack___PxTjpeGda---0--469.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 469, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=469)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 6 turns after turn 469
+        # proof
+        # simHost.queue_player_moves_str(general.player, '1,8->1,7  3,11->3,10  8,10->8,8->7,8  7,9->7,8')  # replay line for Human.exe
+        simHost.queue_player_moves_str(enemyGeneral.player, '14,12->14,13->15,13->15,16->14,16')  # replay moves: zzd_bot EK
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        simHost.set_move_assertions([
+            ((1, 8), (1, 7)),
+            ((3, 11), (3, 10)),
+            ((8, 10), (8, 9)),
+            ((8, 9), (8, 8)),
+            ((8, 8), (7, 8)),
+            ((7, 9), (7, 8)),
+        ])
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=6)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertIsNone(winner)

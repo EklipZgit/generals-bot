@@ -529,9 +529,8 @@ def _enemy_is_eligible(bot: EklipZBot, enemy_index: int) -> tuple[bool, str]:
     # Respect an existing exclusive lock: never steal a different committed target.
     if bot.ffa_exclusive_target_lock != -1 and bot.ffa_exclusive_target_lock != enemy_index:
         return False, "exclusive_lock_other"
-    # Strict material lead: standing AND economy must strictly exceed the enemy's.
-    if bot.player.standingArmy <= enemy.standingArmy:
-        return False, "standing_not_greater"
+    # UnitTests/test_FfaKillGather.py::FfaKillGatherStateTests.test_enemy_eligibility_leaves_army_to_route_certificate:
+    # The route certificate prices reachable defense and fog gathers at arrival.
     if _econ_value(bot.player) <= _econ_value(enemy):
         return False, "econ_not_greater"
     # Refuse when any other living enemy is highly aggressive.

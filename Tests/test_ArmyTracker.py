@@ -4411,3 +4411,37 @@ a1   b1   b1   bG1
         for x, y in ((1, 2), (2, 0), (1, 3), (0, 4)):
             with self.subTest(tile=(x, y)):
                 self.assertLessEqual(playerMap.GetTile(x, y).army, 2)
+
+    def test_should_clear_fog_source_on_positive_reveal_below_prediction(self) -> None:
+        """Revealing the moved 49 must consume the source, not back-push the stale 55 prediction."""
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_clear_fog_source_on_positive_reveal_below_prediction___PxTjpeGda---0--144.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_clear_fog_source_on_positive_reveal_below_prediction___PxTjpeGda---0--144.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 144, fill_out_tiles=True)
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=144)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        simHost.queue_player_moves_str(enemyGeneral.player, '9,11->10,11')  # replay moves: zzd_bot EK
+        # proof: this move reveals the enemy stack on 10,11 on turn 145.
+        # simHost.queue_player_moves_str(general.player, '11,9->11,10')
+        simHost.set_move_assertions([((11, 9), (11, 10))])
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=1)
+        self.assertNoFriendliesKilled(map, general)
+
+        fogSource = playerMap.At(9, 11)
+        revealedTile = playerMap.At(10, 11)
+        self.assertEqual(145, playerMap.turn)
+        self.assertFalse(fogSource.visible)
+        self.assertEqual(1, map.At(9, 11).army)
+        self.assertTrue(revealedTile.visible)
+        self.assertEqual(enemyGeneral.player, revealedTile.player)
+        self.assertEqual(49, revealedTile.army)
+        revealedArmy = bot.armyTracker.armies[revealedTile]
+        self.assertEqual((enemyGeneral.player, 48), (revealedArmy.player, revealedArmy.value))
+        self.assertNoArmyOn(fogSource, bot)
+        self.assertEqual(1, fogSource.army)

@@ -533,7 +533,9 @@ class BotTimings:
         launchWindow = BotTimings._get_round_launch_window(bot, cycle)
         if launchWindow is not None:
             approachTurns, followUpTurns = launchWindow
-            latestLaunch = (cycle - approachTurns - followUpTurns) // 2 * 2
+            # Tests/test_FlowExpansion.py::FlowExpansionTests.test_should_gather_before_choke_launch_at_round_start:
+            # A long approach must not shorten the gather split below 15 turns.
+            latestLaunch = max(15, (cycle - approachTurns - followUpTurns) // 2 * 2)
             if launchTiming > latestLaunch:
                 bot.viewInfo.add_info_line(
                     f'Launch {launchTiming}->{latestLaunch}: {cycle}-{approachTurns}-{followUpTurns} (front+push)')

@@ -217,6 +217,7 @@ def solve_tile_plan_options(
         cp_sat_config: CpSatConfig | None = None,
         freed_turn_price: float = 0.0,
         pricing_baselines: typing.Sequence[TilePlanOptionProtocol] = (),
+        required_option_indices: tuple[int, ...] = (),
 ) -> TilePlanOptionKnapsackResult:
     """
     Dispatch protocol-based tile-plan option solving to a selected backend.
@@ -226,13 +227,14 @@ def solve_tile_plan_options(
         freed_turn_price: econ units charged per turn of plan length (0 = pure econ objective).
         pricing_baselines: metadata-only rejected options that still count as
             freed-turn pricing baselines (never solver candidates themselves).
+        required_option_indices: optional tactical alternatives; exactly one must be selected.
     """
     if solver == PlanSolver.CpSat:
-        return solve_tile_plan_options_with_cp_sat(options, turn_budget, value_multiple, perf_timer, cp_sat_config, freed_turn_price, pricing_baselines)
+        return solve_tile_plan_options_with_cp_sat(options, turn_budget, value_multiple, perf_timer, cp_sat_config, freed_turn_price, pricing_baselines, required_option_indices=required_option_indices)
     if solver == PlanSolver.MpCbc:
-        return solve_tile_plan_options_with_mp_cbc(options, turn_budget, value_multiple, perf_timer, freed_turn_price, pricing_baselines)
+        return solve_tile_plan_options_with_mp_cbc(options, turn_budget, value_multiple, perf_timer, freed_turn_price, pricing_baselines, required_option_indices=required_option_indices)
     if solver == PlanSolver.MpScip:
-        return solve_tile_plan_options_with_mp_scip(options, turn_budget, value_multiple, perf_timer, freed_turn_price, pricing_baselines)
+        return solve_tile_plan_options_with_mp_scip(options, turn_budget, value_multiple, perf_timer, freed_turn_price, pricing_baselines, required_option_indices=required_option_indices)
     if solver == PlanSolver.MkcpPlusGreedyConflictResolution:
         raise NotImplementedError('PlanSolver.MkcpPlusGreedyConflictResolution will be wired after grouped MKCP input is abstracted.')
     raise ValueError(f'Unsupported plan solver {solver!r}')
@@ -246,6 +248,7 @@ def solve_tile_plan_options_with_cp_sat(
         cp_sat_config: CpSatConfig | None = None,
         freed_turn_price: float = 0.0,
         pricing_baselines: typing.Sequence[TilePlanOptionProtocol] = (),
+        required_option_indices: tuple[int, ...] = (),
 ) -> TilePlanOptionKnapsackResult:
     """
     Solve an exact 0/1 knapsack with tile-conflict constraints using OR-Tools CP-SAT.
@@ -279,6 +282,7 @@ def solve_tile_plan_options_with_cp_sat(
             mutually_exclusive_option_indices_by_tile=constraints.mutually_exclusive_option_indices_by_tile,
             cp_sat_config=cp_sat_config,
             perf_timer=perf_timer,
+            required_option_indices=required_option_indices,
         )
     finally:
         if evt is not None:
@@ -330,6 +334,7 @@ def solve_tile_plan_options_with_mp_cbc(
         perf_timer: PerformanceTimer | None = None,
         freed_turn_price: float = 0.0,
         pricing_baselines: typing.Sequence[TilePlanOptionProtocol] = (),
+        required_option_indices: tuple[int, ...] = (),
 ) -> TilePlanOptionKnapsackResult:
     """
     Solve an exact 0/1 tile-plan knapsack with OR-Tools MPSolver using CBC.
@@ -341,7 +346,8 @@ def solve_tile_plan_options_with_mp_cbc(
         backend_name='CBC',
         perf_timer=perf_timer,
         freed_turn_price=freed_turn_price,
-        pricing_baselines=pricing_baselines)
+        pricing_baselines=pricing_baselines,
+        required_option_indices=required_option_indices)
 
 
 def solve_tile_plan_options_with_mp_scip(
@@ -351,6 +357,7 @@ def solve_tile_plan_options_with_mp_scip(
         perf_timer: PerformanceTimer | None = None,
         freed_turn_price: float = 0.0,
         pricing_baselines: typing.Sequence[TilePlanOptionProtocol] = (),
+        required_option_indices: tuple[int, ...] = (),
 ) -> TilePlanOptionKnapsackResult:
     """
     Solve an exact 0/1 tile-plan knapsack with OR-Tools MPSolver using SCIP.
@@ -362,7 +369,8 @@ def solve_tile_plan_options_with_mp_scip(
         backend_name='SCIP',
         perf_timer=perf_timer,
         freed_turn_price=freed_turn_price,
-        pricing_baselines=pricing_baselines)
+        pricing_baselines=pricing_baselines,
+        required_option_indices=required_option_indices)
 
 def _solve_tile_plan_options_with_mp_solver_backend(
         options: list[TilePlanOptionProtocol],
@@ -372,6 +380,7 @@ def _solve_tile_plan_options_with_mp_solver_backend(
         perf_timer: PerformanceTimer | None = None,
         freed_turn_price: float = 0.0,
         pricing_baselines: typing.Sequence[TilePlanOptionProtocol] = (),
+        required_option_indices: tuple[int, ...] = (),
 ) -> TilePlanOptionKnapsackResult:
     """
     Convert protocol options to integer arrays and solve with the requested MPSolver backend.
@@ -397,7 +406,8 @@ def _solve_tile_plan_options_with_mp_solver_backend(
             weights=[option.length for option in options],
             values=objective_values,
             mutually_exclusive_option_indices_by_tile=constraints.mutually_exclusive_option_indices_by_tile,
-            backend_name=backend_name)
+            backend_name=backend_name,
+            required_option_indices=required_option_indices)
     finally:
         if evt is not None:
             evt.__exit__()
@@ -549,6 +559,7 @@ def _solve_tile_plan_option_arrays_with_cp_sat(
         mutually_exclusive_option_indices_by_tile: list[list[int]],
         cp_sat_config: CpSatConfig | None = None,
         perf_timer: PerformanceTimer | None = None,
+        required_option_indices: tuple[int, ...] = (),
 ) -> tuple[list[int], int, int]:
     """
     Solve an exact 0/1 integer-array knapsack with optional tile-conflict constraints using OR-Tools CP-SAT.
@@ -557,14 +568,15 @@ def _solve_tile_plan_option_arrays_with_cp_sat(
         cp_sat_config: Optional CpSatConfig with solver parameters. If None, uses default settings.
         perf_timer: Optional PerformanceTimer; when provided, model-build and solve are timed as child events.
     """
-    branch_and_bound_result = _solve_tile_plan_option_arrays_with_branch_and_bound(
-        turn_budget=turn_budget,
-        weights=weights,
-        values=values,
-        mutually_exclusive_option_indices_by_tile=mutually_exclusive_option_indices_by_tile,
-        perf_timer=perf_timer)
-    if branch_and_bound_result is not None:
-        return branch_and_bound_result
+    if not required_option_indices:
+        branch_and_bound_result = _solve_tile_plan_option_arrays_with_branch_and_bound(
+            turn_budget=turn_budget,
+            weights=weights,
+            values=values,
+            mutually_exclusive_option_indices_by_tile=mutually_exclusive_option_indices_by_tile,
+            perf_timer=perf_timer)
+        if branch_and_bound_result is not None:
+            return branch_and_bound_result
 
     model_timing = perf_timer.begin_move_event(f'CP-SAT build model ({len(weights)} options, {len(mutually_exclusive_option_indices_by_tile)} conflict constraints)') if perf_timer is not None else nullcontext()
     with model_timing:
@@ -576,6 +588,12 @@ def _solve_tile_plan_option_arrays_with_cp_sat(
         model.add(sum(weights[option_index] * selected_vars[option_index] for option_index in range(len(weights))) <= turn_budget)
         for mutually_exclusive_option_indices in mutually_exclusive_option_indices_by_tile:
             model.add(sum(selected_vars[option_index] for option_index in mutually_exclusive_option_indices) <= 1)
+
+        # UnitTests/test_GatherCaptureGroupKnapsacker__LinearConstraintSolvers.py::
+        # GatherCaptureGroupKnapsackerLinearConstraintSolverTests.test_required_launch_group_picks_one_variant_and_packs_remaining_turns:
+        # A required round commitment is one tactical alternative, not a value bonus.
+        if required_option_indices:
+            model.add_exactly_one(selected_vars[index] for index in required_option_indices)
 
         model.maximize(sum(values[option_index] * selected_vars[option_index] for option_index in range(len(weights))))
 
@@ -593,6 +611,11 @@ def _solve_tile_plan_option_arrays_with_cp_sat(
     solve_timing = perf_timer.begin_move_event('CP-SAT solve model') if perf_timer is not None else nullcontext()
     with solve_timing:
         status = solver.solve(model)
+    if status == cp_model.UNKNOWN and required_option_indices:
+        feasible = [index for index in required_option_indices if weights[index] <= turn_budget]
+        if feasible:
+            best_index = max(feasible, key=lambda index: (values[index], -weights[index], -index))
+            return [best_index], values[best_index], cp_model.FEASIBLE
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         return [], 0, status
 
@@ -610,6 +633,7 @@ def _solve_tile_plan_option_arrays_with_mp_solver(
         values: list[int],
         mutually_exclusive_option_indices_by_tile: list[list[int]],
         backend_name: str,
+        required_option_indices: tuple[int, ...] = (),
 ) -> tuple[list[int], int, int]:
     """
     Solve an exact 0/1 integer-array knapsack with optional tile-conflict constraints using OR-Tools MPSolver.
@@ -625,6 +649,9 @@ def _solve_tile_plan_option_arrays_with_mp_solver(
     solver.Add(sum(weights[option_index] * selected_vars[option_index] for option_index in range(len(weights))) <= turn_budget)
     for mutually_exclusive_option_indices in mutually_exclusive_option_indices_by_tile:
         solver.Add(sum(selected_vars[option_index] for option_index in mutually_exclusive_option_indices) <= 1)
+
+    if required_option_indices:
+        solver.Add(sum(selected_vars[index] for index in required_option_indices) == 1)
 
     objective = solver.Objective()
     for option_index, selected_var in enumerate(selected_vars):

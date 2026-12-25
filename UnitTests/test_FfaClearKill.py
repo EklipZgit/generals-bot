@@ -63,9 +63,10 @@ class _FakeArmyTracker:
 class _FakeOpponentTracker:
     riskNow: int
     riskLater: int
+    riskStartsAtTurn: int = 1
 
     def get_approximate_fog_army_risk(self, playerIndex: int, inTurns: int = 0) -> int:
-        return self.riskNow if inTurns == 0 else self.riskLater
+        return self.riskNow if inTurns < self.riskStartsAtTurn else self.riskLater
 
 
 @dataclass(slots=True)
@@ -83,6 +84,7 @@ class _FakePath:
     length: int
     value: float
     tileList: typing.List[_FakeTile]
+    requiredDelay: int = 0
 
 
 def _tile(x: int, y: int, index: int, player: int = -1, army: int = 0, isGeneral: bool = False) -> _FakeTile:
@@ -160,7 +162,7 @@ class FfaClearKillTests(TestBase):
         path = _FakePath(length=2, value=24.0, tileList=[_tile(19, 20, 1), _tile(20, 20, 2)])
         bot = self._makeBot(candidates)
         with patch.object(SearchUtils, 'dest_breadth_first_target', return_value=path):
-            result = BotStateQueries._eval_inferred_general_clear_kill(bot, 5)
+            result = BotStateQueries._eval_ffa_clear_kill(bot, 5)
         self.assertIsNone(result)
 
     def test_no_reachable_path_rejects_inferred_target(self) -> None:
@@ -168,7 +170,7 @@ class FfaClearKillTests(TestBase):
         candidates = [_tile(6, 4, 100), _tile(7, 4, 101)]
         bot = self._makeBot(candidates)
         with patch.object(SearchUtils, 'dest_breadth_first_target', return_value=None):
-            result = BotStateQueries._eval_inferred_general_clear_kill(bot, 5)
+            result = BotStateQueries._eval_ffa_clear_kill(bot, 5)
         self.assertIsNone(result)
 
     def test_too_many_candidates_rejects_inferred_target(self) -> None:
@@ -177,7 +179,7 @@ class FfaClearKillTests(TestBase):
         path = _FakePath(length=2, value=24.0, tileList=[_tile(10, 4, 1), _tile(9, 4, 2), _tile(8, 4, 3)])
         bot = self._makeBot(candidates[:13])
         with patch.object(SearchUtils, 'dest_breadth_first_target', return_value=path):
-            result = BotStateQueries._eval_inferred_general_clear_kill(bot, 5)
+            result = BotStateQueries._eval_ffa_clear_kill(bot, 5)
         self.assertIsNone(result)
 
     def test_dispersed_region_beyond_hunt_budget_rejects(self) -> None:
@@ -186,17 +188,40 @@ class FfaClearKillTests(TestBase):
         path = _FakePath(length=2, value=24.0, tileList=[_tile(10, 4, 1), _tile(9, 4, 2), _tile(8, 4, 3)])
         bot = self._makeBot(candidates)
         with patch.object(SearchUtils, 'dest_breadth_first_target', return_value=path):
-            result = BotStateQueries._eval_inferred_general_clear_kill(bot, 5)
+            result = BotStateQueries._eval_ffa_clear_kill(bot, 5)
         self.assertIsNone(result)
 
+    def test_known_general_accepts_a_fast_kill_without_a_standing_army_lead(self) -> None:
+        """Local army beats the fog projection at arrival despite trailing on the scoreboard."""
+        knownGen = _tile(8, 4, 200, player=4, army=1, isGeneral=True)
+        bot = self._makeBot([], riskNow=1, riskLater=40, knownGeneral=knownGen)
+        bot.opponent_tracker.riskStartsAtTurn = 3
+        stack = bot._map.players[3].tiles[1]
+        path = _FakePath(length=2, value=24.0, tileList=[stack, _tile(9, 4, 2), knownGen])
+        with patch.object(SearchUtils, 'dest_breadth_first_target', return_value=path):
+            self.assertEqual(4, BotStateQueries.get_ffa_clear_kill_enemy_player(bot))
+
+    def test_known_general_rejects_missing_or_outmatched_attack_path(self) -> None:
+        """A scoreboard lead cannot replace a route with a positive margin at arrival."""
+        knownGen = _tile(8, 4, 200, player=4, army=1, isGeneral=True)
+        bot = self._makeBot([], riskNow=1, riskLater=24, knownGeneral=knownGen, enemyStandingArmy=2)
+        bot.opponent_tracker.riskStartsAtTurn = 3
+        stack = bot._map.players[3].tiles[1]
+        delayed = _FakePath(length=2, value=24.0, tileList=[stack, _tile(9, 4, 2), knownGen], requiredDelay=1)
+        for attackPath in (None, delayed):
+            with self.subTest(hasPath=attackPath is not None):
+                with patch.object(SearchUtils, 'dest_breadth_first_target', return_value=attackPath):
+                    self.assertEqual(-1, BotStateQueries.get_ffa_clear_kill_enemy_player(bot))
+
     def test_known_general_branch_keeps_priority_over_inferred(self) -> None:
-        """A seen enemy with a known general and army advantage wins over inferred p5."""
+        """A viable kill on a known general keeps priority over inferred p5."""
         candidates = [_tile(x, y, 100 + y * 10 + x) for x in (6, 7, 8) for y in (4, 5)]
         candidates += [_tile(8, 6, 999), _tile(8, 7, 998)]
         path = _FakePath(length=2, value=24.0, tileList=[_tile(10, 4, 1), _tile(9, 4, 2), _tile(8, 4, 3)])
-        knownGen = _tile(18, 4, 200, player=4, army=1, isGeneral=True)
+        knownGen = _tile(11, 4, 200, player=4, army=1, isGeneral=True)
         bot = self._makeBot(candidates, knownGeneral=knownGen, enemyStandingArmy=2)
-        with patch.object(SearchUtils, 'dest_breadth_first_target', return_value=path):
+        knownPath = _FakePath(length=1, value=25.0, tileList=[bot._map.players[3].tiles[1], knownGen])
+        with patch.object(SearchUtils, 'dest_breadth_first_target', side_effect=[knownPath, path]):
             result = BotStateQueries.get_ffa_clear_kill_enemy_player(bot)
         self.assertEqual(4, result)
 

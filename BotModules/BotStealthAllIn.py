@@ -444,6 +444,21 @@ class BotStealthAllIn:
             and army_tile.army > 1
             and (route_safety.safe_at_every_reveal
                  or is_truncated_front))
+        # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_intercept_visible_general_threat_before_stealth_hunt:
+        # A moving stack's kill deadline is real; a parked garrison's is still
+        # hypothetical. Give defense the turn if the hunt cannot reveal in time.
+        if (commit
+                and threat is not None
+                and threat.threatType == ThreatType.Kill
+                and threat.path.tail.tile == bot.general
+                and threat.path.start.tile.visible
+                and threat.path.start.tile.lastMovedTurn > turn - 2
+                and not any(
+                    result.reveal_turns <= route_length and result.reveal_turns < threat.turns
+                    for result in route_safety.candidate_results)):
+            bot.viewInfo.add_info_line(
+                f'WRP hunt too slow vs {threat.path.start.tile} ({threat.turns}t to defend)')
+            commit = False
         logbook.info(
             f"STEALTH_ALLIN_HUNT_EVAL turn={turn} "
             f"armyTile={army_tile.x},{army_tile.y} army={army_tile.army} "

@@ -9,7 +9,7 @@ import SearchUtils
 from Algorithms import TileIslandBuilder, TileIsland
 from Behavior.ArmyInterceptor import NEUTRAL_CAP_VALUE, TARGET_CAP_VALUE, InterceptionOptionInfo, ThreatBlockInfo, ArmyInterception
 from BehaviorAlgorithms.IterativeExpansion import ITERATIVE_EXPANSION_EN_CAP_VAL
-from BehaviorAlgorithms.LaunchPlanOption import LaunchPlanOption
+from BehaviorAlgorithms.LaunchPlanOption import FogInterceptLaunchOption, LaunchPlanOption
 from BoardAnalyzer import BoardAnalyzer
 from Gather import GatherCapturePlan
 from Interfaces.MapMatrixInterface import EmptyTileSet, TileSet
@@ -3449,6 +3449,11 @@ def find_optimal_expansion_path_to_move_first(
         valueOverrides: typing.Dict[TilePlanInterface, typing.Tuple[float, int]] | None = None,
 ) -> TilePlanInterface | None:
     """Select an executable expansion option using the standard city and uncertainty ordering."""
+    # Tests/test_FlowExpansion.py::FlowExpansionTests.test_should_gather_before_choke_launch_at_round_start:
+    # These ordered moves occupy consecutive turns before contact; captures use unreserved turns.
+    for option in maxPaths:
+        if isinstance(option, FogInterceptLaunchOption):
+            return option
 
     # playerCities = list(map.players[searchingPlayer].cities)
     # if map.players[searchingPlayer].general is not None:

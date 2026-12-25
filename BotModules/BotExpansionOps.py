@@ -44,8 +44,9 @@ from Behavior.ArmyInterceptor import InterceptionOptionInfo, ThreatBlockInfo
 from Behavior.OffenseAnalyzer import OffenseAnalyzer, OffensiveThreatOptionInfo
 from BehaviorAlgorithms.IterativeExpansion import ArmyFlowExpander, ITERATIVE_EXPANSION_EN_CAP_VAL
 from BehaviorAlgorithms.First25ExpansionPlanOption import First25ExpansionPlanOption
-from BehaviorAlgorithms.LaunchPlanOption import LaunchPlanOption
-from Gather import GatherCapturePlan
+from BehaviorAlgorithms.LaunchPlanOption import CommittedFogLaunch, FogInterceptLaunchOption, FogLaunchContact, LaunchPlanOption
+from Gather import GatherCapturePlan, get_tree_moves, prune_mst_to_turns
+from Gather.GatherCaptureGroupKnapsacker import PlanSolver
 from Interfaces import TilePlanInterface
 from MapMatrix import MapMatrix, MapMatrixInterface
 from Path import Path, MoveListPath
@@ -548,8 +549,9 @@ class BotExpansionOps:
         # haveFullExpPlanAlready = False
 
         havePotentialIntercept = bot.expansion_plan.includes_intercept
+        fogLaunch = isinstance(bot.expansion_plan.selected_option, FogInterceptLaunchOption)
 
-        if haveFullExpPlanAlready or havePotentialIntercept or ((bot.curPath is None or bot.curPath.start is None or bot.curPath.start.next is None) and not bot.defend_economy or bot._map.turn < 100):
+        if haveFullExpPlanAlready or havePotentialIntercept or fogLaunch or ((bot.curPath is None or bot.curPath.start is None or bot.curPath.start.next is None) and not bot.defend_economy or bot._map.turn < 100):
             expNegs = set(defenseCriticalTileSet)
             logbook.info(f'DEFENSE_NEG_COPY context=main_timing_expansion source=defenseCriticalTileSet copiedTiles={[str(t) for t in expNegs]}')
             # BotCombatOps.check_for_attack_launch_move is a no-op (its launch branch is
@@ -561,7 +563,7 @@ class BotExpansionOps:
                 move = BotExpansionOps.try_find_expansion_move(bot, expNegs, timeLimit, forceBypassLaunch=haveFullExpPlanAlready or havePotentialIntercept)
 
             if move is not None:
-                if not bot.timings.in_expand_split(bot._map.turn) and haveFullExpPlanAlready:
+                if not bot.timings.in_expand_split(bot._map.turn) and haveFullExpPlanAlready and not fogLaunch:
                     cycleTurn = bot.timings.get_turn_in_cycle(bot._map.turn)
                     bot.viewInfo.add_info_line(f'MOVED SPLIT BECAUSE EXP {value}v/{bot.expansion_plan.turns_used}t {value/bot.expansion_plan.turns_used:.1f} > {cutoffVt}')
                     bot.timings.launchTiming = max(20, cycleTurn)
@@ -574,7 +576,11 @@ class BotExpansionOps:
     def try_find_expansion_move(bot: EklipZBot, defenseCriticalTileSet: typing.Set[Tile], timeLimit: float, forceBypassLaunch: bool = False, overrideTurns: int = -1) -> Move | None:
         skipForAllIn = bot.is_all_in_losing or bot.all_in_city_behind
 
-        if not forceBypassLaunch and not bot.timings.in_expand_split(bot._map.turn) and overrideTurns < 0:
+        ordinaryExpansionAllowed = forceBypassLaunch or bot.timings.in_expand_split(bot._map.turn) or overrideTurns >= 0
+        fogLaunch = (bot.expansion_plan is not None
+                     and bot.expansion_plan.calculated_turn == bot._map.turn
+                     and isinstance(bot.expansion_plan.selected_option, FogInterceptLaunchOption))
+        if not ordinaryExpansionAllowed and not fogLaunch:
             return None
 
         if bot.targetPlayer != -1 and BotStateQueries.is_still_ffa_and_non_dominant(bot):
@@ -696,13 +702,16 @@ class BotExpansionOps:
             and planBefore.calculated_turn == bot._map.turn
             and planBefore.launch_start_turn is not None
             and planBefore.launch_start_turn != BotExpansionOps.get_scheduled_launch_turn(bot))
-        if timeLimit > 0.05 or bot.expansion_plan is None or bot.expansion_plan.calculated_turn != bot._map.turn or launchTimingStale:
+        if (timeLimit > 0.05 or bot.expansion_plan is None or bot.expansion_plan.calculated_turn != bot._map.turn or launchTimingStale
+                or (fogLaunch and not planBefore.selected_option.tileSet.isdisjoint(expansionNegatives))):
             bot.expansion_plan = BotExpansionOps.build_expansion_plan(bot, timeLimit, expansionNegatives, pathColor=(50, 30, 255), overrideTurns=overrideTurns)
         else:
             bot.info(f"Skipping expansion plan build because timeLimit is {timeLimit}, reusing quick expand plan")
 
         path = bot.expansion_plan.selected_option
         allPaths = bot.expansion_plan.all_paths
+        if not ordinaryExpansionAllowed and not isinstance(path, FogInterceptLaunchOption):
+            return None
 
         expansionNegStr = " | ".join([str(t) for t in expansionNegatives])
 
@@ -1218,7 +1227,12 @@ class BotExpansionOps:
                         # converter (FlowExpansion._convert_additional_options_to_external),
                         # so pre-launch slack stays available to compatible plans in the
                         # same solve while the route footprint still reserves the corridor.
-                        launchOptions = BotExpansionOps.get_launch_plan_options(bot, expansionNegatives | omSources, remainingCycleTurns)
+                        fogLaunchOptions = (BotExpansionOps.get_fog_intercept_launch_options(
+                            bot, expansionNegatives | omSources, remainingCycleTurns)
+                            if overrideTurns < 0 and flowExpander.plan_solver is not PlanSolver.MkcpPlusGreedyConflictResolution else [])
+                        additionalOptionsToInclude.extend(fogLaunchOptions)
+                        launchOptions = ([] if fogLaunchOptions else BotExpansionOps.get_launch_plan_options(
+                            bot, expansionNegatives | omSources, remainingCycleTurns))
                         additionalOptionsToInclude.extend(launchOptions)
                         # Print the knapsack launch candidates in the same econ-per-turn
                         # comparison format as the opt int / opt OM input lines above, so
@@ -2523,6 +2537,156 @@ class BotExpansionOps:
         return bot._map.turn + max(0, bot.timings.launchTiming - bot.timings.get_turn_in_cycle(bot._map.turn))
 
     @staticmethod
+    def get_fog_launch_invalid_reason(bot: EklipZBot, path: CommittedFogLaunch,
+                                      negatives: set[Tile]) -> str | None:
+        """Discard a stale forecast before choosing a move; allow ordinary replanning."""
+        if path.contact.player != bot.targetPlayer:
+            return 'target changed'
+        if bot._map.turn + path.length >= path.contact.turn:
+            return 'missed deadline'
+        move = path.get_first_move()
+        if not path.tileSet.isdisjoint(negatives) or not BotPathingUtils.is_move_safe_valid(bot, move, allowNonKill=False):
+            return 'route blocked'
+        moves = [step for step in path.get_move_list() if step is not None]
+        excess = calculate_schedule_terminal_unused_army(moves, bot.general.player, bot._map, lambda tile: tile.army)
+        if excess is None:
+            return 'route blocked'
+        if path.contact.march_moves and excess + 1 <= path.contact.enemy_army:
+            return 'army short'
+        return None
+
+    # Tests/test_FlowExpansion.py::FlowExpansionTests.test_should_gather_before_choke_launch_at_round_start:
+    # fog attacks need concrete gather-plus-march schedules reserved before ordinary captures
+    # consume the same turns and stacks.
+    @staticmethod
+    def get_fog_intercept_launch_options(bot: EklipZBot, negatives: set[Tile],
+                                         turnBudget: int) -> list[FogInterceptLaunchOption]:
+        """Use the existing gather forest to offer funded contacts on the predicted attack path."""
+        gameMap = bot._map
+        now = gameMap.turn
+        attackPath = bot.enemy_attack_path
+        if (now < 100 or gameMap.remainingPlayers != 2 or bot.targetPlayer < 0
+                or attackPath is None or bot.flanking or bot.defend_economy):
+            return []
+        budget = min(turnBudget, gameMap.remainingCycleTurns)
+        if budget <= 0:
+            return []
+        if isinstance(bot.curPath, CommittedFogLaunch):
+            committed = bot.curPath
+            if committed.length <= budget and BotExpansionOps.get_fog_launch_invalid_reason(bot, committed, negatives) is None:
+                moves = [step for step in committed.get_move_list() if step is not None]
+                excess = calculate_schedule_terminal_unused_army(moves, bot.general.player, gameMap, lambda tile: tile.army)
+                if excess is not None:
+                    return [FogInterceptLaunchOption(moves, now, committed.econValue, committed.contact, excess + 1)]
+        elif bot.curPath is not None or bot.lastTargetAttackTurn >= now - gameMap.cycleTurn:
+            return []
+        if bot.opponent_tracker.did_player_already_attack_this_round(bot.targetPlayer):
+            return []
+
+        player = bot.general.player
+        lane = attackPath.tileList
+        if len(lane) < 4 or lane[0].visible or lane[-1].player != player:
+            return []
+        # Stop on the home-side border of the incoming path, not at the guessed general.
+        front = next((index + 1 for index in range(len(lane) - 2, -1, -1)
+                      if lane[index].player != player), 0)
+        if front < 1 or front >= len(lane) - 1:
+            return []
+        rallyIndex = min(front + 2, len(lane) - 1)
+        rally = lane[rallyIndex]
+        if rally in negatives or rally.isSwamp:
+            return []
+        enemyStart = max(0, bot.opponent_tracker.get_predicted_attack_turn_by_dist_to_fog(bot.targetPlayer, attackPath.length))
+        frontEta = now + enemyStart + front
+        stageBudget = min(budget, frontEta - now - 1)
+        if stageBudget <= 0:
+            return []
+        frontRisk = max(0, bot.opponent_tracker.get_approximate_fog_army_risk(bot.targetPlayer, inTurns=frontEta - now))
+        if frontRisk <= lane[front].army:
+            return []
+
+        # Don't gather the forward corridor backwards; the march collects those tiles once.
+        blocked = negatives | set(lane[front:rallyIndex]) | {
+            tile for tile in gameMap.get_all_tiles() if tile.player != player or tile.isSwamp}
+        tree = BotGatherOps.build_mst(bot, [rally], maxDepth=stageBudget, avoidTiles=blocked)
+        gathers: dict[int, list[Move]] = {0: []}
+
+        def gather_for(turns: int) -> list[Move]:
+            """Reuse the same rooted gather and prune to each departure budget."""
+            if turns not in gathers:
+                nodes = prune_mst_to_turns([node.deep_clone() for node in tree], turns, player)
+                gather = GatherCapturePlan(nodes, gameMap, 0.0, turns, 0, 0.0, turns, 0)
+                gathers[turns] = get_tree_moves(nodes, gather.value_func)
+            return gathers[turns]
+
+        def arrival_army(moves: list[Move]) -> int | None:
+            """Use the strict simulator's last-tile army rather than advertised gather value."""
+            if not moves or not BotPathingUtils.is_move_safe_valid(bot, moves[0], allowNonKill=False):
+                return None
+            excess = calculate_schedule_terminal_unused_army(moves, player, gameMap, lambda tile: tile.army)
+            return None if excess is None else excess + 1
+
+        contacts = [front]
+        forward = lane[front - 1]
+        if (forward.visible and not forward.isGeneral and not forward.isObstacle
+                and bot.territories.territoryMap[forward] == player):
+            contacts.insert(0, front - 1)
+        roundStart = now - gameMap.cycleTurn
+        nominal = max(roundStart + 15, BotExpansionOps.get_scheduled_launch_turn(bot))
+        options: list[FogInterceptLaunchOption] = []
+        for index in contacts:
+            meet = lane[index]
+            eta = now + enemyStart + index
+            if index == rallyIndex:
+                continue
+            marchTiles = lane[index:rallyIndex + 1]
+            if any(tile in negatives or tile.isSwamp for tile in marchTiles):
+                continue
+            march = [Move(source, dest) for source, dest in zip(reversed(marchTiles[1:]), reversed(marchTiles[:-1]))]
+            latestGather = min(budget, eta - now - 1) - len(march)
+            if latestGather < 0:
+                continue
+            risk = (frontRisk if index == front else max(0, bot.opponent_tracker.get_approximate_fog_army_risk(
+                bot.targetPlayer, inTurns=eta - now)))
+            seen_gather_lengths: set[int] = set()
+            for turns in sorted({min(latestGather, max(0, nominal - now)), latestGather}):
+                gatherMoves = gather_for(turns)
+                if len(gatherMoves) in seen_gather_lengths:
+                    continue
+                seen_gather_lengths.add(len(gatherMoves))
+                depart = now + len(gatherMoves)
+                if depart < roundStart + 15 or depart + len(march) >= eta:
+                    continue
+                moves = gatherMoves + march
+                ourArmy = arrival_army(moves)
+                if ourArmy is None:
+                    continue
+                x, y = meet.coords
+                verdict = 'ok' if ourArmy > risk else 'short'
+                bot.viewInfo.add_info_line(f'FOG g{len(gatherMoves)} t{depart}: {ourArmy}v{risk} {x},{y}@{eta} {verdict}')
+                if ourArmy <= risk:
+                    continue
+                # Only captures on the march and land protected before the round ends count as econ.
+                protected = sum(tile.player == player and not tile.isDesert
+                                for tile in lane[index:index + 1 + max(0, budget - (eta - now))])
+                caps = sum(0.0 if move.dest.player == player or move.dest.isDesert
+                           else 1.0 if move.dest.player < 0 else ITERATIVE_EXPANSION_EN_CAP_VAL for move in march)
+                options.append(FogInterceptLaunchOption(
+                    moves, now, caps + ITERATIVE_EXPANSION_EN_CAP_VAL * protected,
+                    FogLaunchContact(eta, risk, bot.targetPlayer, len(march)), ourArmy))
+        if options:
+            return options
+
+        # No winning march: retreat neither into the rear nor into an underfunded attack.
+        # Stage toward the same choke without leaving friendly land.
+        stage = gather_for(stageBudget)
+        ourArmy = arrival_army(stage)
+        if ourArmy is None or len(stage) > stageBudget:
+            return []
+        return [FogInterceptLaunchOption(
+            stage, now, 0.0, FogLaunchContact(frontEta, frontRisk, bot.targetPlayer, 0), ourArmy)]
+
+    @staticmethod
     def get_launch_plan_options(bot: EklipZBot, expansionNegatives: typing.Set[Tile], turnBudget: int) -> typing.List[LaunchPlanOption]:
         """
         Builds the FlowExpansion knapsack candidates for a normal launch: the full
@@ -2850,6 +3014,12 @@ class BotExpansionOps:
         return candidate.move
 
     @staticmethod
+    def mark_fog_launch_departure(bot: EklipZBot, path: CommittedFogLaunch) -> None:
+        """Mark the concrete fog march as an attack once its gather turns finish."""
+        bot.lastTargetAttackTurn = bot._map.turn
+        bot.viewInfo.add_info_line(f'FOG march: meet by t{path.contact.turn}')
+
+    @staticmethod
     def commit_launch(bot: EklipZBot, path: LaunchPlanOption, move: Move) -> Move:
         """
         Commits an executed LaunchPlanOption: serializes the concrete route into
@@ -2857,6 +3027,19 @@ class BotExpansionOps:
         continue the launch instead of restarting from the general, marks the
         target-attack turn, and logs the fundamental launch decision.
         """
+        if isinstance(path, FogInterceptLaunchOption):
+            committed = CommittedFogLaunch(path.get_move_list(), path.econValue, path.contact)
+            bot.curPath = committed
+            bot.flow_cur_path_advanced_turn = bot._map.turn
+            end = path.get_move_list()[-1].dest
+            x, y = end.coords
+            if path.contact.march_moves == 0:
+                bot.viewInfo.add_info_line(f'FOG stage {x},{y}: {int(path.path.value)}v{path.contact.enemy_army}')
+            else:
+                bot.viewInfo.add_info_line(f'FOG reserve t{path.launch_turn + path.gather_turns} -> {x},{y}@{path.contact.turn}')
+                if path.gather_turns == 0:
+                    BotExpansionOps.mark_fog_launch_departure(bot, committed)
+            return move
         # Tests/test_Expansion.py::ExpansionTests.test_should_not_defer_usable_launch_into_round_end:
         # never curpath the whole launch: the committed route only needs to carry the launch head
         # far enough that the attack is visibly rolling. A full-length curpath keeps pulling the

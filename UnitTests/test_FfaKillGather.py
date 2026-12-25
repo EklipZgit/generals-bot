@@ -272,20 +272,16 @@ class FfaKillGatherStateTests(TestBase):
         with patch.object(BotFfaKillGather, 'FFA_KILL_GATHER_ENABLED', True):
             self.assertTrue(BotFfaKillGather._is_ffa_kill_gather_active(bot3))
 
-    def test_enemy_eligibility_compares_standing_and_econ_separately(self) -> None:
-        """Standing army AND tileCount+25*cityCount must BOTH strictly exceed the
-        victim's; raw player.score is NOT the economic gate."""
-        bot = _make_bot()
-        # p1: standing 40, econ tiles 30 cities 0 -> econ 30. We have 80/81.
-        with patch.object(BotFfaKillGather, 'FFA_KILL_GATHER_ENABLED', True):
-            ok, reason = BotFfaKillGather._enemy_is_eligible(bot, 1)
-            self.assertTrue(ok, reason)
-        # give p1 a huge econ via cities so econ gate fails even though standing ok
-        bot._map.players[1].cityCount = 5  # econ 30 + 125 = 155 > ours 81
-        with patch.object(BotFfaKillGather, 'FFA_KILL_GATHER_ENABLED', True):
-            ok, reason = BotFfaKillGather._enemy_is_eligible(bot, 1)
-            self.assertFalse(ok)
-            self.assertEqual('econ_not_greater', reason)
+    def test_enemy_eligibility_leaves_army_to_route_certificate(self) -> None:
+        """An economic lead is still required; a scoreboard army lead is not."""
+        bot = _make_bot(enemy_standing=100)
+        ok, reason = BotFfaKillGather._enemy_is_eligible(bot, 1)
+        self.assertTrue(ok, reason)
+
+        bot._map.players[1].cityCount = 5
+        ok, reason = BotFfaKillGather._enemy_is_eligible(bot, 1)
+        self.assertFalse(ok)
+        self.assertEqual('econ_not_greater', reason)
 
     def test_general_hypotheses_flat_alt_and_cap(self) -> None:
         """A CONFIRMED general is the sole hypothesis immediately; with the

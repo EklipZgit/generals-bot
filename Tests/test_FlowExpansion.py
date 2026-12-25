@@ -608,3 +608,93 @@ class FlowExpansionTests(TestBase):
 # FlowExpansion baseline history
 # 0f 3p 0ig 26-12-08 post flow expand route optimization
 # 2f 6p 0ig 26-12-21 after capacity-bounding round-end capture valuations
+
+    def test_should_always_make_sure_we_launch_a_big_attack_even_for_early_moved_up_round_plans(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_always_make_sure_we_launch_a_big_attack_even_for_early_moved_up_round_plans___9rCt3OpS_---1--752.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_always_make_sure_we_launch_a_big_attack_even_for_early_moved_up_round_plans___9rCt3OpS_---1--752.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 752, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=752)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 30 turns after turn 752
+        simHost.queue_player_moves_str(enemyGeneral.player, '0,5->3,5->3,6->6,6->6,5->7,5->7,3->10,3->10,1->15,1->15,3->14,3->14,6->11,6')  # replay moves: zzd_bot EK
+        # simHost.queue_player_moves_str(general.player, '11,13->10,13->10,9->11,9->11,8->13,8->13,6->14,6  15,6->14,6->14,4->15,4->15,1->14,1  11,16->11,17  1,14->1,13->3,13->3,10  4,17->5,17  3,10->4,10->4,11')  # replay line for Human.exe
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=48)
+        self.assertNoFriendliesKilled(map, general)
+
+        self.skipTest("TODO add asserts for should_always_make_sure_we_launch_a_big_attack_even_for_early_moved_up_round_plans")
+
+    def test_should_gather_before_choke_launch_at_round_start(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_gather_before_choke_launch_at_round_start___9rCt3OpS_---1--750.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_gather_before_choke_launch_at_round_start___9rCt3OpS_---1--750.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 750, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=750)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 28 turns after turn 750
+        simHost.queue_player_moves_str(enemyGeneral.player, '13,2->13,1  13,0->13,1  0,5->3,5->3,6->6,6->6,5->7,5->7,3->10,3->10,1->15,1->15,3->14,3->14,5')  # replay moves: zzd_bot EK
+        # simHost.queue_player_moves_str(general.player, '6,10->6,9  6,8->6,9  11,13->10,13->10,9->11,9->11,8->13,8->13,6->14,6  15,6->14,6->14,4->15,4->15,1->14,1  11,16->11,17  1,14->1,13->3,13->3,11')  # replay line for Human.exe
+        # proof: stage the west, center, and east stacks before taking the choke city.
+        # simHost.queue_player_moves_str(general.player, '2,10->3,10  1,14->1,13->3,13->3,10  4,14->4,15->6,15  4,17->4,16->6,16->6,15  6,15->6,12  15,13->11,13  3,10->3,9->4,9')
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        gatherMoves = 0
+        gatherEndTurn: int | None = None
+        expansionTurn: int | None = None
+        unusedLargeArmies: list[tuple[int, int, int]] = []
+        turns = 46
+
+        def observe_gather_and_expansion() -> None:
+            """Record actual gathers, then inspect the first fresh expansion plan."""
+            nonlocal gatherMoves, gatherEndTurn, expansionTurn, unusedLargeArmies
+            turn = simHost.sim.turn
+            if turn >= 750 + turns or expansionTurn is not None:
+                return
+            if gatherEndTurn is None:
+                move = simHost.sim.moves[general.player]
+                if move is None:
+                    return
+                if move.dest.player == general.player and move.army_moved > 0:
+                    gatherMoves += 1
+                    return
+                gatherEndTurn = turn
+
+            plan = bot.expansion_plan
+            if plan is None or plan.calculated_turn != turn or not plan.all_paths:
+                return
+            plannedSources = {
+                step.source.tile_index
+                for path in plan.all_paths
+                for step in path.get_move_list()
+                if step is not None
+            }
+            if not plannedSources:
+                return
+            expansionTurn = turn
+            unusedLargeArmies = sorted(
+                (tile.x, tile.y, tile.army)
+                for tile in playerMap.pathable_tiles
+                if tile.player == general.player and tile.army >= 7 and tile.tile_index not in plannedSources
+            )
+
+        simHost.run_between_turns(observe_gather_and_expansion)
+        self.begin_capturing_logging()
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=turns)
+        self.assertNoFriendliesKilled(map, general)
+
+        with self.subTest('gather before expansion'):
+            self.assertGreaterEqual(gatherMoves, 10, f'Gather ended at t{gatherEndTurn} after {gatherMoves} gather moves')
+        with self.subTest('post-gather expansion uses large armies'):
+            self.assertIsNotNone(expansionTurn, 'No expansion plan after the gather split ended')
+            self.assertFalse(unusedLargeArmies, f'Expansion at t{expansionTurn} omitted large armies: {unusedLargeArmies}')

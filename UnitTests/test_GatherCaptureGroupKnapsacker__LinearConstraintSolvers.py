@@ -87,6 +87,20 @@ class GatherCaptureGroupKnapsackerLinearConstraintSolverTests(unittest.TestCase)
             is_external_item={},
             max_iterations=32)
 
+    def test_required_launch_group_picks_one_variant_and_packs_remaining_turns(self) -> None:
+        earlyTile, lateTile = self._tile(1), self._tile(2)
+        options = [
+            GenericTilePlanOption('early', 2, {earlyTile}, 2.0),
+            GenericTilePlanOption('late', 3, {lateTile}, 4.0),
+            GenericTilePlanOption('capture', 3, {lateTile}, 8.0),
+            GenericTilePlanOption('capture-only', 5, {self._tile(3)}, 20.0),
+        ]
+        for solver in (PlanSolver.CpSat, PlanSolver.MpCbc, PlanSolver.MpScip):
+            with self.subTest(solver=solver):
+                result = solve_tile_plan_options(options, 5, solver, required_option_indices=(0, 1))
+                self.assertEqual({'early', 'capture'}, set(result.chosen_items))
+                self.assertEqual(5, result.chosen_weight)
+
     def test_build_tile_plan_option_conflict_constraints__groups_options_by_used_tile(self) -> None:
         tile_1 = self._tile(1)
         tile_2 = self._tile(2)

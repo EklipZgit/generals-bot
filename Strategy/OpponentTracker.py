@@ -30,6 +30,7 @@ FOG_GATHER_HIGH_VALUE_MOVES_PER_RETRACE_CYCLE = 3
 FOG_CITY_RETRACE_CYCLE_LENGTH = 3
 FOG_CITY_HIGH_VALUE_MOVES_PER_RETRACE_CYCLE = 2
 FOG_CITY_COUNT_FOR_FULL_MANAGEMENT_SLIPPAGE = 5
+FOG_CITY_SMALL_EMERGENCE_PULL_THRESHOLD = 2
 
 
 class FogGatherQueue(object):
@@ -2267,6 +2268,10 @@ class OpponentTracker(object):
             stats = self.get_current_cycle_stats_by_player(army.player)
             stats.approximate_fog_army_available_total += army.value
             stats.approximate_fog_army_available_total_true += army.value
+            # Tests/test_OpponentTracker.py::OpponentTrackerTests.test_shouldnt_leave_fog_army_behind_on_entangled_emergence:
+            # the tracked army entering fog is already the move. Do not also treat that same
+            # turn as an unobserved perfect gather and manufacture another tile's worth of fog army.
+            self.last_player_move_type[army.player] = PlayerMoveCategory.FogRetraversal
             used.add(army.name)
 
     def _infer_and_remove_revealed_ungathered_amount(self, player: int, armyToUse: int) -> int:
@@ -2738,16 +2743,17 @@ class OpponentTracker(object):
         currentCycleStats.approximate_fog_army_available_total_true -= emergence
 
         # UnitTests/test_OpponentTracker.py::OpponentTrackerAccountingUnitTests.test_should_pull_only_emergence_deficit_from_fog_cities:
-        # an emergence that overdraws gathered fog army has only proven that the deficit came
-        # from cities. Pulling half the entire city pool mobilizes large amounts of unproven
-        # city army and leaves the fog pool inflated for many later turns.
+        # a large emergence that overdraws gathered fog army has only proven that the deficit
+        # came from cities. Small one/two-army reposition emergences are usually land movement;
+        # cracking a city for each one drains the city pool even when no city gather happened.
         if currentCycleStats.approximate_fog_army_available_total < 0 and currentCycleStats.approximate_fog_city_army > 0:
             deficit = 0 - currentCycleStats.approximate_fog_army_available_total
-            logbook.info(
-                f'  E+: {repr(tile)} - p{player} team[{currentCycleStats.team}] emergence {emergence} brought approximate_fog_army_available_total {currentCycleStats.approximate_fog_army_available_total} below 0, using city values')
-            pulled = self._internal_pull_team_fog_army_from_fog_cities(currentCycleStats, deficit, pullFullCityWorth=False)
-            currentCycleStats.approximate_fog_army_available_total += pulled
-            currentCycleStats.approximate_fog_army_available_total_true += pulled
+            if deficit > FOG_CITY_SMALL_EMERGENCE_PULL_THRESHOLD:
+                logbook.info(
+                    f'  E+: {repr(tile)} - p{player} team[{currentCycleStats.team}] emergence {emergence} brought approximate_fog_army_available_total {currentCycleStats.approximate_fog_army_available_total} below 0, using city values')
+                pulled = self._internal_pull_team_fog_army_from_fog_cities(currentCycleStats, deficit, pullFullCityWorth=False)
+                currentCycleStats.approximate_fog_army_available_total += pulled
+                currentCycleStats.approximate_fog_army_available_total_true += pulled
 
         if fullFogReset:
             if currentCycleStats.approximate_fog_army_available_total + currentCycleStats.approximate_fog_city_army - 6 * teamScores.cityCount > teamTotalFogEmergenceEstAvailable * 0.1:

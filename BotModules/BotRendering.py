@@ -1,5 +1,6 @@
 from __future__ import annotations
 from BehaviorAlgorithms.ExpansionPlanPersistence import extract_persisted_option, serialize_persisted_options
+from BehaviorAlgorithms.LaunchPlanOption import CommittedFogLaunch
 
 import typing
 
@@ -838,6 +839,9 @@ class BotRendering:
                 data.append(f'bot_cur_flow_path_prio={bot.curPathPrio}')
                 data.append(f'bot_cur_flow_path_delay={bot.curPath.requiredDelay}')
                 data.append(f'bot_cur_flow_path_turn={bot._map.turn}')
+                if isinstance(bot.curPath, CommittedFogLaunch):
+                    contact = bot.curPath.contact
+                    data.append(f'bot_cur_fog_launch={contact.turn},{contact.enemy_army},{contact.player},{contact.march_moves}')
         else:
             data.append(f'bot_cur_path={str(bot.curPath)}')
         # Tests/test_AllIn.py::AllInTests.test_should_continue_committed_kill_attack_instead_of_slow_gather

@@ -624,7 +624,7 @@ class GeneralPredictionTests(TestBase):
         simHost.queue_player_moves_str(enemyGeneral.player, '11,8->10,8->10,9->9,9->9,10->6,10->6,11->5,11->5,12')  # replay moves: zzd_bot EK
         # simHost.queue_player_moves_str(general.player, '9,10->11,10->11,9->12,9->12,8->13,8->13,4')  # replay line for Human.exe
         # proof: meet the invading stack at 10,9 instead of continuing toward their general.
-        simHost.queue_player_moves_str(general.player, '9,10->10,10->10,9')
+        # simHost.queue_player_moves_str(ourPlayer, '9,10->10,10->10,9')
         self.get_debug_render_bot(simHost, ourPlayer)
 
         self.begin_capturing_logging()

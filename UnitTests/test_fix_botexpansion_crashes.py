@@ -536,5 +536,84 @@ class BotExpansionOpsCrashRegressionTests(unittest.TestCase):
         self.assertIs(sourceTile, move.source)
         self.assertIs(enemyB, move.dest)
 
+
+    def _make_quick_capture_bot(self, paths, reachable):
+        return SimpleNamespace(
+            behavior_allow_pre_gather_greedy_leaves=True,
+            currently_forcing_out_of_play_gathers=False,
+            _map=SimpleNamespace(
+                remainingPlayers=2,
+                is_2v2=False,
+                turn=300,
+                reachable_tiles=reachable,
+                is_tile_on_team_with=lambda tile, player: tile.player == player,
+                is_tile_friendly=lambda tile: tile.player == 0),
+            approximate_greedy_turns_avail=30,
+            opponent_tracker=SimpleNamespace(winning_on_economy=lambda **kwargs: False),
+            behavior_pre_gather_greedy_leaves_offset=0,
+            timings=SimpleNamespace(in_launch_timing=lambda turn: False),
+            target_player_gather_path=None,
+            expansion_plan=SimpleNamespace(all_paths=paths),
+            targetPlayer=1,
+            board_analysis=SimpleNamespace(flankable_fog_area_matrix=SimpleNamespace()),
+            viewInfo=SimpleNamespace(add_info_line=lambda value: None),
+        )
+
+    def test_quick_capture_move_value_threshold_and_friendly_land_limits(self):
+        """User tweak: quick captures must beat 1.1 v/t and may not re-walk more than
+        3 friendly tiles / 2 friendly-land moves; cheap long walks over our own land
+        are expansion's job, not greedy pre-gather filler."""
+        enemyA = _StubTile(tile_index=20, x=10, y=5, player=1, army=1, isNeutral=False)
+
+        class _QuickCapPath(_StubPath):
+            def __init__(self, tile_list, first_move, moves=None, **kwargs):
+                super().__init__(tile_list, **kwargs)
+                self._first_move = first_move
+                self._moves = moves if moves is not None else [first_move]
+
+            def get_first_move(self):
+                return self._first_move
+
+            def get_move_list(self):
+                return self._moves
+
+        def make_path(friendly_count, econ, length, friendly_move_count=0, idx_base=100):
+            friendlies = [
+                _StubTile(tile_index=idx_base + i, x=i, y=0, player=0, army=5, isNeutral=False)
+                for i in range(friendly_count)]
+            tiles = friendlies + [enemyA]
+            src_tile = friendlies[-1] if friendlies else enemyA
+            first = SimpleNamespace(source=src_tile, dest=enemyA)
+            moves = [first]
+            for i in range(friendly_move_count):
+                moves.append(SimpleNamespace(source=friendlies[i], dest=friendlies[min(i + 1, len(friendlies) - 1)]))
+            return _QuickCapPath(tiles, first, moves=moves, length=length, econ_value=econ)
+
+        # value threshold: 1.05 and 1.10 v/t rejected, 1.15 v/t accepted
+        for econ, length, expect in ((10.5, 10, False), (11.0, 10, False), (11.5, 10, True)):
+            path = make_path(1, econ, length)
+            bot = self._make_quick_capture_bot([path], [enemyA])
+            move = BotExpansionOpsModule.BotExpansionOps._get_expansion_plan_quick_capture_move(bot, set())
+            self.assertEqual(expect, move is not None, f'econ {econ}/{length}t = {econ/length:.2f} v/t')
+
+        # friendly tiles: 3 accepted, 4 rejected (at high v/t so only the cap gates)
+        accepted_path = make_path(3, 30.0, 10, idx_base=200)
+        bot = self._make_quick_capture_bot([accepted_path], [enemyA])
+        self.assertIsNotNone(BotExpansionOpsModule.BotExpansionOps._get_expansion_plan_quick_capture_move(bot, set()))
+
+        rejected_path = make_path(4, 30.0, 10, idx_base=300)
+        bot = self._make_quick_capture_bot([rejected_path], [enemyA])
+        self.assertIsNone(BotExpansionOpsModule.BotExpansionOps._get_expansion_plan_quick_capture_move(bot, set()))
+
+        # friendly-land moves: 3 friendly tiles but 3 moves onto friendly dests rejected
+        walky_path = make_path(3, 30.0, 10, friendly_move_count=3, idx_base=400)
+        bot = self._make_quick_capture_bot([walky_path], [enemyA])
+        self.assertIsNone(BotExpansionOpsModule.BotExpansionOps._get_expansion_plan_quick_capture_move(bot, set()))
+
+        # 2 friendly-land moves accepted
+        ok_path = make_path(3, 30.0, 10, friendly_move_count=2, idx_base=500)
+        bot = self._make_quick_capture_bot([ok_path], [enemyA])
+        self.assertIsNotNone(BotExpansionOpsModule.BotExpansionOps._get_expansion_plan_quick_capture_move(bot, set()))
+
 if __name__ == '__main__':
     unittest.main()

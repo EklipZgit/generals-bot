@@ -3656,6 +3656,13 @@ class BotExpansionOps:
             if SearchUtils.any_where(path.tileList, lambda t: t.army == 1 and bot._map.is_tile_friendly(t)):
                 continue
 
+            # quick captures are greedy pre-expansion filler, not round-long army walks:
+            # reject paths that spend most of their length re-walking our own land.
+            if sum(1 for t in path.tileSet if bot._map.is_tile_friendly(t)) > 3:
+                continue
+            if sum(1 for m in path.get_move_list() if m is not None and bot._map.is_tile_friendly(m.dest)) > 2:
+                continue
+
             # UnitTests/test_fix_botexpansion_crashes.py::BotExpansionOpsCrashRegressionTests.test_build_expansion_plan_logs_zero_length_option:
             # same length-0-options root cause as the FE log line: a single-tile path has
             # length 0, so divide by max(length, 1) instead of crashing the quick-capture scan.
@@ -3664,7 +3671,7 @@ class BotExpansionOps:
                 maxPath = path
                 maxScoreVt = scoreVt
 
-        if maxPath is not None and maxScoreVt > 0.99:
+        if maxPath is not None and maxScoreVt > 1.1:
             move = maxPath.get_first_move()
         #     if bot.timings.in_gather_split(bot._map.turn) and bot.timings.splitTurns < bot.timings.launchTiming:
         #         bot.timings.splitTurns += 1

@@ -3533,4 +3533,4 @@ bot_target_player=1
 # 33f 54p 4s 11/19 after pct85-scaled knapsack freed-turn tiebreak - 2 new 3,1->2,2 flow tests FAIL->PASS; leafmoves_not_do_wonky_gather PASS->FAIL is a marginal flake (51 vs >51 tiles, flips both ways on identical code)
 # 35f 56p 5s 12/4 pre-change baseline before knapsack-plan-persistence (re-injecting last-turn selected expansion options)
 # 63f 68p 4ig 26-12-24 pre-change baseline before core play area hard sink
-# 60f 74p 4ig 26-12-25 after core sink perf + fog intercept value competition + flank corridor fixes (3 existing fixed: capture_enemy_threat_adjacent_to_vacated_tile, not_find_no_expansion_moves, offer_full_launch_route; 2 new passing jHDEUAhRQ flank tests; zero new failures)
+# 59f 75p 4ig 26-12-25 after quick-capture 1.1vt/friendly-land tweak (test_should_not_launch_early fixed vs prior line; zero regressions)

@@ -605,9 +605,6 @@ class FlowExpansionTests(TestBase):
             any(line.startswith('FE flow repair:') for line in turn309_info_lines),
             f'expected an FE flow repair viewInfo line on turn 309, got: {turn309_info_lines}')
 
-# FlowExpansion baseline history
-# 0f 3p 0ig 26-12-08 post flow expand route optimization
-# 2f 6p 0ig 26-12-21 after capacity-bounding round-end capture valuations
 
     def test_should_always_make_sure_we_launch_a_big_attack_even_for_early_moved_up_round_plans(self):
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
@@ -625,11 +622,36 @@ class FlowExpansionTests(TestBase):
         bot = self.get_debug_render_bot(simHost, general.player)
         playerMap = simHost.get_player_map(general.player)
 
+        early_enemy_pokes: list[str] = []
+        max_army_committed = 0
+
+        def record_moves():
+            nonlocal max_army_committed
+            if len(simHost.sim.moves_history) == 0:
+                return
+            mv = simHost.sim.moves_history[-1][general.player]
+            if mv is None:
+                return
+            max_army_committed = max(max_army_committed, mv.army_moved)
+            # the live 9rCt3OpS_ blunder fed small stacks one at a time through the
+            # choke into the enemy-side core play area (14,4/14,6) before the enemy's
+            # round attack emerged at t778 — any small-army move onto enemy territory
+            # before then is the poke this test exists to prevent.
+            if simHost.sim.turn < 778 and mv.dest.player == enemyGeneral.player and mv.army_moved < 40:
+                early_enemy_pokes.append(f't{simHost.sim.turn} {mv.source} -> {mv.dest} ({mv.army_moved}a)')
+
+        simHost.run_between_turns(record_moves)
+
         self.begin_capturing_logging()
         winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=48)
         self.assertNoFriendliesKilled(map, general)
 
-        self.skipTest("TODO add asserts for should_always_make_sure_we_launch_a_big_attack_even_for_early_moved_up_round_plans")
+        # no early tiny-stack pokes into enemy land before the enemy attack emerges
+        self.assertEqual([], early_enemy_pokes)
+
+        # the bot must assemble and commit a large force (the enemy swings ~200 army
+        # at t778-792) rather than dribbling small stacks into the choke
+        self.assertGreaterEqual(max_army_committed, 100)
 
     def test_should_gather_before_choke_launch_at_round_start(self):
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
@@ -698,3 +720,9 @@ class FlowExpansionTests(TestBase):
         with self.subTest('post-gather expansion uses large armies'):
             self.assertIsNotNone(expansionTurn, 'No expansion plan after the gather split ended')
             self.assertFalse(unusedLargeArmies, f'Expansion at t{expansionTurn} omitted large armies: {unusedLargeArmies}')
+
+# FlowExpansion baseline history
+# 0f 3p 0ig 26-12-08 post flow expand route optimization
+# 2f 6p 0ig 26-12-21 after capacity-bounding round-end capture valuations
+# 7f 6p 1ig 26-12-24 pre-change baseline before core play area hard sink
+# 7f 6p 0ig 26-12-25 after core sink perf + fog intercept value competition + flank corridor fixes (identical nodes to core-sink after-baseline)

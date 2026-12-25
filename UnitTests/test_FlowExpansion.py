@@ -3320,6 +3320,72 @@ player_index=0
         self.assertNotIn(pocket_island_two.unique_id, arc_node_ids)
         self.assertNotIn(-pocket_island_two.unique_id, arc_node_ids)
 
+    def test_core_sink__preserves_high_army_gather_tiers_and_credits_regen(self):
+        # The enemy-core hard sink must keep high-army core-attacking gather tiers alive
+        # through Phase 3 instead of pruning them in favor of the tiny-army denser poke,
+        # and friendly city/general regen over gather turns must be credited into surplus.
+        from Gather.GatherCaptureGroupKnapsacker import EnemyCoreSinkConfig
+        rows = [
+            ['aG1', 'a30', 'a5', 'a5', 'a5', 'a5', 'aC5', 'a2', 'b1', 'b1', 'bG1'],
+        ]
+        self.begin_capturing_logging()
+
+        def build_lookup_tables():
+            map, general, enemyGeneral, builder, expander = self._build_expander_for_rows(rows)
+            expander._ensure_flow_graph_exists(builder, turns=50)
+            target_crossable = expander._detect_target_crossable_friendly_islands(
+                builder, expander.flow_graph, expander.team, expander.target_team)
+            border_pairs = expander._enumerate_border_pairs(
+                expander.flow_graph, builder, expander.team, expander.target_team, target_crossable)
+            lookup_tables = expander._process_flow_into_flow_army_turns(
+                border_pairs, expander.flow_graph, target_crossable, 50)
+            return map, enemyGeneral, expander, lookup_tables
+
+        def gather_tiers_by_capture(lookup_tables):
+            tiers = {}
+            for lookup_table in lookup_tables:
+                for enriched in lookup_table.enriched_capture_entries:
+                    key = id(enriched.capture_entry.included_target_flow_nodes) if enriched.capture_entry.included_target_flow_nodes else enriched.capture_entry.turns
+                    tiers.setdefault(enriched.capture_entry.turns, set()).add(enriched.gather_entry.turns)
+            return tiers
+
+        # Baseline without the sink: core-attacking captures only keep their minimum gather support.
+        map, enemyGeneral, expander, lookup_tables = build_lookup_tables()
+        expander._postprocess_flow_stream_gather_capture_lookup_pairs(lookup_tables)
+        baseline_max_gather_turns = 0
+        baseline_max_gathered = 0
+        for lookup_table in lookup_tables:
+            for enriched in lookup_table.enriched_capture_entries:
+                baseline_max_gather_turns = max(baseline_max_gather_turns, enriched.gather_entry.turns)
+                baseline_max_gathered = max(baseline_max_gathered, enriched.gather_entry.gathered_army)
+
+        # With the sink active on the enemy tiles: high-army tiers must survive.
+        map, enemyGeneral, expander, lookup_tables = build_lookup_tables()
+        enemy_tiles = frozenset(t for t in map.players[enemyGeneral.player].tiles)
+        expander.enemy_core_play_area = enemy_tiles
+        expander.enemy_core_sink = EnemyCoreSinkConfig(
+            sink_by_meeting_turn={20: 25, 24: 25, 28: 25, 32: 25, 36: 25},
+            econ_bonus=10.0)
+        expander._postprocess_flow_stream_gather_capture_lookup_pairs(lookup_tables)
+        sink_max_gathered = 0
+        sink_gather_entries = []
+        for lookup_table in lookup_tables:
+            for enriched in lookup_table.enriched_capture_entries:
+                sink_max_gathered = max(sink_max_gathered, enriched.gather_entry.gathered_army)
+                sink_gather_entries.append(enriched.gather_entry)
+
+        self.assertGreater(
+            sink_max_gathered, baseline_max_gathered,
+            f'core sink should preserve higher-army gather tiers than the no-sink baseline '
+            f'(sink={sink_max_gathered} vs baseline={baseline_max_gathered})')
+
+        # Friendly city/general regen over gather turns is credited: the deepest gather
+        # tier walks back through aC5 and aG1, so its credit must be positive.
+        deepest = max(sink_gather_entries, key=lambda g: g.turns)
+        regen = expander._calculate_friendly_gather_regen_credit(deepest)
+        self.assertGreater(regen, 0, 'friendly city/general regen over gather turns must be credited')
+
+
 # 51f, 72p, 5ig as of cleaning up all the hyperverbose logs. Still in the middle of figuring out why flow expand routes like dogshit
 # 65f, 79p, 6ig - 26-07-08 v rolled back, baseline.
 # 63f, 81p, 6ig - 26-07-08 after tweaks for the test_builds_flow_plan_gathering_through_neutral_border_crossings stuff by claude

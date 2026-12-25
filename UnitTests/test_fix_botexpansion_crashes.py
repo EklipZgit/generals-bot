@@ -1,8 +1,11 @@
 import unittest
+from unittest.mock import Mock
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import BotModules.BotExpansionOps as BotExpansionOpsModule
+from BehaviorAlgorithms.First25ExpansionPlanOption import First25ExpansionPlanOption
+from Gather.GatherCaptureGroupKnapsacker import PlanSolver
 
 
 class _PerfEvent:
@@ -134,6 +137,9 @@ class _FakeFlowExpander:
         self.friendlyGeneral = None
         self.enemyGeneral = None
         self.options_to_return = []
+        # build_expansion_plan reads plan_solver when assembling fog intercept launch
+        # options; the legacy solver value keeps that probe inert in these crash tests.
+        self.plan_solver = PlanSolver.MkcpPlusGreedyConflictResolution
 
     def reset_for_turn(self, map, perf_timer):
         pass
@@ -359,7 +365,7 @@ class BotExpansionOpsCrashRegressionTests(unittest.TestCase):
         bot = SimpleNamespace(
             territories=SimpleNamespace(territoryMap=None),
             general=SimpleNamespace(movable=[], army=1, lastMovedTurn=0, delta=SimpleNamespace(toTile=None)),
-            _map=SimpleNamespace(turn=195, is_tile_enemy=lambda tile: False, team_ids_by_player_index=[0, 1], remainingCycleTurns=50),
+            _map=SimpleNamespace(turn=195, cycleTurn=45, is_tile_enemy=lambda tile: False, team_ids_by_player_index=[0, 1], remainingCycleTurns=50),
             timings=SimpleNamespace(cycleTurns=50, launchTiming=30, get_turn_in_cycle=lambda turn: 0),
             city_expand_plan=None,
             perf_timer=_PerfTimer(),
@@ -475,6 +481,60 @@ class BotExpansionOpsCrashRegressionTests(unittest.TestCase):
 
         self.assertIsNone(move)
 
+
+    def test_quick_capture_move_skips_general_origin_and_first25_paths(self):
+        """jHDEUAhRQ t109: the quick-capture scan must neither pick a path whose first
+        move departs our general (stranding its army pre-expansion) nor execute a
+        First25ExpansionPlanOption outside the timed expansion commit path."""
+        generalTile = _StubTile(tile_index=10, x=18, y=18, player=0, army=30, isGeneral=True, isNeutral=False)
+        enemyA = _StubTile(tile_index=11, x=18, y=17, player=1, army=1, isNeutral=False)
+        enemyB = _StubTile(tile_index=12, x=17, y=17, player=1, army=1, isNeutral=False)
+        sourceTile = _StubTile(tile_index=13, x=16, y=17, player=0, army=5, isNeutral=False)
+
+        class _QuickPath(_StubPath):
+            def __init__(self, tile_list, first_move, **kwargs):
+                super().__init__(tile_list, **kwargs)
+                self._first_move = first_move
+
+            def get_first_move(self):
+                return self._first_move
+
+        general_path = _QuickPath(
+            [generalTile, enemyA],
+            SimpleNamespace(source=generalTile, dest=enemyA),
+            length=1, econ_value=100.0)
+        f25_path = Mock(spec=First25ExpansionPlanOption)
+        normal_path = _QuickPath(
+            [sourceTile, enemyB],
+            SimpleNamespace(source=sourceTile, dest=enemyB),
+            length=1, econ_value=4.0)
+
+        bot = SimpleNamespace(
+            behavior_allow_pre_gather_greedy_leaves=True,
+            currently_forcing_out_of_play_gathers=False,
+            _map=SimpleNamespace(
+                remainingPlayers=2,
+                is_2v2=False,
+                turn=300,
+                reachable_tiles=[enemyA, enemyB],
+                is_tile_on_team_with=lambda tile, player: tile.player == player,
+                is_tile_friendly=lambda tile: tile.player == 0),
+            approximate_greedy_turns_avail=10,
+            opponent_tracker=SimpleNamespace(winning_on_economy=lambda **kwargs: False),
+            behavior_pre_gather_greedy_leaves_offset=0,
+            timings=SimpleNamespace(in_launch_timing=lambda turn: False),
+            target_player_gather_path=None,
+            expansion_plan=SimpleNamespace(all_paths=[general_path, f25_path, normal_path]),
+            targetPlayer=1,
+            board_analysis=SimpleNamespace(flankable_fog_area_matrix=SimpleNamespace()),
+            viewInfo=SimpleNamespace(add_info_line=lambda value: None),
+        )
+
+        move = BotExpansionOpsModule.BotExpansionOps._get_expansion_plan_quick_capture_move(bot, set())
+
+        self.assertIsNotNone(move)
+        self.assertIs(sourceTile, move.source)
+        self.assertIs(enemyB, move.dest)
 
 if __name__ == '__main__':
     unittest.main()

@@ -1898,9 +1898,20 @@ class OpponentTracker(object):
                 self.last_player_move_type[player.index] = PlayerMoveCategory.FogGather
         else:
             currentCycleStats.moves_spent_capturing_visible_tiles += 1
-            currentCycleStats.army_annihilated_visible -= source.delta.armyDelta
+            # Tests/test_FlowExpansion.py::FlowExpansionTests.test_should_always_make_sure_we_launch_a_big_attack_even_for_early_moved_up_round_plans:
+            # visible combat annihilation must credit BOTH teams' cycle stats: when our
+            # stack kills the enemy's emerged attack (or vice versa), the defender's team
+            # needs the annihilated total so did_player_already_attack_this_round keeps
+            # seeing the spent attack army after visible_army_large drops to zero.
+            annihilated = -source.delta.armyDelta
             if dest.player == player.index:
-                currentCycleStats.army_annihilated_visible -= dest.army - dest.delta.expectedDelta
+                annihilated -= dest.army - dest.delta.expectedDelta
+            currentCycleStats.army_annihilated_visible += annihilated
+            if dest.delta.oldOwner >= 0 and not self.map.is_player_on_team_with(player.index, dest.delta.oldOwner):
+                defenderTeam = self._team_lookup_by_player[dest.delta.oldOwner]
+                defenderStats = self.current_team_cycle_stats[defenderTeam]
+                if defenderStats is not None:
+                    defenderStats.army_annihilated_visible += max(0, annihilated)
 
             if dest.delta.oldOwner == -1 and dest.isCity:
                 currentCycleStats.neutral_city_army_spent += dest.delta.oldArmy
@@ -3155,13 +3166,41 @@ class OpponentTracker(object):
         if stats is None:
             return False
 
+
         # Tests/test_Expansion.py::ExpansionTests.test_should_cap_enemy_tiles_with_frontline_armies_instead_of_gathering_over_1s:
         # approximate_army_gathered_this_cycle is already decremented on fog captures/annihilation,
         # while army_annihilated_visible and army_annihilated_fog are positive totals of army spent
         # fighting this cycle. Subtracting them inverted the sign and made did_player_already_attack_this_round
         # return False after the opponent emerged and fought, triggering spurious FE fog overrides.
-        gathered = stats.approximate_army_gathered_this_cycle
-        gathered += stats.army_annihilated_visible + stats.army_annihilated_fog
+        # Tests/test_FlowExpansion.py::FlowExpansionTests.test_should_always_make_sure_we_launch_a_big_attack_even_for_early_moved_up_round_plans:
+        # large visible non-city stacks count toward already-spent attack army using the same
+        # per-player tile cutoff as _execute_emergence: when the big stack emerges, fogAvail
+        # drops AND visible_army_large rises, flipping the comparison; when we intercept and
+        # annihilate it, the same army transfers into army_annihilated_visible so the answer
+        # stays True for the rest of the round.
+        visible_army_large = 0
+        players = getattr(self.map, 'players', None)
+        avg_tile_values = getattr(self, 'assumed_player_average_tile_values', None)
+        if players is not None:
+            for pIdx in stats.players:
+                if 0 <= pIdx < len(players):
+                    teamPlayer = players[pIdx]
+                    avg_val = avg_tile_values[pIdx] if avg_tile_values is not None and pIdx < len(avg_tile_values) else 1.5
+                    tileCutoff = avg_val * 1.5 + 1.0
+                    for t in teamPlayer.tiles:
+                        if t.visible and not t.isCity and not t.isGeneral and t.army > tileCutoff:
+                            visible_army_large += t.army - 1
+        gathered = (
+            stats.approximate_army_gathered_this_cycle
+            + stats.army_annihilated_visible
+            + stats.army_annihilated_fog
+            + visible_army_large
+            # _assume_fog_empty_tile_capture_move decrements approximate_army_gathered_this_cycle
+            # and increments this counter whenever a fog neutral capture draws from gathered army,
+            # so adding it back prevents gathered drifting negative as the opponent expands in fog
+            # (which flipped this check back to False mid-launch on y03CneSyk t81).
+            + getattr(stats, 'number_assumed_two_expansions_that_may_be_fog_distance', 0)
+        )
 
         if stats._approximate_fog_army_available_total + stats.approximate_fog_city_army // 2 <= gathered: # gathered // 2 ?
             return True

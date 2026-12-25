@@ -1661,7 +1661,6 @@ bot_target_player=1
         self.assertTileDifferentialGreaterThan(2, simHost, 'should cap 2 tiles and then use general for more land')
 
 
-
     def test_should_cap_2_and_then_use_general_for_more_land_wtf__2(self):
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
         mapFile = 'GameContinuationEntries/should_cap_2_and_then_use_general_for_more_land_wtf__2___fYtZ22tcM---0--95.txtmap'
@@ -2585,21 +2584,6 @@ bot_target_player=1
             self.assertEqual(general.player, chainTile.player, f'recapture line tile {x},17 should be ours by round end, got player {chainTile.player}')
 
 
-# 15f-23p-2s totally original
-# 17f-21p RE 19-19 minus the self-tile-penalty
-# 15f-23p-2s self-tile-penalty 0.2 instead of 0.5
-# 16f-22p-2s with cutoff
-# 17f-21p-2s no cutoff
-# 14-24 with cutoff tweak
-# 15-23 with revamp of including all paths from tile if any path from tile meets value per turn cutoff
-# 13-25 ^ but rolled back early one?
-# 25f 30p
-# 28f 49p 2s ish, some are inconsistent, between 26 and 30f
-# 35f 45p with intercepts included in expansion but after fixing not using core path properly
-# 34f 53p 4s 11/19 before pct85-scaled knapsack freed-turn tiebreak
-# 33f 54p 4s 11/19 after pct85-scaled knapsack freed-turn tiebreak - 2 new 3,1->2,2 flow tests FAIL->PASS; leafmoves_not_do_wonky_gather PASS->FAIL is a marginal flake (51 vs >51 tiles, flips both ways on identical code)
-# 35f 56p 5s 12/4 pre-change baseline before knapsack-plan-persistence (re-injecting last-turn selected expansion options)
-
     def test_should_offer_full_launch_route_to_expansion_before_launch_timing(self):
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
         mapFile = 'GameContinuationEntries/should_launch_full_army_down_attack_path_not_expand_with_launch_tiles___UD-FswSiV---1--175.txtmap'
@@ -3396,3 +3380,157 @@ bot_target_player=1
         winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=27)
         self.assertNoFriendliesKilled(map, general)
 
+
+    def test_should_complete_launches_not_keep_rerallying_from_general(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_complete_launches_not_keep_rerallying_from_general___y03CneSyk---1--74.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_complete_launches_not_keep_rerallying_from_general___y03CneSyk---1--74.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 74, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=74)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 26 turns after turn 74
+        simHost.queue_player_moves_str(enemyGeneral.player, '12,11->10,11->10,12->9,12  12,8->12,9  18,9->17,9  17,7->17,8  17,6->16,6  13,8->13,7  11,7->12,7  17,13->17,14  18,7->18,6  9,12->9,11  18,11->18,5->17,5->17,4->16,4->16,2->15,2->15,1')  # replay moves: y03CneSyk
+        # simHost.queue_player_moves_str(general.player, '1,16->2,16  4,12->4,11  5,15->4,15  2,16->5,16  1,16->2,16  5,16->6,16->6,15  3,12->4,12->4,11  1,16->2,16  6,15->6,14  2,16->4,16->4,15->6,15->6,14->9,14->9,12->10,12->10,11')  # replay line for Human.exe
+        # proof (+4 tileDiff vs -1 for Proof 2 rally, -11 replay):
+        # simHost.queue_player_moves_str(general.player, '5,15->4,15  3,12->4,12->4,10  1,16->6,16->6,14->9,14->9,12->10,12->10,11->12,11->12,8->13,8->13,7')
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        # y03CneSyk t75..99: the live game kept pulling army back out of the general
+        # (1,16) to re-rally instead of completing the launch it already started.
+        # Once the launch is committed, the general must stop feeding new departures
+        # into re-rallies before turn 85.
+        early_general_departures: list[str] = []
+
+        def record_general_departures():
+            if len(simHost.sim.moves_history) == 0:
+                return
+            mv = simHost.sim.moves_history[-1][general.player]
+            if mv is None:
+                return
+            if mv.source.x == 1 and mv.source.y == 16 and simHost.sim.turn < 85:
+                early_general_departures.append(f't{simHost.sim.turn} {mv.source} -> {mv.dest}')
+
+        simHost.run_between_turns(record_general_departures)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=26)
+        self.assertNoFriendliesKilled(map, general)
+
+        # must NOT keep re-rallying from general before turn 85
+        self.assertLessEqual(len(early_general_departures), 1, f'general re-rally departures before t85: {early_general_departures}')
+
+        tileDiff = self.get_tile_differential(simHost, general.player, enemyGeneral.player)
+        self.assertGreaterEqual(tileDiff, 0)
+
+
+
+    def test_should_attack_up_flank_corridor_instead_of_gathering_corridor_tiles_elsewhere(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_attack_up_flank_corridor_instead_of_gathering_corridor_tiles_elsewhere___jHDEUAhRQ---1--107.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_attack_up_flank_corridor_instead_of_gathering_corridor_tiles_elsewhere___jHDEUAhRQ---1--107.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 107, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=107)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 43 turns after turn 107
+        simHost.queue_player_moves_str(enemyGeneral.player, '2,3->2,2  1,3->1,4->0,4  none  4,4->5,4  6,5->6,1->10,1->10,3  16,10->16,9  15,10->15,9  14,10->13,10  17,12->17,15  16,11->16,10->17,10  8,7->8,8  7,7->7,8  1,10->1,8->2,8->2,7->13,7->13,8->11,8')  # replay moves: dust
+        # simHost.queue_player_moves_str(general.player, '11,11->10,11  18,17->18,15->15,15->15,16  11,10->11,8->9,8->9,7  8,16->8,15  10,15->10,14  18,19->18,18  11,7->12,7  15,18->15,19  12,12->11,12  13,18->13,19  12,17->12,19  14,18->14,19  16,12->16,11  10,7->11,7->11,6  17,18->16,18->16,17->15,17->15,16->12,16  18,18->18,15->17,15z  18,15->18,14  17,15->17,12  11,16->12,16->12,14')  # replay line for Human.exe
+        # proof:
+        # simHost.queue_player_moves_str(general.player, '15,15->17,15  13,18->13,19  15,18->15,19  8,15->8,13  10,15->10,14  10,8->9,8  11,7->11,6  18,18->18,15->17,15->17,12->16,12->16,10->13,10')
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=43)
+        self.assertNoFriendliesKilled(map, general)
+
+        botMoves = [hist[general.player] for hist in simHost.sim.moves_history
+                    if general.player < len(hist) and hist[general.player] is not None]
+        moveStrs = [f'{m.source.x},{m.source.y}->{m.dest.x},{m.dest.y}' for m in botMoves]
+        # No gathering the eastern flank corridor backwards toward 15,16/12,16.
+        for banned in ('16,15->15,15', '16,12->15,12', '18,15->17,15', '17,15->16,15'):
+            self.assertNotIn(banned, moveStrs, f'backward corridor staging {banned}: {moveStrs}')
+        # Never move off the general toward 18,17 and then strand/walk back (the t109
+        # live blunder cost a 3-turn round trip). Departing up the flank is fine when
+        # it keeps pushing forward; the blunder is the walk back onto the general.
+        if '18,18->18,17' in moveStrs:
+            departIdx = moveStrs.index('18,18->18,17')
+            self.assertNotIn('18,17->18,18', moveStrs[departIdx + 1:],
+                             f'general departed toward 18,17 then walked back: {moveStrs}')
+        # The eastern flank corridor must be captured and held.
+        simMap = simHost.sim.sim_map
+        for x, y in [(17, 14), (17, 13), (17, 12), (16, 10), (15, 10), (16, 12), (18, 15)]:
+            self.assertEqual(general.player, simMap.At(x, y).player,
+                             f'expected corridor tile {x},{y} owned at round end')
+        # End-of-round tile diff vs live -10: at worst within 3 of the enemy.
+        tileDiff = self.get_tile_differential(simHost, general.player, enemyGeneral.player)
+        self.assertGreaterEqual(tileDiff, -3,
+                                f'end-of-round tileDiff {tileDiff}')
+
+    def test_should_immediately_push_up_general_flank_instead_of_splitting_on_18_15(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_immediately_push_up_general_flank_instead_of_splitting_on_18_15___jHDEUAhRQ---1--129.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_immediately_push_up_general_flank_instead_of_splitting_on_18_15___jHDEUAhRQ---1--129.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 129, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=129)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 21 turns after turn 129
+        simHost.queue_player_moves_str(enemyGeneral.player, '16,10->17,10  8,7->8,8  7,7->7,8  1,10->1,8->2,8->2,7->13,7->13,8->11,8')  # replay moves: dust
+        # simHost.queue_player_moves_str(general.player, '16,12->16,11  10,7->11,7->11,6  17,18->16,18->16,17->15,17->15,16->12,16  18,18->18,15->17,15z  18,15->18,14  17,15->17,12  11,16->12,16->12,14')  # replay line for Human.exe
+        # proof:
+        # simHost.queue_player_moves_str(general.player, '18,18->18,15->17,15->17,12->16,12->16,10->15,10->13,10')
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=21)
+        self.assertNoFriendliesKilled(map, general)
+
+        botMoves = [hist[general.player] for hist in simHost.sim.moves_history
+                    if general.player < len(hist) and hist[general.player] is not None]
+        moveStrs = [f'{m.source.x},{m.source.y}->{m.dest.x},{m.dest.y}' for m in botMoves]
+        # Never half-split off 18,15 onto the 1-tile dead end (18,14), stranding
+        # 12-13 excess army (the t142 live blunder).
+        self.assertFalse(
+            any(m.move_half and m.source.x == 18 and m.source.y == 15 for m in botMoves),
+            f'half split from 18,15: {moveStrs}')
+        # No wasting the round staging backwards down the main line toward 12,16.
+        self.assertNotIn('17,18->16,18', moveStrs, f'backward main-line staging: {moveStrs}')
+        self.assertFalse(
+            any(m.dest.x == 12 and m.dest.y == 16 for m in botMoves),
+            f'staged down to 12,16: {moveStrs}')
+        # The eastern flank above the general must be captured and held.
+        simMap = simHost.sim.sim_map
+        for x, y in [(17, 14), (17, 13), (17, 12), (16, 11), (16, 10), (15, 10)]:
+            self.assertEqual(general.player, simMap.At(x, y).player,
+                             f'expected corridor tile {x},{y} owned at round end')
+        # End-of-round tile diff vs live -10 / old-branch -22.
+        tileDiff = self.get_tile_differential(simHost, general.player, enemyGeneral.player)
+        self.assertGreaterEqual(tileDiff, -2,
+                                f'end-of-round tileDiff {tileDiff}')
+# Expansion baseline history
+# 15f-23p-2s totally original
+# 17f-21p RE 19-19 minus the self-tile-penalty
+# 15f-23p-2s self-tile-penalty 0.2 instead of 0.5
+# 16f-22p-2s with cutoff
+# 17f-21p-2s no cutoff
+# 14-24 with cutoff tweak
+# 15-23 with revamp of including all paths from tile if any path from tile meets value per turn cutoff
+# 13-25 ^ but rolled back early one?
+# 25f 30p
+# 28f 49p 2s ish, some are inconsistent, between 26 and 30f
+# 35f 45p with intercepts included in expansion but after fixing not using core path properly
+# 34f 53p 4s 11/19 before pct85-scaled knapsack freed-turn tiebreak
+# 33f 54p 4s 11/19 after pct85-scaled knapsack freed-turn tiebreak - 2 new 3,1->2,2 flow tests FAIL->PASS; leafmoves_not_do_wonky_gather PASS->FAIL is a marginal flake (51 vs >51 tiles, flips both ways on identical code)
+# 35f 56p 5s 12/4 pre-change baseline before knapsack-plan-persistence (re-injecting last-turn selected expansion options)
+# 63f 68p 4ig 26-12-24 pre-change baseline before core play area hard sink
+# 60f 74p 4ig 26-12-25 after core sink perf + fog intercept value competition + flank corridor fixes (3 existing fixed: capture_enemy_threat_adjacent_to_vacated_tile, not_find_no_expansion_moves, offer_full_launch_route; 2 new passing jHDEUAhRQ flank tests; zero new failures)

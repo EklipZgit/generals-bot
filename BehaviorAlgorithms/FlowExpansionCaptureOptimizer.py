@@ -482,6 +482,15 @@ def optimize_flow_expansion_capture(
             if sum(end_excess.values()) + charge > overkill_budget:
                 continue
             hostile = sum(1 for t in xs if _is_hostile_tile(t, player, team_ids))
+            # Dead-end half-split guard: a side branch whose terminal excess dwarfs the
+            # hostile captures it performs just strands army on a dead end (jHDEUAhRQ
+            # t142: 27 army half-splitting onto a single 1-tile neutral dead end left
+            # 12-13 army uselessly parked). The excess must be proportionate to both
+            # the number of hostile captures and their actual capture cost.
+            side_excess = end_excess.get(xs[-1], 0)
+            side_hostile_cost = sum(army_at(t) + 1 for t in xs if _is_hostile_tile(t, player, team_ids))
+            if side_excess > max(2, 3 * hostile) and side_excess > side_hostile_cost:
+                continue
             rank = (end_excess.get(xs[-1], 0), -hostile, len(side),
                     tuple(t.tile_index for t in xs))
             if best_split is None or rank < best_split[0]:

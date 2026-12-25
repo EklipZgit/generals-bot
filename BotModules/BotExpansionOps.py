@@ -46,7 +46,7 @@ from BehaviorAlgorithms.IterativeExpansion import ArmyFlowExpander, ITERATIVE_EX
 from BehaviorAlgorithms.First25ExpansionPlanOption import First25ExpansionPlanOption
 from BehaviorAlgorithms.LaunchPlanOption import CommittedFogLaunch, FogInterceptLaunchOption, FogLaunchContact, LaunchPlanOption
 from Gather import GatherCapturePlan, get_tree_moves, prune_mst_to_turns
-from Gather.GatherCaptureGroupKnapsacker import PlanSolver
+from Gather.GatherCaptureGroupKnapsacker import CORE_SINK_END_OF_ROUND_SPRINT_CYCLE_TURN, CORE_SINK_MEETING_CYCLE_TURNS, EnemyCoreSinkConfig, PlanSolver
 from Interfaces import TilePlanInterface
 from MapMatrix import MapMatrix, MapMatrixInterface
 from Path import Path, MoveListPath
@@ -1135,64 +1135,54 @@ class BotExpansionOps:
                     flowExpander.use_debug_asserts = False
 
                     try:
-                        # Build army override matrix; override the last connected fog tile on the
-                        # intergeneral path with the predicted fog army amount and reward econ value.
+                        # Enemy-side core play area hard sink: knapsack options attacking
+                        # the enemy half of the core play area may only be selected when
+                        # their collective surplus army meets the round fog-army risk at
+                        # the fixed meeting grid; satisfying the sink earns one
+                        # intertwined econ bonus. The army override matrix stays clean.
                         armyOverrideMatrix = get_tile_army_mapmatrix(bot._map)
                         bonusCapturePointMatrixForFlow = bonusCapturePointMatrix
+                        enemyCorePlayArea = None
+                        enemyCoreSink = None
                         validTargetPlayer = bot.targetPlayer is not None and 0 <= bot.targetPlayer < len(bot._map.team_ids_by_player_index)
-                        if validTargetPlayer and bot.target_player_gather_path is not None and not bot.opponent_tracker.did_player_already_attack_this_round(bot.targetPlayer):
-                            # Walk from the enemy-general end (tail) toward our general (start).
-                            # Find the last non-visible tile before the first visible tile —
-                            # i.e., the fog-boundary tile closest to our side.
-                            enemyFogAttackFromTiles = []
-                            distToEnFog = 0
-                            foundFog = False
-                            for pathTile in bot.shortest_path_to_target_player.tileList:
-                                if not pathTile.visible:
-                                    enemyFogAttackFromTiles.append(pathTile)
-                                    foundFog = True
-                                if len(enemyFogAttackFromTiles) >= 5:
-                                    break
-
-                                if not foundFog:
-                                    distToEnFog += 1
-                            if bot.enemy_attack_path is not None:
-                                for pathTile in reversed(bot.enemy_attack_path.tileList):
-                                    if not pathTile.visible:
-                                        enemyFogAttackFromTiles.append(pathTile)
-                                    if len(enemyFogAttackFromTiles) >= 10:
-                                        break
-
-                                    if not foundFog:
-                                        distToEnFog += 1
-
-                            if len(enemyFogAttackFromTiles) > 0:
-                                maxTurns = max(1, bot.opponent_tracker.get_predicted_attack_turn_by_dist_to_fog(bot.targetPlayer, distToEnFog))
-                                inTurns = min(20, maxTurns)
-                                predictedArmy = bot.opponent_tracker.get_approximate_fog_army_risk(bot.targetPlayer, None, inTurns=inTurns)
-                                perTileArmy = predictedArmy // len(enemyFogAttackFromTiles)
-
-                                # Clone the bonus matrix so we don't mutate the shared one
-                                bonusCapturePointMatrixForFlow = bonusCapturePointMatrix.copy()
-                                econBonus = float(remainingCycleTurns) // 2  # + 5   ## wtf was the +5 here for???
-                                econBonusPerTile = econBonus / len(enemyFogAttackFromTiles)
-                                for tile in enemyFogAttackFromTiles:
-                                    # Tests/test_Expansion.py::ExpansionTests.test_should_expand_up_enemy_column_to_round_end:
-                                    # only fog-NEUTRAL tiles get the predicted-army override. Enemy tiles already carry a
-                                    # believed army value (eg 9,8 known a4) and splitting predictedArmy across the fog list
-                                    # REPLACED that belief with a smaller number (14//5=2), making the boundary tile look
-                                    # cheaper to capture than our own intel says and feeding phantom edge-combo paths.
-                                    if tile.player == -1:
-                                        armyOverrideMatrix.raw[tile.tile_index] = perTileArmy
-                                        bot.viewInfo.midLeftGridText.raw[tile.tile_index] = f'a{perTileArmy}'
-                                    bonusCapturePointMatrixForFlow.raw[tile.tile_index] += econBonusPerTile
-                                    bot.viewInfo.bottomMidLeftGridText.raw[tile.tile_index] = f'e{econBonusPerTile:.2f}'
-
-                                bot.viewInfo.add_info_line(
-                                    f'FE fog ovr ({enemyFogAttackFromTiles[0].x},{enemyFogAttackFromTiles[0].y}) '
-                                    f'army={predictedArmy} econ={econBonus:.3f}'
-                                )
-                                bot.viewInfo.add_targeted_tiles_with_legend(enemyFogAttackFromTiles, f'FE enemy fog @{enemyFogAttackFromTiles[0]} e{econBonus:.2f} a{predictedArmy} fogDist {distToEnFog} inTurns {inTurns}', TargetStyle.PURPLE)
+                        if (validTargetPlayer
+                                and not bot.opponent_tracker.did_player_already_attack_this_round(bot.targetPlayer)
+                                # end-of-round sprint cutoff: past the last fixed meeting time the
+                                # sink must not hold frontline stacks back from breaching and capping
+                                # enemy tiles before the turn-50 army bonus.
+                                and bot._map.cycleTurn < CORE_SINK_END_OF_ROUND_SPRINT_CYCLE_TURN
+                                and bot.board_analysis is not None
+                                and bot.board_analysis.core_play_area_matrix is not None
+                                and bot.board_analysis.intergeneral_analysis is not None
+                                and bot.board_analysis.intergeneral_analysis.aMap is not None
+                                and bot.board_analysis.intergeneral_analysis.bMap is not None):
+                            coreMatrix = bot.board_analysis.core_play_area_matrix.raw
+                            aMap = bot.board_analysis.intergeneral_analysis.aMap.raw
+                            bMap = bot.board_analysis.intergeneral_analysis.bMap.raw
+                            # Fog tiles only: the hard sink models hidden fog army;
+                            # visible tiles already expose their exact standing army.
+                            enemyCorePlayAreaSet = frozenset(
+                                tile for tile in bot._map.pathable_tiles
+                                if not tile.visible and coreMatrix[tile.tile_index] and bMap[tile.tile_index] < aMap[tile.tile_index]
+                            )
+                            cycleTurn = bot._map.cycleTurn
+                            activeGrid = [m for m in CORE_SINK_MEETING_CYCLE_TURNS if m >= cycleTurn] or [cycleTurn]
+                            sinkByMeetingTurn = {
+                                m: max(0, bot.opponent_tracker.get_approximate_fog_army_risk(bot.targetPlayer, None, inTurns=max(0, m - cycleTurn)))
+                                for m in activeGrid
+                            }
+                            if len(enemyCorePlayAreaSet) > 0 and any(s > 0 for s in sinkByMeetingTurn.values()):
+                                enemyCorePlayArea = enemyCorePlayAreaSet
+                                econBonus = float(remainingCycleTurns) // 2
+                                enemyCoreSink = EnemyCoreSinkConfig(sink_by_meeting_turn=sinkByMeetingTurn, econ_bonus=econBonus)
+                                firstM, lastM = min(sinkByMeetingTurn), max(sinkByMeetingTurn)
+                                if firstM == lastM:
+                                    bot.viewInfo.add_info_line(f'FE core sink @{firstM}: a{sinkByMeetingTurn[firstM]} e{econBonus:.1f}')
+                                else:
+                                    bot.viewInfo.add_info_line(f'FE core sink @{firstM}-{lastM}: a{sinkByMeetingTurn[firstM]}-{sinkByMeetingTurn[lastM]} e{econBonus:.1f}')
+                                logbook.info(
+                                    f'FE core sink detail: cycleTurn={cycleTurn} grid={sinkByMeetingTurn} '
+                                    f'coreTiles={len(enemyCorePlayAreaSet)} econBonus={econBonus:.2f}')
 
 
                         # Tests/test_Expansion.py::ExpansionTests.test_should_flow_toward_enemy_chain_not_gather_off_attack_line:
@@ -1231,8 +1221,8 @@ class BotExpansionOps:
                             bot, expansionNegatives | omSources, remainingCycleTurns)
                             if overrideTurns < 0 and flowExpander.plan_solver is not PlanSolver.MkcpPlusGreedyConflictResolution else [])
                         additionalOptionsToInclude.extend(fogLaunchOptions)
-                        launchOptions = ([] if fogLaunchOptions else BotExpansionOps.get_launch_plan_options(
-                            bot, expansionNegatives | omSources, remainingCycleTurns))
+                        launchOptions = BotExpansionOps.get_launch_plan_options(
+                            bot, expansionNegatives | omSources, remainingCycleTurns)
                         additionalOptionsToInclude.extend(launchOptions)
                         # Print the knapsack launch candidates in the same econ-per-turn
                         # comparison format as the opt int / opt OM input lines above, so
@@ -1295,7 +1285,8 @@ class BotExpansionOps:
                                 lastExecutedMove,
                                 bot.player.index,
                                 bonusCapturePointMatrixForFlow,
-                                ITERATIVE_EXPANSION_EN_CAP_VAL)
+                                ITERATIVE_EXPANSION_EN_CAP_VAL,
+                                army_override_matrix=armyOverrideMatrix)
                             for reinjected in reinjectedOptions:
                                 # A persisted plan whose footprint still covers an
                                 # offensive-micro source would spend the reserved stack.
@@ -1360,6 +1351,8 @@ class BotExpansionOps:
                             leafMoves=bot.leafMoves,  # frontier edge moves used as gather-plan-extension inputs (not gather-tree leaf ordering)
                             offensive_micro_sources=frozenset(omSources),
                             viewInfo=bot.viewInfo,
+                            enemy_core_play_area=enemyCorePlayArea,
+                            enemy_core_sink=enemyCoreSink,
                         )
                         cumulative = 0.0
                         cumulativeTurns = 0
@@ -2678,13 +2671,27 @@ class BotExpansionOps:
             return options
 
         # No winning march: retreat neither into the rear nor into an underfunded attack.
-        # Stage toward the same choke without leaving friendly land.
+        # Stage toward the same choke without leaving friendly land. Staging only
+        # makes sense when (a) enough round remains to stage AND use the staged stack,
+        # (b) the staged army covers a meaningful fraction of the incoming threat, and
+        # (c) the gather collects real stacks - stripping 2-army flank corridor tiles
+        # at ~1.9 net army/turn (jHDEUAhRQ t107) is pure loss, while massing 355 army
+        # in 32 turns (9rCt3OpS_ t750, ~11 net army/turn) is the best defense available.
+        if budget < 25:
+            return []
         stage = gather_for(stageBudget)
         ourArmy = arrival_army(stage)
         if ourArmy is None or len(stage) > stageBudget:
             return []
+        if ourArmy * 2 < frontRisk:
+            return []
+        net_army_per_turn = (ourArmy - rally.army) / max(len(stage), 1)
+        if net_army_per_turn < 4.0:
+            return []
+        stageEcon = (min(1.5, 0.12 * net_army_per_turn) * len(stage)
+                     * min(1.0, ourArmy / max(frontRisk, 1)))
         return [FogInterceptLaunchOption(
-            stage, now, 0.0, FogLaunchContact(frontEta, frontRisk, bot.targetPlayer, 0), ourArmy)]
+            stage, now, stageEcon, FogLaunchContact(frontEta, frontRisk, bot.targetPlayer, 0), ourArmy)]
 
     @staticmethod
     def get_launch_plan_options(bot: EklipZBot, expansionNegatives: typing.Set[Tile], turnBudget: int) -> typing.List[LaunchPlanOption]:
@@ -3627,8 +3634,15 @@ class BotExpansionOps:
         maxScoreVt = -1
         for path in bot.expansion_plan.all_paths:
             # Launch routes execute only through the timed commit path, never as a
-            # bare quick-capture first-move.
-            if isinstance(path, LaunchPlanOption):
+            # bare quick-capture first-move. First25 expansion plans likewise commit
+            # through the timed expansion path.
+            if isinstance(path, (LaunchPlanOption, First25ExpansionPlanOption)):
+                continue
+            # A pre-gather greedy quick-capture must never move army off our general
+            # before expansion/launch is ready (jHDEUAhRQ t109 stranded the general
+            # army on 18,17 for a 3-turn walk back).
+            quick_first_move = path.get_first_move()
+            if quick_first_move is None or quick_first_move.source.isGeneral:
                 continue
             if highValueSet.isdisjoint(path.tileSet):
                 continue

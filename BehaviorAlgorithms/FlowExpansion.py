@@ -3431,6 +3431,19 @@ class ArmyFlowExpanderV2:
             ))
             group_id += 1
 
+        # Tests/test_CityGather.py::CityGatherTests.test_should_prioritize_city_capture_over_continuing_expansion:
+        # A stage that cannot win contact is a fallback, not a reason to reserve
+        # the army and turns of an executable city bid. Check after the budget,
+        # value, and threat-block gates, not against speculative city targets.
+        if (any(isinstance(option.plan, FogInterceptLaunchOption) and option.plan.is_staging
+                for option in external_options)
+                and any(option.plan.requiredDelay == 0 and not isinstance(option.plan, LaunchPlanOption)
+                        and any(tile.isCity and not self.map.is_tile_on_team(tile, self.team)
+                                for tile in option.tile_set)
+                        for option in external_options)):
+            external_options = [option for option in external_options
+                                if not isinstance(option.plan, FogInterceptLaunchOption) or not option.plan.is_staging]
+
         return external_options
 
     def _is_plan_blocked_by_threat_blocking_tiles(self, plan: TilePlanInterface) -> bool:

@@ -425,6 +425,7 @@ def optimize_first_25(
     @param no_recurse: Used to prevent infinite recursion when optimizing with alt tile weights
     @param skipTiles: Tiles that will be not counted for expansion
     @param no_log: skip logging everything except the final result
+    @param override_start_turn: absolute start turn for a projected expansion plan.
     @return:
     """
 
@@ -452,6 +453,10 @@ def optimize_first_25(
         mapTurnAtStart = override_start_turn
         genArmyAtStart += (override_start_turn - map.turn) // 2
 
+    # Tests/test_Expansion.py::ExpansionTests.test_should_score_first25_expansion_after_round_boundary:
+    # The scoring horizon is round-relative, but the stored launch turn stays absolute.
+    turnInCycle = mapTurnAtStart % 50
+
     maxResultPaths = None
     maxVal = None
     maxTiles = prune_cutoff
@@ -468,7 +473,7 @@ def optimize_first_25(
                 genArmyAtStart,
                 distToGenMap,
                 tile_minimization_maps,
-                turn=mapTurnAtStart,
+                turn=turnInCycle,
                 max_allow_wasted_moves=0,  # force no wasted moves for this attempt
                 debug_view_info=debug_view_info,
                 visited_set=alreadyOwned,
@@ -478,7 +483,16 @@ def optimize_first_25(
                 cutoff_time=time.perf_counter() + 0.01,
                 no_log=no_log)
 
-            launchVal = __evaluate_plan_value(map, general, genArmyAtStart, map.turn, launchResult, dist_to_gen_map=distToGenMap, tile_weight_map=evaluation_tile_minimization_map, already_owned=alreadyOwned, no_log=no_log)
+            launchVal = __evaluate_plan_value(
+                map,
+                general,
+                genArmyAtStart,
+                turnInCycle,
+                launchResult,
+                dist_to_gen_map=distToGenMap,
+                tile_weight_map=evaluation_tile_minimization_map,
+                already_owned=alreadyOwned,
+                no_log=no_log)
             logbook.info(f'{genArmy} NO WASTED BASELINE launch ({launchVal}) in {time.perf_counter() - startTime:.4f}s')
             maxVal = launchVal
             maxResultPaths = launchResult
@@ -570,7 +584,16 @@ def optimize_first_25(
             no_log=no_log)
         for _ in range(mapTurnAtStart, launchTurn):
             launchResult.insert(0, None)
-        launchVal = __evaluate_plan_value(map, general, genArmyAtStart, map.turn, launchResult, dist_to_gen_map=distToGenMap, tile_weight_map=evaluation_tile_minimization_map, already_owned=alreadyOwned, no_log=no_log)
+        launchVal = __evaluate_plan_value(
+            map,
+            general,
+            genArmyAtStart,
+            turnInCycle,
+            launchResult,
+            dist_to_gen_map=distToGenMap,
+            tile_weight_map=evaluation_tile_minimization_map,
+            already_owned=alreadyOwned,
+            no_log=no_log)
         logbook.info(f'{genArmy} ({optimalWastedMoves}) launch ({launchVal}) {">>>" if maxVal is None or maxVal < launchVal else "<"} prev launches (prev max {maxVal})')
         if maxVal is None or launchVal > maxVal:
             maxVal = launchVal
@@ -593,8 +616,7 @@ def optimize_first_25(
         maxTiles = maxVal[0]
 
     logbook.info(f'max launch result  v')
-    val = get_start_expand_captures(map, general, general.army, mapTurnAtStart, maxResultPaths, alreadyOwned=alreadyOwned, noLog=False)
-    # val = len(alreadyOwned) + get_start_expand_captures(map, general, general.army, mapTurnAtStart, maxResultPaths, alreadyOwned=alreadyOwned, noLog=False)
+    val = get_start_expand_captures(map, general, genArmyAtStart, turnInCycle, maxResultPaths, alreadyOwned=alreadyOwned, noLog=False)
     logbook.info(f'max launch result {maxVal}, turn {launchTurn} ^')
     if val != maxTiles:
         raise AssertionError(f'maxTiles {maxTiles} did not match expand val {val}')

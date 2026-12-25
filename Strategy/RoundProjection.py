@@ -1,4 +1,5 @@
 import typing
+from collections import deque
 from dataclasses import dataclass
 
 from Behavior.ArmyInterceptionModels import InterceptionOptionInfo
@@ -106,13 +107,44 @@ def _get_intercepted_threat_sources(
     return intercepted
 
 
+# UnitTests/test_city_round_projection.py::RoundProjectionTests.test_round_projection_counts_reinforceable_city_defense -
+# city defense is not just the army physically on the city at projection start; connected friendly
+# stacks that can move into the city before the attacker arrives are part of the same material defense.
+def _get_reinforcing_city_defense(
+        city: Tile,
+        defendingPlayers: typing.Set[int],
+        captureStep: int,
+        consumedDefenders: typing.Set[Tile]) -> int:
+    """Estimate friendly army that can reinforce a city before an attacker reaches it."""
+    if captureStep <= 1:
+        return 0
+
+    visited = {city, *consumedDefenders}
+    frontier = deque([(city, 0)])
+    reinforcement = 0
+    while frontier:
+        current, distance = frontier.popleft()
+        next_distance = distance + 1
+        if next_distance >= captureStep:
+            continue
+        for adjacent in current.movable:
+            if adjacent in visited or adjacent.isNotPathable or adjacent.player not in defendingPlayers:
+                continue
+            visited.add(adjacent)
+            if not adjacent.isGeneral and adjacent.army - 1 >= 2:
+                reinforcement += adjacent.army - 1
+            frontier.append((adjacent, next_distance))
+    return reinforcement
+
+
 # Tests/test_ArmyInterception.py::ArmyInterceptionTests.test_should_intercept_threat_with_bigger_end_of_round_option and
 # UnitTests/test_city_round_projection.py::RoundProjectionTests.test_round_projection_ignores_suicidal_negative_army_city_path -
 # physical captures stop where the moving stack dies or is intercepted; tileSet alone advertises impossible downstream captures.
 def _iter_capturable_tiles(
         option: TilePlanInterface,
         sidePlayers: typing.Set[int],
-        interceptedSources: typing.Mapping[Tile, _InterceptEffect] | None = None) -> typing.Iterable[Tile]:
+        interceptedSources: typing.Mapping[Tile, _InterceptEffect] | None = None,
+        defendingPlayers: typing.Set[int] | None = None) -> typing.Iterable[Tile]:
     """Yield the physically reachable tiles of an option in path order, truncated at death/interception."""
     startTile = option.start.tile if option.start is not None else None
     effect = interceptedSources.get(startTile) if interceptedSources is not None and startTile is not None else None
@@ -121,6 +153,7 @@ def _iter_capturable_tiles(
         node = option.start
         step = 0
         army = 1
+        consumedDefenders: typing.Set[Tile] = set()
         while node is not None:
             if effect is not None:
                 if effect.is_lethal and step >= effect.intercept_turn:
@@ -134,8 +167,12 @@ def _iter_capturable_tiles(
                     army += (step - 1) // 2
             else:
                 army -= tile.army
+                if defendingPlayers is not None and tile.player in defendingPlayers:
+                    consumedDefenders.add(tile)
                 if (tile.isCity or tile.isGeneral) and tile.player != -1:
                     army -= (step - 1) // 2
+                    if defendingPlayers is not None and tile.player in defendingPlayers:
+                        army -= _get_reinforcing_city_defense(tile, defendingPlayers, step, consumedDefenders)
 
             if not node.move_half:
                 army -= 1
@@ -179,7 +216,7 @@ def _project_side(
     capturedCityCount = 0
     capturedDeserts = 0
     for option, completion in completable:
-        for tile in _iter_capturable_tiles(option, sidePlayers, ownInterceptedSources):
+        for tile in _iter_capturable_tiles(option, sidePlayers, ownInterceptedSources, enemyPlayers):
             # isNotPathable (mountain / undiscovered obstacle / override) skips real
             # blockers only; a known costly neutral city IS pathable and must count.
             if tile in capturedTiles or tile.isNotPathable:
@@ -210,7 +247,7 @@ def _project_side(
     lostCityTicks = 0
     lostDeserts = 0
     for option, completion in _ordered_completable_options(enemyPotential, remainingCycleTurns):
-        for tile in _iter_capturable_tiles(option, enemyPlayers, enemyInterceptedSources):
+        for tile in _iter_capturable_tiles(option, enemyPlayers, enemyInterceptedSources, sidePlayers):
             if tile in lostTileSet or tile.isNotPathable or tile.isGeneral:
                 continue
             if tile.player not in sidePlayers:

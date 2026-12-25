@@ -3422,3 +3422,195 @@ bot_target_player=1
         self.begin_capturing_logging()
         simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=4)
         self.assertNoFriendliesKilled(map, general)
+
+    def test_should_expand_left_twos_before_launch(self) -> None:
+        """Spend the left-side twos on captures before pulling the general army."""
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_expand_left_twos_before_launch___fO2SQUz32---1--100.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_expand_left_twos_before_launch___fO2SQUz32---1--100.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 100, fill_out_tiles=True)
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=100)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # Replay moves for the 50 turns after turn 100.
+        simHost.queue_player_moves_str(enemyGeneral.player, '14,13->15,13  15,17->16,17->16,16->17,16  17,17->17,15  7,13->7,14->12,14->12,15->14,15->14,14  15,13->15,14  16,13->16,14  15,12->14,12  12,10->13,10  11,5->11,6  17,15->17,14  15,7->13,7  17,14->14,14->14,11->13,11->13,8->12,8->12,7  none  11,6->12,6  13,7->12,7  6,11->6,10  10,6->10,7  11,10->10,10  3,11->3,10  15,8->16,8  4,11->4,12  7,11->8,11  7,12->8,12  5,11->5,10')  # replay moves: zzd_bot release
+        # proof: stage along row 2, then let the six independent twos expand.
+        # simHost.queue_player_moves_str(general.player, '7,2->11,2  8,1->8,0  7,3->8,3  6,3->5,3  6,2->6,1  9,3->9,4  11,0->10,0')
+
+        # Keep the live board and fog history, but require a fresh round plan.
+        bot = self.get_debug_render_bot(simHost, general.player)
+        bot.curPath = None
+        bot.curPathPrio = -1
+        bot.locked_launch_point = None
+        bot.city_expand_plan = None
+        bot.expansion_plan = None
+        bot.persisted_expansion_options.clear()
+        bot.timings = None
+
+        leafSources = {(8, 1), (7, 3), (6, 3), (6, 2), (9, 3), (11, 0)}
+        firstLeafMoves: dict[tuple[int, int], str] = {}
+        expandedLeaves: set[tuple[int, int]] = set()
+
+        def observe_moves() -> None:
+            """Check the submitted general move and each leaf's first spend before resolution."""
+            turn = simHost.sim.turn
+            move = simHost.sim.moves[general.player]
+            if turn >= 150 or move is None:
+                return
+            source = move.source.coords
+            if source == general.coords and move.army_moved > 0:
+                self.assertGreaterEqual(turn, 120, f't{turn}: pulled army before t120: {move}')
+                self.assertEqual(leafSources, expandedLeaves, f't{turn}: pulled army before expanding all side twos: {firstLeafMoves}')
+            if source in leafSources and source not in firstLeafMoves:
+                firstLeafMoves[source] = f't{turn} {move}'
+                dest = map.At(*move.dest.coords)
+                if dest.player == -1 and move.army_moved > dest.army:
+                    expandedLeaves.add(source)
+
+        simHost.run_between_turns(observe_moves)
+        self.begin_capturing_logging()
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=50)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertEqual(150, simHost.sim.turn)
+        self.assertEqual(leafSources, expandedLeaves, f'First use of each left-side two: {firstLeafMoves}')
+
+    def test_should_score_first25_expansion_after_round_boundary(self):
+        """A projected first-25 fallback must not abort round-two move selection."""
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_score_first25_expansion_after_round_boundary___fO2SQUz32---1--50.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_score_first25_expansion_after_round_boundary___fO2SQUz32---1--50.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 50, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=50)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 1 turns after turn 50
+        simHost.queue_player_moves_str(enemyGeneral.player, '15,17->16,17')  # replay moves: zzd_bot release
+
+        # proof: this legal capture can advance the fixture; the regression
+        # is the planning exception, not which legal move the bot chooses.
+        # simHost.queue_player_moves_str(general.player, '8,2->8,3')
+        self.get_debug_render_bot(simHost, general.player)
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=1)
+        self.assertIsNone(winner)
+        self.assertEqual(51, simHost.sim.turn)
+        self.assertNoFriendliesKilled(map, general)
+    def test_should_complete_launches_not_keep_rerallying_from_general(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_complete_launches_not_keep_rerallying_from_general___y03CneSyk---1--74.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_complete_launches_not_keep_rerallying_from_general___y03CneSyk---1--74.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 74, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=74)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 26 turns after turn 74
+        simHost.queue_player_moves_str(enemyGeneral.player, '12,11->10,11->10,12->9,12  12,8->12,9  18,9->17,9  17,7->17,8  17,6->16,6  13,8->13,7  11,7->12,7  17,13->17,14  18,7->18,6  9,12->9,11  18,11->18,5->17,5->17,4->16,4->16,2->15,2->15,1')  # replay moves: zzd_bot release
+        # simHost.queue_player_moves_str(general.player, '1,16->2,16  4,12->4,11  5,15->4,15  2,16->5,16  1,16->2,16  5,16->6,16->6,15  3,12->4,12->4,11  1,16->2,16  6,15->6,14  2,16->4,16->4,15->6,15->6,14->9,14->9,12->10,12->10,11')  # replay line for Human.exe
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=26)
+        self.assertNoFriendliesKilled(map, general)
+
+        self.skipTest("TODO add asserts for should_complete_launches_not_keep_rerallying_from_general")
+    def test_should_merge_general_army_into_frontline_before_launch(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_merge_general_army_into_frontline_before_launch___dYgHdSAzhf---0--66.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_merge_general_army_into_frontline_before_launch___dYgHdSAzhf---0--66.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 66, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=66)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 20 turns after turn 66
+        # simHost.queue_player_moves_str(general.player, '7,3->4,3->4,4  none  none  4,4->3,4  7,2->7,3->4,3->4,8->3,8->3,11')  # replay line for Human.exe
+        simHost.queue_player_moves_str(enemyGeneral.player, '3,13->6,13->6,9->7,9->7,7->6,7->6,3->4,3  3,13->3,11')  # replay moves: zzd_bot EK
+        # proof: merge the general with the two 5s, collect the remaining branch,
+        # then beat the visible invasion and retake the corridor with the same stack.
+        # simHost.queue_player_moves_str(general.player, '7,2->7,3->6,3  4,4->4,3->5,3->6,3  6,3->6,7->7,7->7,9')
+        self.get_debug_render_bot(simHost, general.player)
+        simHost.set_move_assertions([
+            ((7, 2), (7, 3), False),
+            ((7, 3), (6, 3), False),
+        ])
+
+        self.begin_capturing_logging()
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=12)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertOwned(general.player, map.At(7, 8), 'The consolidated army must stop the invasion at the choke')
+        self.assertOwned(general.player, map.At(7, 9), 'The surviving army must retake the corridor')
+    def test_should_capture_enemy_expandable_tiles(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_capture_enemy_expandable_tiles___Human.exe-TEST__2d14fa79-e0d5-4723-af36-f7926f81e4f6---1--145.txtmap'
+
+        map, general, enemyGeneral = self.load_map_and_generals(mapFile, 145, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=145)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        simHost.queue_player_moves_str(enemyGeneral.player, 'None')
+        # proof: crush the adjacent enemy 4 and 10 directly instead of fleeing left onto neutrals.
+        # simHost.queue_player_moves_str(general.player, '11,6->12,6->12,7')
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+        simHost.set_move_assertions([
+            ((11, 6), (12, 6)),
+            (12, 7),
+        ])
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=2)
+        self.assertIsNone(winner)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertOwned(general.player, map.At(12, 6), 'Must capture enemy 4 at 12,6')
+        self.assertOwned(general.player, map.At(12, 7), 'Must capture enemy 10 at 12,7 to deny enemy expansion')
+    def test_should_attack_up_flank_corridor_instead_of_gathering_corridor_tiles_elsewhere(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_attack_up_flank_corridor_instead_of_gathering_corridor_tiles_elsewhere___jHDEUAhRQ---1--107.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_attack_up_flank_corridor_instead_of_gathering_corridor_tiles_elsewhere___jHDEUAhRQ---1--107.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 107, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=107)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 43 turns after turn 107
+        simHost.queue_player_moves_str(enemyGeneral.player, '2,3->2,2  1,3->1,4->0,4  none  4,4->5,4  6,5->6,1->10,1->10,3  16,10->16,9  15,10->15,9  14,10->13,10  17,12->17,15  16,11->16,10->17,10  8,7->8,8  7,7->7,8  1,10->1,8->2,8->2,7->13,7->13,8->11,8')  # replay moves: dust
+        # simHost.queue_player_moves_str(general.player, '11,11->10,11  18,17->18,15->15,15->15,16  11,10->11,8->9,8->9,7  8,16->8,15  10,15->10,14  18,19->18,18  11,7->12,7  15,18->15,19  12,12->11,12  13,18->13,19  12,17->12,19  14,18->14,19  16,12->16,11  10,7->11,7->11,6  17,18->16,18->16,17->15,17->15,16->12,16  18,18->18,15->17,15z  18,15->18,14  17,15->17,12  11,16->12,16->12,14')  # replay line for Human.exe
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=43)
+        self.assertNoFriendliesKilled(map, general)
+
+        self.skipTest("TODO add asserts for should_attack_up_flank_corridor_instead_of_gathering_corridor_tiles_elsewhere")
+    def test_should_immediately_push_up_general_flank_instead_of_splitting_on_18_15(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_immediately_push_up_general_flank_instead_of_splitting_on_18_15___jHDEUAhRQ---1--129.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_immediately_push_up_general_flank_instead_of_splitting_on_18_15___jHDEUAhRQ---1--129.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 129, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=129)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 21 turns after turn 129
+        simHost.queue_player_moves_str(enemyGeneral.player, '16,10->17,10  8,7->8,8  7,7->7,8  1,10->1,8->2,8->2,7->13,7->13,8->11,8')  # replay moves: dust
+        # simHost.queue_player_moves_str(general.player, '16,12->16,11  10,7->11,7->11,6  17,18->16,18->16,17->15,17->15,16->12,16  18,18->18,15->17,15z  18,15->18,14  17,15->17,12  11,16->12,16->12,14')  # replay line for Human.exe
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=21)
+        self.assertNoFriendliesKilled(map, general)
+
+        self.skipTest("TODO add asserts for should_immediately_push_up_general_flank_instead_of_splitting_on_18_15")

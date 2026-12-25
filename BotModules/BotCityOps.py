@@ -2681,7 +2681,10 @@ class BotCityOps:
         #
         #     newTargets.update(tiles)
 
-        newTargets.update(bot.defensive_spanning_tree)
+        if bot.board_analysis.central_defense_point is not None:
+            newTargets.add(bot.board_analysis.central_defense_point)
+        else:
+            newTargets.update(bot.defensive_spanning_tree)
 
         bot.viewInfo.add_targeted_tiles_with_legend(newTargets, 'city pre-def gath targets', TargetStyle.BLUE, radiusReduction=-3)
 
@@ -2694,7 +2697,7 @@ class BotCityOps:
             maxTime=0.05,
             gatherTurns=gathTurns,
             useTrueValueGathered=True,
-            priorityMatrix=BotGatherOps.get_gather_tiebreak_matrix(bot),
+            priorityMatrix=BotGatherOps.get_gather_tiebreak_matrix(bot, includeExpansionPlan=False),
             negativeSet=negs)
 
         numCaptures = BotGatherOps.get_number_of_captures_in_gather_tree(bot, gatherNodes)
@@ -2709,7 +2712,7 @@ class BotCityOps:
                 maxTime=0.05,
                 gatherTurns=cycleTurns,
                 useTrueValueGathered=True,
-                priorityMatrix=BotGatherOps.get_gather_tiebreak_matrix(bot),
+                priorityMatrix=BotGatherOps.get_gather_tiebreak_matrix(bot, includeExpansionPlan=False),
                 negativeSet=negs)
 
             if gatherNodes is not None:

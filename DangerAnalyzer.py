@@ -20,6 +20,20 @@ class ThreatType(Enum):
     Econ = 3
 
 
+FOG_THREAT_SOURCE_MAX_LAST_SEEN_AGE = 5
+
+
+# Tests/test_BotBehavior.py::BotBehaviorTests.test_should_gather_to_main_launch_line_before_incoming_attack:
+# fog-army hypotheses can inflate long after the small tile that originally seeded them was visible;
+# once the source has been hidden for more than five turns it is opponent-army accounting, not an
+# observed attack column, and must not source interception threats.
+def is_stale_fog_threat_source(map: MapBase, army: Army) -> bool:
+    return (
+        not army.tile.visible
+        and (army.last_seen_turn <= 0
+             or map.turn - army.last_seen_turn > FOG_THREAT_SOURCE_MAX_LAST_SEEN_AGE))
+
+
 class ThreatObj(object):
     def __init__(self, moveCount: int, threatValue: float, path, type: ThreatType, saveTile: Tile | None = None, armyAnalysis: ArmyAnalyzer | None = None):
         # this is the number of turns available to defend. So if the threat means 'we are dead in two turns', this will be 1
@@ -294,7 +308,7 @@ class DangerAnalyzer(object):
             if army is None:
                 continue
 
-            if army.last_seen_turn < self.map.turn - 15:
+            if is_stale_fog_threat_source(self.map, army):
                 continue
 
             added = tailLookup.get(threatStart)
@@ -339,7 +353,7 @@ class DangerAnalyzer(object):
                 if army.tile in threatLookup:
                     continue  # already added
 
-                if army.last_seen_turn < self.map.turn - 15:
+                if is_stale_fog_threat_source(self.map, army):
                     continue
 
                 include = False
@@ -652,6 +666,9 @@ class DangerAnalyzer(object):
                 continue
 
             if armyTile.player in self.map.teammates:
+                continue
+
+            if is_stale_fog_threat_source(self.map, army):
                 continue
 
             if not army.visible and army.last_moved_turn < self.map.turn - 4:

@@ -362,6 +362,76 @@ class RoundProjectionTests(TestBase):
         self.assertEqual(5, outcome.enemy.tile_count)
         self.assertEqual(10, outcome.friendly.tile_count)
 
+    def test_round_projection_counts_reinforceable_city_defense(self) -> None:
+        """A weak city is not projected lost when nearby friendly army can reinforce it before arrival."""
+        map, board = self._build_map()
+        pathTiles = [board[0][x] for x in range(5)]
+        enemyStart = pathTiles[0]
+        enemyStart.player = 0
+        enemyStart.army = 20
+        for tile in pathTiles[1:]:
+            tile.player = 1
+            tile.army = 1
+        friendlyCity = pathTiles[-1]
+        friendlyCity.isCity = True
+        reinforcement = board[1][4]
+        reinforcement.player = 1
+        reinforcement.army = 20
+
+        enemyPath = Path()
+        for tile in pathTiles:
+            enemyPath.add_next(tile)
+
+        friendly = self._team_stats(tiles=10, cities=1, score=50, teamPlayers=[1])
+        enemy = self._team_stats(tiles=5, cities=0, score=50, teamPlayers=[0])
+        enemyPotential = ExpansionPotential(4, 0, 0, enemyPath, [enemyPath], 0.0, map.turn)
+        outcome = project_round_outcome(
+            map,
+            friendly,
+            enemy,
+            ExpansionPotential(0, 0, 0, None, [], 0.0, map.turn),
+            enemyPotential,
+            50)
+
+        self.assertEqual(1, outcome.friendly.city_count)
+        self.assertEqual(0, outcome.enemy.city_count)
+        self.assertEqual(7, outcome.friendly.tile_count)
+
+    def test_round_projection_counts_city_loss_when_reinforcement_cannot_arrive(self) -> None:
+        """The same weak city is still projected lost when the nearby reinforcement is too small."""
+        map, board = self._build_map()
+        pathTiles = [board[0][x] for x in range(5)]
+        enemyStart = pathTiles[0]
+        enemyStart.player = 0
+        enemyStart.army = 20
+        for tile in pathTiles[1:]:
+            tile.player = 1
+            tile.army = 1
+        friendlyCity = pathTiles[-1]
+        friendlyCity.isCity = True
+        reinforcement = board[1][4]
+        reinforcement.player = 1
+        reinforcement.army = 2
+
+        enemyPath = Path()
+        for tile in pathTiles:
+            enemyPath.add_next(tile)
+
+        friendly = self._team_stats(tiles=10, cities=1, score=50, teamPlayers=[1])
+        enemy = self._team_stats(tiles=5, cities=0, score=50, teamPlayers=[0])
+        enemyPotential = ExpansionPotential(4, 0, 0, enemyPath, [enemyPath], 0.0, map.turn)
+        outcome = project_round_outcome(
+            map,
+            friendly,
+            enemy,
+            ExpansionPotential(0, 0, 0, None, [], 0.0, map.turn),
+            enemyPotential,
+            50)
+
+        self.assertEqual(0, outcome.friendly.city_count)
+        self.assertEqual(1, outcome.enemy.city_count)
+        self.assertLess(outcome.friendly.tile_count, 10)
+
     def test_round_projection_excludes_captures_from_intercepted_enemy_stack(self) -> None:
         """A kill-intercept at step 4 truncates the enemy path before a step-7 city capture."""
         map, board = self._build_map()

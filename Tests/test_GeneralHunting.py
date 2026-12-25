@@ -2,6 +2,8 @@ import random
 import time
 import typing
 
+import logbook
+
 from Algorithms import WatchmanRouteUtils
 from BotModules.BotTargeting import BotTargeting
 from Path import Path
@@ -269,6 +271,12 @@ class GeneralPredictionTests(TestBase):
 
     def test_should_keep_diving_when_all_in_and_not_much_left_to_search_regardless_of_opp_army(self):
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        # WRP/distmap tie-breaks follow tile.adjacents order, randomized at map load;
+        # pin the shuffle per the other hunt regression tests so subtest order cannot
+        # change the dive route.
+        previousRandomState = random.getstate()
+        self.addCleanup(random.setstate, previousRandomState)
+        random.seed(1)
 
         for newX, newY in [
             (4, 9),
@@ -514,7 +522,19 @@ class GeneralPredictionTests(TestBase):
             (12, 17),
             (12, 18),
         ])
-        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=11)
+        decisions = logbook.TestHandler(level=logbook.INFO, bubble=True)
+        with decisions.applicationbound():
+            winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=11)
+        messages = [record.message for record in decisions.records]
+        self.assertTrue(any(
+            message.startswith('WRP KNAPSACK 15,10 -> 14,10: ')
+            for message in messages))
+        self.assertTrue(any(
+            message.startswith('WRP first reveal ')
+            for message in messages))
+        self.assertFalse(any(
+            'EXP_FLOW_CACHE_ADVANCE' in message and 'optionType=WrpHuntOption' in message
+            for message in messages))
         self.assertNoFriendliesKilled(map, general)
 
         self.assertOwned(general.player, enemyGeneral)
@@ -588,3 +608,26 @@ class GeneralPredictionTests(TestBase):
         winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=8)
         self.assertNoFriendliesKilled(map, general)
         self.assertOwned(general.player, enemyGeneral)
+
+    def test_should_intercept_instead_of_trading_generals_from_an_army_and_tile_lead(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_intercept_instead_of_trading_generals_from_an_army_and_tile_lead___PGWM3lirx---1--536.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_intercept_instead_of_trading_generals_from_an_army_and_tile_lead___PGWM3lirx---1--536.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 536, fill_out_tiles=True)
+        ourPlayer = general.player
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=536)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 10 turns after turn 536
+        simHost.queue_player_moves_str(enemyGeneral.player, '11,8->10,8->10,9->9,9->9,10->6,10->6,11->5,11->5,12')  # replay moves: zzd_bot EK
+        # simHost.queue_player_moves_str(general.player, '9,10->11,10->11,9->12,9->12,8->13,8->13,4')  # replay line for Human.exe
+        # proof: meet the invading stack at 10,9 instead of continuing toward their general.
+        simHost.queue_player_moves_str(general.player, '9,10->10,10->10,9')
+        self.get_debug_render_bot(simHost, ourPlayer)
+
+        self.begin_capturing_logging()
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=10)
+        self.assertIs(map.generals[ourPlayer], general, 'Our original general must not be traded')
+        self.assertNoFriendliesKilled(map, general)

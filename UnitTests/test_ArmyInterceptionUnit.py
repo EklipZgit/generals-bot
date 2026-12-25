@@ -2091,6 +2091,8 @@ player_index=0
         self.assertGreaterEqual(opt.damage_blocked, TARGET_CAP_VALUE * 2,
             f'a4->a2 intercept should block b6->a2 attack (6->5 fails).')
 
+
+
     # 18f, 17p, 0s
     # 19f, 17p, 0s  before fixing  test_should_intercept_obvious_intercept_use_case
     # 26f, 17p, 0s  after reworking a bunch of stuff and better unit testing. Prior to fixing other tests that may be asserting incorrectly. Broke splitting and started disregarding tile-blocking, for now.

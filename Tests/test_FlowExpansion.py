@@ -2,6 +2,7 @@
 import unittest
 from Algorithms.TileIslandBuilder import TileIsland
 from BehaviorAlgorithms.Flow.FlowGraphModels import IslandFlowNode
+from BehaviorAlgorithms.LaunchPlanOption import FogInterceptLaunchOption
 from BehaviorAlgorithms.FlowExpansion import (
     ArmyFlowExpanderV2,
     EnrichedFlowTurnsEntry,
@@ -610,6 +611,7 @@ class FlowExpansionTests(TestBase):
 # 2f 6p 0ig 26-12-21 after capacity-bounding round-end capture valuations
 
     def test_should_always_make_sure_we_launch_a_big_attack_even_for_early_moved_up_round_plans(self):
+        """Pull the west city stack into the launch instead of stranding it mid-gather."""
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
         mapFile = 'GameContinuationEntries/should_always_make_sure_we_launch_a_big_attack_even_for_early_moved_up_round_plans___9rCt3OpS_---1--752.txtmap'
         trueMapFile = 'GameContinuationEntries/should_always_make_sure_we_launch_a_big_attack_even_for_early_moved_up_round_plans___9rCt3OpS_---1--752.truemap.txtmap'
@@ -619,17 +621,51 @@ class FlowExpansionTests(TestBase):
 
         self.enable_search_time_limits_and_disable_debug_asserts()
         simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
-        # replay moves for the 30 turns after turn 752
-        simHost.queue_player_moves_str(enemyGeneral.player, '0,5->3,5->3,6->6,6->6,5->7,5->7,3->10,3->10,1->15,1->15,3->14,3->14,6->11,6')  # replay moves: zzd_bot EK
+        # replay moves after turn 752
+        simHost.queue_player_moves_str(enemyGeneral.player, '0,5->3,5->3,6->6,6->6,5->7,5->7,3->10,3->10,1->15,1->15,3->14,3->14,6->11,6->11,10->0,10')  # replay moves: zzd_bot EK
         # simHost.queue_player_moves_str(general.player, '11,13->10,13->10,9->11,9->11,8->13,8->13,6->14,6  15,6->14,6->14,4->15,4->15,1->14,1  11,16->11,17  1,14->1,13->3,13->3,10  4,17->5,17  3,10->4,10->4,11')  # replay line for Human.exe
-        bot = self.get_debug_render_bot(simHost, general.player)
-        playerMap = simHost.get_player_map(general.player)
+        # proof: bring the city through the general to the friendly choke.
+        # simHost.queue_player_moves_str(general.player, '1,14->1,17->4,17->4,16->6,16->6,14->9,14->9,13')
+        self.get_debug_render_bot(simHost, general.player)
 
+        city = map.At(1, 14)
+        cityArmy = city.army
+        stack = city
+        sentFromCity = 0
+        cityMoveTurns: list[int] = []
+        reachedChoke: int | None = None
+
+        def observe_city_stack() -> None:
+            """Follow the city's full-stack moves; the exact friendly route may vary."""
+            nonlocal stack, sentFromCity, reachedChoke
+            turn = simHost.sim.turn
+            move = simHost.sim.moves[general.player]
+            if turn >= 800 or reachedChoke is not None or move is None or move.source.coords != stack.coords:
+                return
+            dest = map.At(*move.dest.coords)
+            if move.move_half or dest.player != general.player:
+                return
+            if not cityMoveTurns:
+                sentFromCity = move.army_moved
+            cityMoveTurns.append(turn)
+            stack = dest
+            if abs(stack.x - 9) + abs(stack.y - 13) <= 1 and turn + 1 < 800:
+                reachedChoke = turn + 1
+
+        simHost.run_between_turns(observe_city_stack)
         self.begin_capturing_logging()
-        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=48)
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=48)
         self.assertNoFriendliesKilled(map, general)
 
-        self.skipTest("TODO add asserts for should_always_make_sure_we_launch_a_big_attack_even_for_early_moved_up_round_plans")
+        self.assertTrue(cityMoveTurns, 'The city never sent its stack toward the choke')
+        firstPull = cityMoveTurns[0]
+        self.assertLessEqual(firstPull, 760, f'The city did not reinforce early: {cityMoveTurns}')
+        self.assertGreaterEqual(sentFromCity, cityArmy - 1, 'The plan spent city production, not its original stack')
+        self.assertEqual(list(range(firstPull, firstPull + 3)), cityMoveTurns[:3],
+                         f'The city stack stalled before its first merge: {cityMoveTurns}')
+        self.assertIsNotNone(reachedChoke, f'The city stack stopped short of the choke: {cityMoveTurns}')
+        self.assertLessEqual(reachedChoke, 780, f'The city stack reached the choke too late: {cityMoveTurns}')
+        self.assertTileDifferentialGreaterThan(20, simHost, 'this isnt fucking rocket science, bot is playing like dogshit after intercepting if it even intercepts')
 
     def test_should_gather_before_choke_launch_at_round_start(self):
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
@@ -653,14 +689,17 @@ class FlowExpansionTests(TestBase):
         gatherEndTurn: int | None = None
         expansionTurn: int | None = None
         unusedLargeArmies: list[tuple[int, int, int]] = []
+        forecastPlanned = False
         turns = 46
 
         def observe_gather_and_expansion() -> None:
             """Record actual gathers, then inspect the first fresh expansion plan."""
-            nonlocal gatherMoves, gatherEndTurn, expansionTurn, unusedLargeArmies
+            nonlocal gatherMoves, gatherEndTurn, expansionTurn, unusedLargeArmies, forecastPlanned
             turn = simHost.sim.turn
             if turn >= 750 + turns or expansionTurn is not None:
                 return
+            if turn == 750:
+                forecastPlanned = isinstance(bot.expansion_plan.selected_option, FogInterceptLaunchOption)
             if gatherEndTurn is None:
                 move = simHost.sim.moves[general.player]
                 if move is None:
@@ -693,6 +732,8 @@ class FlowExpansionTests(TestBase):
         simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=turns)
         self.assertNoFriendliesKilled(map, general)
 
+        with self.subTest('opening bundle reserves a fog launch or choke gather'):
+            self.assertTrue(forecastPlanned)
         with self.subTest('gather before expansion'):
             self.assertGreaterEqual(gatherMoves, 10, f'Gather ended at t{gatherEndTurn} after {gatherMoves} gather moves')
         with self.subTest('post-gather expansion uses large armies'):

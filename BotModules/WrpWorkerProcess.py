@@ -28,6 +28,7 @@ class WrpRequest:
     time_limit: float
     target_weights: list[float] = field(default_factory=list)
     """Per-target priority weights aligned with target_tile_indexes; empty = unweighted."""
+    blocked_tile_indexes: frozenset[int] = frozenset()
 
 
 @dataclass(slots=True)
@@ -81,7 +82,8 @@ def _wrp_worker_main(
             target_weights=(
                 dict(zip(request.target_tile_indexes, request.target_weights))
                 if request.target_weights
-                else None))
+                else None),
+            blocked_tile_indexes=request.blocked_tile_indexes)
         tile_indexes = (
             [tile.tile_index for tile in path.tileList]
             if path is not None

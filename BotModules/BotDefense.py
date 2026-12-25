@@ -22,7 +22,7 @@ from BotModules.BotTimings import BotTimings
 from ArmyAnalyzer import ArmyAnalyzer
 from Behavior.ArmyInterceptor import InterceptionOptionInfo
 from Behavior.ArmyInterceptionModels import MIN_BLOCK_RESERVE_ARMY
-from DangerAnalyzer import ThreatType
+from DangerAnalyzer import ThreatType, is_stale_fog_threat_source
 from Gather import GatherTreeNode
 from DangerAnalyzer import ThreatObj
 from Interfaces import TilePlanInterface, MapMatrixInterface
@@ -346,6 +346,7 @@ class BotDefense:
             return interceptMove, interceptPath
 
         movesToMakeAnyway = []
+        lastBankedIntercept: tuple[Move, ThreatObj, InterceptionOptionInfo | None] | None = None
 
         realThreats = []
         anyRealThreat = False
@@ -873,10 +874,11 @@ class BotDefense:
                         or (conflictingPlanVt <= interceptVt
                             and interceptVt > 1.0)))
             if bankIntercept:
-                bot.viewInfo.add_info_line(
+                logbook.info(
                     f'banking deferred def intercept {interceptMove} vs {str(threat.path.start.tile)}->{str(threat.path.tail.tile)} '
                     f'- gather produced no returnable move, intercept is the fallback')
                 movesToMakeAnyway.append(interceptMove)
+                lastBankedIntercept = (interceptMove, threat, intOption)
             if not isRealThreat or isEconThreat:
                 continue
 
@@ -946,7 +948,19 @@ class BotDefense:
                     return BotPathingUtils.get_first_path_move(bot, raceEnemyKingKillPath), savePath
 
         if len(movesToMakeAnyway) > 0:
-            return movesToMakeAnyway[-1], None
+            move = movesToMakeAnyway[-1]
+            # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_intercept_visible_general_threat_before_stealth_hunt:
+            # surface the fallback reason once, when the banked intercept is the actual defense move.
+            if lastBankedIntercept is not None and move is lastBankedIntercept[0]:
+                source_threat = lastBankedIntercept[1]
+                bot.viewInfo.add_info_line(
+                    f'DEF INT {source_threat.path.start.tile} {source_threat.path.start.tile.army}a/{source_threat.turns}t; no gather')
+                intercept_option = lastBankedIntercept[2]
+                if intercept_option is not None:
+                    intensity = intercept_option.econValue / max(1, intercept_option.length)
+                    bot.viewInfo.add_info_line(
+                        f'DEF INT {intercept_option.econValue:.2f}e/{intercept_option.length}t ({intensity:.2f}e/t)')
+            return move, None
 
         if len(realThreats) == 0:
             return None, None
@@ -2651,10 +2665,10 @@ class BotDefense:
     @staticmethod
     def should_bypass_army_danger_due_to_last_move_turn(bot: EklipZBot, tile: Tile) -> bool:
         army = bot.get_army_at(tile)
-        shouldBypass = army.last_seen_turn < bot._map.turn - 6 and not army.tile.visible
+        shouldBypass = is_stale_fog_threat_source(bot._map, army)
         shouldBypass = shouldBypass or (army.tile.isCity and army.last_moved_turn < bot._map.turn - 3)
         # NEW: Prevent interception against tiles that haven't moved in 2 turns
-        shouldBypass = shouldBypass or (army.last_moved_turn < bot._map.turn - 2)
+        shouldBypass = shouldBypass or (not army.tile.visible and army.last_moved_turn < bot._map.turn - 2)
 
         return shouldBypass
 
@@ -3918,6 +3932,19 @@ class BotDefense:
         if bot.sketchiest_potential_inbound_flank_path is not None:
             sketchDist = bot._map.get_distance_between(bot.general, bot.sketchiest_potential_inbound_flank_path.tail.tile)
 
+        # Tests/test_FlowExpansion.py::FlowExpansionTests.test_should_always_make_sure_we_launch_a_big_attack_even_for_early_moved_up_round_plans:
+        # Coverage uses the same concrete contact forecast as the expansion bid.
+        coverage = (BM.BotExpansionOps.BotExpansionOps.get_fog_launch_coverage(bot, defenseCriticalTileSet)
+                    if bot.likely_kill_push else None)
+        if coverage is not None:
+            covered = coverage.army > coverage.risk
+            verdict = 'covered' if covered else 'reserved' if coverage.reserved else 'short'
+            bot.viewInfo.add_info_line(f'LKP {coverage.rally} {coverage.army}v{coverage.risk}@{coverage.turn} {verdict}')
+            if covered or coverage.reserved:
+                # The forecast remains active in FlowExpansion. This flag only
+                # requests the separate LKP gather when the round plan can't help.
+                bot.likely_kill_push = False
+                return False
         if not bot.opponent_tracker.winning_on_economy(byRatio=1.01, offset=0 - bot.shortest_path_to_target_player.length):
             # Tests/test_Expansion.py::ExpansionTests.test_should_flow_toward_enemy_chain_not_gather_off_attack_line:
             # defending economy while behind on economy is self-defeating: the economic turtle mode exists to
@@ -3953,9 +3980,11 @@ class BotDefense:
             if bot._map.is_tile_friendly(tile):
                 gathPathSum += tile.army - 1
 
-        playerArmy = max(playerArmy, gathPathSum)
+        playerArmy = max(playerArmy, gathPathSum) if coverage is None else coverage.army
+        if coverage is not None:
+            oppArmy = coverage.risk
 
-        if oppArmy - gathPathSum > 0 and not bot.timings.in_expand_split(bot._map.turn) and threatPath == bot.enemy_attack_path and not bot.defend_economy and not bot.win_condition_analyzer.is_contesting_cities:
+        if coverage is None and oppArmy - gathPathSum > 0 and not bot.timings.in_expand_split(bot._map.turn) and threatPath == bot.enemy_attack_path and not bot.defend_economy and not bot.win_condition_analyzer.is_contesting_cities:
             for tile in threatPath.tileList:
                 if bot._map.is_tile_friendly(tile):
                     if tile not in defenseCriticalTileSet:
@@ -3966,7 +3995,7 @@ class BotDefense:
             bot.viewInfo.add_info_line(f'added gpath to defCrit bc oppArmy {oppArmy} - gathPathSum {gathPathSum} > 0: {str(defenseCriticalTileSet)}')
 
         oppArmyHackOffset = 0  # was 10 ????
-        if oppArmy + oppArmyHackOffset - halfDist <= playerArmy:
+        if (coverage is None and oppArmy + oppArmyHackOffset - halfDist <= playerArmy) or (coverage is not None and playerArmy > oppArmy):
             if bot.likely_kill_push:
                 # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_not_gather_against_likely_kill_threat_when_must_attack_especially_when_up_on_gathered_army:
                 # A likely enemy attack path is not a kill push when the already-positioned friendly army can cover the OpponentTracker fog army risk.

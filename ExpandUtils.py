@@ -9,7 +9,9 @@ import SearchUtils
 from Algorithms import TileIslandBuilder, TileIsland
 from Behavior.ArmyInterceptor import NEUTRAL_CAP_VALUE, TARGET_CAP_VALUE, InterceptionOptionInfo, ThreatBlockInfo, ArmyInterception
 from BehaviorAlgorithms.IterativeExpansion import ITERATIVE_EXPANSION_EN_CAP_VAL
+from BehaviorAlgorithms.First25ExpansionPlanOption import First25ExpansionPlanOption
 from BehaviorAlgorithms.LaunchPlanOption import FogInterceptLaunchOption, LaunchPlanOption
+from BehaviorAlgorithms.WrpHuntOption import WrpHuntOption
 from BoardAnalyzer import BoardAnalyzer
 from Gather import GatherCapturePlan
 from Interfaces.MapMatrixInterface import EmptyTileSet, TileSet
@@ -3448,11 +3450,27 @@ def find_optimal_expansion_path_to_move_first(
         valueOverrides: typing.Dict[TilePlanInterface, typing.Tuple[float, int]] | None = None,
 ) -> TilePlanInterface | None:
     """Select an executable expansion option using the standard city and uncertainty ordering."""
-    # Tests/test_FlowExpansion.py::FlowExpansionTests.test_should_gather_before_choke_launch_at_round_start:
-    # These ordered moves occupy consecutive turns before contact; captures use unreserved turns.
-    for option in maxPaths:
-        if isinstance(option, FogInterceptLaunchOption):
-            return option
+    fogOption = next((option for option in maxPaths if isinstance(option, FogInterceptLaunchOption)), None)
+    if fogOption is not None:
+        # Tests/test_FlowExpansion.py::FlowExpansionTests.test_should_gather_before_choke_launch_at_round_start:
+        # Leave slack for an admitted choke gather or a funded intercept. While
+        # staging, only spend spare turns on independent neutral leaf captures.
+        slack = min(fogOption.capture_cutoff - map.turn, remainingTurns) - fogOption.path.length
+        maxPaths = [option for option in maxPaths
+                    if not isinstance(option, (LaunchPlanOption, First25ExpansionPlanOption))
+                    and option.requiredDelay == 0 and 0 < option.length <= slack and option.econValue > 0]
+        if fogOption.is_staging:
+            maxPaths = [option for option in maxPaths
+                        if option.length == 1 and (move := option.get_first_move()) is not None
+                        and move.source.army == 2 and move.dest.player == -1
+                        and not (move.source.isCity or move.source.isGeneral)]
+        if not maxPaths:
+            return fogOption
+        # UnitTests/test_LaunchPlanOption.py::LaunchPlanOptionUnitTests.test_funded_fog_launch_competes_without_renewing_capture_slack:
+        # A funded march competes with work that fits before it, not just with
+        # the absence of such work.
+        if not fogOption.is_staging:
+            maxPaths.append(fogOption)
 
     # playerCities = list(map.players[searchingPlayer].cities)
     # if map.players[searchingPlayer].general is not None:
@@ -3498,13 +3516,13 @@ def find_optimal_expansion_path_to_move_first(
             pathVals[p] = thisVal
             pathTurns[p] = thisTurns
             pathUncertaintyRatings[p] = thisUncertainty
-            if _plan_captures_city(p, friendlyPlayers):
+            if not isinstance(p, WrpHuntOption) and _plan_captures_city(p, friendlyPlayers):
                 cityCapturePaths.add(p)
 
             if valueOverrides is not None and p in valueOverrides:
                 return
             shouldWait = p.requiredDelay > 0 or (
-                    not isinstance(p, LaunchPlanOption)
+                    not isinstance(p, (LaunchPlanOption, WrpHuntOption))
                     and path_has_cities_and_should_wait(
                         p,
                         friendlyPlayers,
@@ -3523,9 +3541,12 @@ def find_optimal_expansion_path_to_move_first(
     # in the fQ6kJJI6Q t76 repro the bundles other entries were city/gen-deferral-penalized
     # nonstarters (v -10000) while the launch was the only productive use of the army, and the
     # bot no-opd 6 straight turns waiting for t82. A launch chain also self-uses regen as the
-    # general feeds the moving column, so round-end capacity is not a reason to wait. Never
-    # release in FFA, where holding back while others fight is correct.
-    if deferredLaunches and map.remainingPlayers <= 2 and not any(v > 0 for v in pathVals.values()):
+    # general feeds the moving column, so round-end capacity is not a reason to wait. Release
+    # only when the executable alternatives are actively negative; neutral or absent alternatives
+    # do not prove the pre-launch gate is manufacturing dead turns. Never release in FFA, where
+    # holding back while others fight is correct.
+    if (deferredLaunches and primaryPaths and map.remainingPlayers <= 2
+            and all(v < 0 for v in pathVals.values())):
         for p in deferredLaunches:
             evaluate_path(p)
 
@@ -3539,6 +3560,16 @@ def find_optimal_expansion_path_to_move_first(
 
     if len(waitingPaths) == len(maxPaths):
         waitingPaths = set()
+
+    has_hunt = any(isinstance(option, WrpHuntOption) for option in maxPaths)
+
+    def urgency(option: TilePlanInterface | None) -> int:
+        """Rank a packed hunt above routine spending, never ahead of a ready intercept."""
+        if isinstance(option, WrpHuntOption):
+            return 1
+        if has_hunt and isinstance(option, InterceptionOptionInfo) and option.requiredDelay == 0:
+            return 2
+        return 0
 
     maxVal = -10000
     maxVt = -1000
@@ -3562,9 +3593,11 @@ def find_optimal_expansion_path_to_move_first(
 
         if (
                 thisCityCapturePriority,
+                urgency(p),
                 thisUncertainty + thisVt,
         ) > (
                 maxCityCapturePriority,
+                urgency(path),
                 maxUncertainty + maxVt,
         ):
             if p not in waitingPaths:
@@ -3581,7 +3614,7 @@ def find_optimal_expansion_path_to_move_first(
 
     maxCityCapturePriority = 1 if path in cityCapturePaths else 0
     logbook.info(f' FIRST PATH (city{maxCityCapturePriority} vt{maxVt:.2f} uncert{maxUncertainty:.2f} v{maxVal:.2f}, deferring city/gen {deferringCityGen}) {str(path)}')
-    return path
+    return path if path is not None else fogOption
 
 
 def _prune_worst_paths_greedily(

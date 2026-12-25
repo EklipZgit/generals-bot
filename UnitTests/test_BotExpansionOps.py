@@ -182,6 +182,10 @@ class _FakeFlowExpander:
         self.received_negative_tiles = None
         self.received_offensive_micro_sources = None
         self.log_debug = False
+        # build_expansion_plan reads plan_solver to decide between the fog-intercept
+        # and legacy launch option generators; Mkcp keeps these SimpleNamespace bots
+        # on the get_launch_plan_options path they already stub (curPath/target paths).
+        self.plan_solver = BotExpansionOpsModule.PlanSolver.MkcpPlusGreedyConflictResolution
         _FakeFlowExpander.instances.append(self)
 
     def get_expansion_options(self, **kwargs):
@@ -768,9 +772,29 @@ class OffensiveMicroDiscoveryTests(TestBase):
         (0, 4): 'a20', (8, 4): 'b20',
     }
 
-    def _load_om_map(self, turn: int = 10) -> typing.Tuple[MapBase, Tile, Tile]:
+    # Home-side OM-filter fixtures: our general (0,0), enemy general (8,4), our a20
+    # stack at (2,1) and an enemy b12 blocker at (3,1). (2,1) is closer to our
+    # general (3) than to theirs (9), and the blocker (4 from our gen) sits closer
+    # to us than the stack sits to them (9) - the home-side geometry the filter owns.
+    _HOME_SIDE_CELLS = {
+        (0, 0): 'aG1', (8, 4): 'bG1',
+        (2, 1): 'a20', (3, 1): 'b12',
+    }
+    # Same geometry, but every pathable neighbor of (2,1) is enemy-owned, so the
+    # stack counts as surrounded by enemy land and stays eligible for OM analysis.
+    _HOME_SIDE_SURROUNDED_CELLS = {
+        (0, 0): 'aG1', (8, 4): 'bG1',
+        (1, 1): 'b1', (2, 0): 'b1', (2, 2): 'b1', (3, 1): 'b12',
+        (2, 1): 'a20',
+    }
+
+    def _load_cells_map(
+            self,
+            cells: typing.Dict[typing.Tuple[int, int], str],
+            turn: int = 10,
+    ) -> typing.Tuple[MapBase, Tile, Tile]:
         rows = [
-            ''.join(self._OM_CELLS.get((x, y), '').ljust(5) for x in range(9))
+            ''.join(cells.get((x, y), '').ljust(5) for x in range(9))
             for y in range(5)
         ]
         raw = (
@@ -780,6 +804,9 @@ class OffensiveMicroDiscoveryTests(TestBase):
             + f'turn={turn}\nplayer_index=0\nbot_target_player=1\n'
         )
         return self.load_map_and_generals_from_string(raw, turn=turn, player_index=0, fill_out_tiles=False)
+
+    def _load_om_map(self, turn: int = 10) -> typing.Tuple[MapBase, Tile, Tile]:
+        return self._load_cells_map(self._OM_CELLS, turn=turn)
 
     def _om_bot(
             self,
@@ -810,6 +837,8 @@ class OffensiveMicroDiscoveryTests(TestBase):
             largePlayerTiles=large_tiles,
             offense_micro_results={},
             player=SimpleNamespace(index=map.player_index),
+            targetPlayer=1,
+            targetPlayerExpectedGeneralLocation=map.generals[1],
             viewInfo=SimpleNamespace(
                 offense_analysis=None,
                 add_info_line=info_lines.append,
@@ -913,7 +942,19 @@ class OffensiveMicroDiscoveryTests(TestBase):
                 else:
                     self.assertIsNone(result)
 
-    def test_build_expansion_plan_reserves_om_source_and_offers_options(self) -> None:
+    def _run_om_build_expansion_plan(
+            self,
+            blocker_value: int,
+            preseed_kill_threat_screen: bool = False,
+    ) -> SimpleNamespace:
+        """Run build_expansion_plan on the OM fixture with a sized enemy blocker.
+
+        Returns the plan plus the bot/expander/capture doubles so callers can
+        assert on the OM FlowExpansion reservation, negative-tile leakage, and
+        the opt OM offers. preseed_kill_threat_screen first caches the source via
+        real discovery, then stamps safe_kill_paths = {} to mimic a low-chance
+        QK screen result (screened, no safe kill) before planning runs.
+        """
         _FakeFlowExpander.instances.clear()
         map, _, _ = self._load_om_map()
         src = map.At(5, 2)
@@ -923,7 +964,7 @@ class OffensiveMicroDiscoveryTests(TestBase):
         timer.begin_move(map.turn)
         tracker = ArmyTracker(map, timer, None)
         blocker = Army(map.At(6, 3))
-        blocker.value = 18
+        blocker.value = blocker_value
         tracker.armies[map.At(6, 3)] = blocker
         info_lines: list[str] = []
         flow_plan = _PlanOption('om_flow', 8.8)
@@ -967,7 +1008,7 @@ class OffensiveMicroDiscoveryTests(TestBase):
             lastTargetAttackTurn=0,
             flow_expander=None,
             expansion_use_legacy=False,
-            targetPlayerExpectedGeneralLocation=None,
+            targetPlayerExpectedGeneralLocation=map.generals[1],
             expansion_allow_leaf_moves=False,
             captureLeafMoves=[],
             leafMoves=[],
@@ -1005,34 +1046,70 @@ class OffensiveMicroDiscoveryTests(TestBase):
                 patch.object(BotExpansionOpsModule.BotTimings, 'get_remaining_move_time', return_value=1.0), \
                 patch.object(BotExpansionOpsModule.ExpandUtils, 'get_round_plan_with_expansion', side_effect=get_round_plan_with_expansion), \
                 patch.object(BotExpansionOpsModule.BotExpansionOps, '_should_use_iterative_negative_expand', return_value=False):
+            if preseed_kill_threat_screen:
+                BotExpansionOpsModule.BotExpansionOps._discover_offensive_micro(bot, set())
+                seeded = bot.offense_micro_results.get(src)
+                self.assertIsNotNone(seeded)
+                seeded.safe_kill_paths = {}
             plan = BotExpansionOpsModule.BotExpansionOps.build_expansion_plan(
                 bot,
                 timeLimit=0.1,
                 expansionNegatives=set(),
                 pathColor=(50, 30, 255))
 
-        # Discovery cached the source with live non-kill options.
-        result = bot.offense_micro_results.get(src)
-        self.assertIsNotNone(result)
-        self.assertGreater(len(result.options), 0)
-        # The densest variant per source emits the opt OM viewer line.
-        self.assertTrue(any(line.startswith('opt OM ') for line in info_lines), info_lines)
-        # Flow expansion received the source as a dedicated hard reservation,
-        # separate from the caller-owned negative set.
-        expander = _FakeFlowExpander.instances[0]
-        self.assertEqual(frozenset({src}), expander.received_offensive_micro_sources)
-        self.assertNotIn(src, expander.received_negative_tiles)
-        # The legacy round-plan negatives carry the OM source too.
-        self.assertEqual(1, len(captured_negative_tiles))
-        self.assertIn(src, captured_negative_tiles[0])
-        # OM options reached the solver pool as non-kill externals.
-        om_in_pool = [
-            option for option in expander.received_additional_options
-            if isinstance(option, OffensiveThreatOptionInfo) and not option.is_kill_threat]
-        self.assertTrue(om_in_pool)
-        self.assertTrue(all(src in option.tileSet for option in om_in_pool))
-        # Generic OM options never trigger the packed-evasion promotion.
-        self.assertIs(flow_plan, plan.selected_option)
+        return SimpleNamespace(
+            plan=plan,
+            bot=bot,
+            src=src,
+            flow_plan=flow_plan,
+            info_lines=info_lines,
+            captured_negative_tiles=captured_negative_tiles)
+
+    def test_build_expansion_plan_reserves_om_source_and_offers_options(self) -> None:
+        # Tests/test_Expansion.py::ExpansionTests.test_should_capture_enemy_expandable_tiles:
+        # an OM source is reserved out of FlowExpansion only for kill-threat screens or
+        # stacks facing an equal-or-larger blocker; a strictly larger stack keeps FE
+        # eligibility so its OM options compete with flow options in the knapsack.
+        cases = [
+            ('equal_or_larger_blocker reserves source', 35, False,
+             'OM excl FE 5,2: blk 36>=35', True),
+            ('smaller blocker keeps source in flow', 18, False,
+             'OM keep FE 5,2: 35>19', False),
+            ('kill-threat screen reserves source', 18, True,
+             'OM excl FE 5,2: kill threat', True),
+        ]
+        for name, blocker_value, preseed_kill_threat, expected_line, expect_reserved in cases:
+            with self.subTest(case=name):
+                run = self._run_om_build_expansion_plan(blocker_value, preseed_kill_threat)
+                src = run.src
+                # Discovery cached the source with live non-kill options.
+                result = run.bot.offense_micro_results.get(src)
+                self.assertIsNotNone(result)
+                self.assertGreater(len(result.options), 0)
+                # The densest variant per source emits the opt OM viewer line.
+                self.assertTrue(any(line.startswith('opt OM ') for line in run.info_lines), run.info_lines)
+                self.assertIn(expected_line, run.info_lines)
+                # Flow expansion received the source as a hard reservation only when excluded.
+                expander = _FakeFlowExpander.instances[0]
+                if expect_reserved:
+                    self.assertEqual(frozenset({src}), expander.received_offensive_micro_sources)
+                else:
+                    self.assertNotIn(src, expander.received_offensive_micro_sources)
+                self.assertNotIn(src, expander.received_negative_tiles)
+                # The legacy round-plan negatives carry the OM source only when excluded.
+                self.assertEqual(1, len(run.captured_negative_tiles))
+                if expect_reserved:
+                    self.assertIn(src, run.captured_negative_tiles[0])
+                else:
+                    self.assertNotIn(src, run.captured_negative_tiles[0])
+                # OM options reached the solver pool as non-kill externals either way.
+                om_in_pool = [
+                    option for option in expander.received_additional_options
+                    if isinstance(option, OffensiveThreatOptionInfo) and not option.is_kill_threat]
+                self.assertTrue(om_in_pool)
+                self.assertTrue(all(src in option.tileSet for option in om_in_pool))
+                # Generic OM options never trigger the packed-evasion promotion.
+                self.assertIs(run.flow_plan, run.plan.selected_option)
 
     def test_flow_expander_treats_om_source_as_hard_negative(self) -> None:
         map, _, _ = self._load_om_map()
@@ -1046,10 +1123,44 @@ class OffensiveMicroDiscoveryTests(TestBase):
             src: ThreatBlockInfo(src, amount_needed_to_block=MIN_BLOCK_RESERVE_ARMY - 1)}
         self.assertTrue(expander._is_hard_negative_tile(src))
         expander.offensive_micro_sources = frozenset()
+        # get_expansion_options clears _hard_negative_tile_memo when it assigns
+        # offensive_micro_sources (FlowExpansion.py); mirror that here so the
+        # second probe is not answered from the first probe's memoized verdict.
+        expander._hard_negative_tile_memo.clear()
         self.assertFalse(expander._is_hard_negative_tile(src))
         expander.reset_for_turn(map, PerformanceTimer())
         self.assertEqual(frozenset(), expander.offensive_micro_sources)
         self.assertIsNone(expander.negative_tiles)
+
+    def test_discover_offensive_micro_skips_home_side_uncontested_stack(self) -> None:
+        """Home-side stack with a neutral/friendly neighbor is not an OM raid.
+
+        (2,1) is closer to our general (0,0) than to theirs (8,4), the blocker at
+        (3,1) sits closer to our general than the stack sits to theirs, and the
+        stack is not surrounded by enemy land - so the blocker is filtered out and
+        the source is never analyzed.
+        """
+        map, _, _ = self._load_cells_map(self._HOME_SIDE_CELLS)
+        src = map.At(2, 1)
+        bot, _ = self._om_bot(map, {map.At(3, 1): 18}, [src])
+
+        with patch.object(BotExpansionOpsModule.BotStateQueries, 'get_ffa_unattackable_players', return_value=None):
+            BotExpansionOpsModule.BotExpansionOps._discover_offensive_micro(bot, set())
+        self.assertNotIn(src, bot.offense_micro_results)
+
+    def test_discover_offensive_micro_analyzes_surrounded_home_side_stack(self) -> None:
+        """Same home-side geometry, but enemy-surrounded, still analyzes.
+
+        Every pathable neighbor of (2,1) is enemy-owned, so the stack counts as
+        engaged enemy land rather than a home-side army and keeps its OM analysis.
+        """
+        map, _, _ = self._load_cells_map(self._HOME_SIDE_SURROUNDED_CELLS)
+        src = map.At(2, 1)
+        bot, _ = self._om_bot(map, {map.At(3, 1): 18}, [src])
+
+        with patch.object(BotExpansionOpsModule.BotStateQueries, 'get_ffa_unattackable_players', return_value=None):
+            BotExpansionOpsModule.BotExpansionOps._discover_offensive_micro(bot, set())
+        self.assertIn(src, bot.offense_micro_results)
 
 
 class BotExpansionOpsDefensiveFlowPathTests(TestBase):

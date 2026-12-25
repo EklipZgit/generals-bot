@@ -38,7 +38,8 @@ from Behavior.FlowAnalyzer import FlowAnalyzer
 from Behavior.OffenseAnalyzer import OffenseAnalysisMove, OffensiveThreatOptionInfo, OffenseEvasionResult
 from Behavior.ArmyInterceptionModels import MIN_BLOCK_RESERVE_ARMY
 from BehaviorAlgorithms.IterativeExpansion import ArmyFlowExpander, FlowExpansionPlanOptionCollection, ITERATIVE_EXPANSION_EN_CAP_VAL
-from BehaviorAlgorithms.LaunchPlanOption import LaunchPlanOption
+from BehaviorAlgorithms.LaunchPlanOption import FogInterceptLaunchOption, FogLaunchDeadline, LaunchPlanOption
+from BehaviorAlgorithms.WrpHuntOption import WrpHuntMove, WrpHuntOption
 from CityAnalyzer import CityAnalyzer, CityScoreData
 from Communication import TeammateCommunicator, TileCompressor
 from DistanceMapperImpl import DistanceMapperImpl
@@ -323,6 +324,7 @@ class EklipZBot(object):
         self.all_in_losing_counter: int = 0
         self.approximate_greedy_turns_avail: int = 0
         self.lastTargetAttackTurn = 0
+        self.fog_launch_deadline: FogLaunchDeadline | None = None
         self.gather_kill_priorities: typing.Set[Tile] = set()
         self.threat_kill_path: Path | None = None
         """Set this to a threat kill path for post-city-recapture-threat-interception"""
@@ -662,6 +664,9 @@ class EklipZBot(object):
         move: Move | None = None
         try:
             move = self.select_move(is_lag_move=is_lag_move)
+            hunt_move = move if isinstance(move, WrpHuntMove) else None
+            if hunt_move is not None:
+                move = hunt_move.original_move
 
             # BotGeneralSafety: a certified gather offer that sources from the
             # general is exempt from the generic death-move heuristic - the
@@ -690,7 +695,7 @@ class EklipZBot(object):
                         # Launch routes must execute through the timed commit path
                         # (BotExpansionOps.commit_launch), never as a bare fallback
                         # first-move that would strand the route without curPath.
-                        if isinstance(opt, LaunchPlanOption):
+                        if isinstance(opt, (LaunchPlanOption, WrpHuntOption)):
                             continue
                         firstMove = opt.get_first_move()
                         if BotPathingUtils.is_move_safe_valid(self, firstMove, allowNonKill=True):
@@ -725,6 +730,10 @@ class EklipZBot(object):
             if move is not None and move.source.player != self.general.player:
                 raise AssertionError(f'select_move just returned {move} moving from a tile we didn\'t own...')
             if move is not None:
+                # Tests/test_GeneralHunting.py::GeneralPredictionTests.test_should_quick_kill_wrp_hunt_after_enemy_takes_city:
+                # Only the exact submitted full hop can commit/advance the hunt.
+                if hunt_move is not None and move == hunt_move:
+                    BotStealthAllIn.commit_hunt_option(self, hunt_move.option)
                 self._map.last_player_index_submitted_move = (move.source, move.dest, move.move_half)
         except Exception as ex:
             self.viewInfo.add_info_line(f'BOT ERROR')
@@ -1414,9 +1423,10 @@ class EklipZBot(object):
                                 amountSpentToCapCity,
                                 gatherMoveCount,
                                 gatheredArmyAmount)
-                    if self.curPath and curPathNext and curPathNext.source == lastMove.source:
+                    # Segments were already advanced from executed moves in init_turn.
+                    if self.curPath and not self.curPath.flow_paths and curPathNext and curPathNext.source == lastMove.source:
                         self.curPath.pop_first_move()
-                elif self.curPath is not None and curPathNext is None:
+                elif self.curPath is not None and not self.curPath.flow_paths and curPathNext is None:
                     self.curPath.pop_first_move()
                 if self.force_far_gathers:
                     self.force_far_gathers_turns -= 1
@@ -1500,6 +1510,9 @@ class EklipZBot(object):
         offense_move = move if isinstance(move, OffenseAnalysisMove) else None
         if offense_move is not None:
             move = offense_move.original_move
+        hunt_move = move if isinstance(move, WrpHuntMove) else None
+        if hunt_move is not None:
+            move = hunt_move.original_move
 
         if move and self.curPath and move.source in self.curPath.tileSet:
             pathNext = self.curPath.get_first_move()
@@ -1569,6 +1582,8 @@ class EklipZBot(object):
                         and path.start.next.tile != intercept.start.next.tile
                         and path.start.next.tile != backtrack
                     )]
+        if hunt_move is not None and final_move == hunt_move:
+            return hunt_move
         return final_move
 
     # STEP2: Stay in EklipZBotV2.py. Central post-prep decision tree coordinating combat, defense, city capture, expansion, and continuation logic; keep on shell and delegate subroutines out.
@@ -1721,24 +1736,7 @@ class EklipZBot(object):
         elif not BotStealthAllIn.is_stealth_all_in_active(self):
             BotStealthAllIn.clear_uncommitted_state(self)
 
-        # Tests/test_AllIn.py::AllInTests.test_should_commit_wrp_hunt_when_enemy_cannot_defend:
-        # evaluate an undefendable hunt before city, expansion, and later QK planning can take over.
-        if not ffaEndgameCityPriority and not stealthRouteAborted and not stealthRouteCommittedAtStart:
-            huntMove = BotStealthAllIn.get_undefendable_hunt_move(
-                self,
-                threat,
-                defenseCriticalTileSet,
-                kingKillPath,
-                raceChance)
-            # Tests/test_FFA.py::FFATests.test_should_all_in_nearby_players_as_fast_as_possible
-            # unrelated stealth hunts are nondefensive opportunism - skip while committed.
-            if (huntMove is not None and not BotFfaKillGather.is_committed(self)
-                    and not generalSafetyReserving
-                    and not ffaEndgameCityPriority
-                    and (ffaForcedTarget == -1 or huntMove.dest.player == ffaForcedTarget)):
-                return huntMove
-        # Tests/test_AllIn.py::AllInTests.test_should_commit_wrp_hunt_when_enemy_cannot_defend:
-        # fall back to the precomputed QK move when no undefendable hunt commits.
+        # A direct QK retains its existing checks; opportunistic WRP is valued in expansion.
         if (killMove is not None
                 and (not stealthRouteCommittedAtStart
                      or self.stealth_all_in is None)
@@ -1830,29 +1828,8 @@ class EklipZBot(object):
                     # test_should_split_army_to_recapture_city_and_still_block_threat
                     # and test_should_intercept_dual_city_and_general_threat.
                     candidate = BotSplitRecapture.get_committed_recapture_plan(self).plan
-                    if candidate is not None:
-                        # The planner already rejected non-split junk plans and
-                        # non-continuation single-leg marches; a returned plan
-                        # is the committed mission for this turn.
-                        self.committed_recapture_targets = frozenset(leg.target for leg in candidate.legs)
-                        self.committed_recapture_junction = candidate.junction
-                        self.committed_recapture_front = candidate.next_move.dest
-                        self.committed_recapture_fronts.add(candidate.next_move.dest)
-                    else:
-                        self.committed_recapture_targets = frozenset()
-                        self.committed_recapture_junction = None
-                        self.committed_recapture_front = None
-                        self.committed_recapture_fronts = set()
-                    self.committed_city_recapture_plan = candidate
-                    if self.committed_city_recapture_plan is not None:
-                        plan = self.committed_city_recapture_plan
-                        self.viewInfo.add_info_line(
-                            f'RECAP-PLAN src {plan.source} junc {plan.junction} hold {plan.junction_hold} '
-                            f'legs {[(str(l.target), l.needed_send) for l in plan.legs]} move {plan.next_move}')
 
                 self.expansion_plan = BotExpansionOps.build_expansion_plan(self, timeLimit=0.01, expansionNegatives=negs, pathColor=(150, 100, 150), includeExtraGenAndCityArmy=checkCityRoundEndPlans)
-
-                self.capture_line_tracker.process_plan(self.targetPlayer, self.expansion_plan)
 
                 # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_not_keep_targeting_bigger_player_when_smaller_player_aggressive:
                 # WCA analyzed the old opponent before the target scan. Do not combine its scores with
@@ -1865,6 +1842,29 @@ class EklipZBot(object):
                             self.expansion_plan,
                             self.enemy_expansion_plan
                         )
+
+                if candidate is not None:
+                    # The planner already rejected non-split junk plans and
+                    # non-continuation single-leg marches; a returned plan
+                    # is the committed mission for this turn.
+                    self.committed_recapture_targets = frozenset(leg.target for leg in candidate.legs)
+                    self.committed_recapture_junction = candidate.junction
+                    self.committed_recapture_front = candidate.next_move.dest
+                    self.committed_recapture_fronts.add(candidate.next_move.dest)
+                    self.committed_city_recapture_plan = candidate
+                else:
+                    self.committed_recapture_targets = frozenset()
+                    self.committed_recapture_junction = None
+                    self.committed_recapture_front = None
+                    self.committed_recapture_fronts = set()
+                    self.committed_city_recapture_plan = None
+                if self.committed_city_recapture_plan is not None:
+                    plan = self.committed_city_recapture_plan
+                    self.viewInfo.add_info_line(
+                        f'RECAP-PLAN src {plan.source} junc {plan.junction} hold {plan.junction_hold} '
+                        f'legs {[(str(l.target), l.needed_send) for l in plan.legs]} move {plan.next_move}')
+
+                self.capture_line_tracker.process_plan(self.targetPlayer, self.expansion_plan)
 
                 if redoTimings:
                     self.timings = BotTimings.get_timings(self)
@@ -1956,6 +1956,7 @@ class EklipZBot(object):
                         elif self.is_all_in_losing and ffaThirdPartyLethalDefense:
                             self.viewInfo.add_info_line(
                                 f'FFA defend general vs p{threat.threatPlayer} during losing all-in against p{self.targetPlayer}: {defenseMove}')
+                        self.viewInfo.add_info_line(f'THREAT DEF play {defenseMove}')
                         self.defense_override_move = True
                         return defenseMove
                     else:
@@ -2528,6 +2529,41 @@ class EklipZBot(object):
                     return committedResult.move
                 return None
 
+        # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_intercept_visible_general_threat_before_stealth_hunt:
+        # Actual defense has returned or reserved its tiles. Do not expose hunt value
+        # to that decision, or displace a tactical option the round plan already chose.
+        if (not stealthRouteCommittedAtStart and not stealthRouteAborted
+                and not ffaEndgameCityPriority and ffaForcedTarget == -1
+                and not BotFfaKillGather.is_committed(self) and not generalSafetyReserving
+                and self.committed_city_recapture_plan is None
+                and self.expansion_plan is not None and self.expansion_plan.calculated_turn == self._map.turn
+                and not is_lag_move and not BotStateQueries.is_all_in(self)):
+            existing_option = self.expansion_plan.selected_option
+            existing_target = (BotExpansionOps._get_option_target_tile(existing_option)
+                               if existing_option is not None else None)
+            # Waiting intercept tiles are already excluded through blocking tiles and live
+            # reservations; a disjoint hunt is not competing with a ready interception.
+            has_ready_tactic = (self.expansion_plan.includes_intercept
+                                or isinstance(existing_option, FogInterceptLaunchOption)
+                                or (existing_option is not None and existing_option.requiredDelay == 0
+                                    and existing_target is not None and existing_target.isCity))
+            if not has_ready_tactic:
+                hunt_negs = set(offenseNegativeTileSet)
+                BotExpansionOps._add_expansion_threat_negs(self, hunt_negs)
+                turn_budget = self.timings.cycleTurns - self.timings.get_turn_in_cycle(self._map.turn)
+                hunt_option = None
+                if turn_budget > 0:
+                    hunt_option = BotStealthAllIn.get_undefendable_hunt_option(self, threat, hunt_negs, turn_budget)
+                if hunt_option is not None:
+                    self.expansion_plan = BotExpansionOps.build_expansion_plan(
+                        self, timeLimit=0.01, expansionNegatives=hunt_negs, pathColor=(150, 100, 150),
+                        includeExtraGenAndCityArmy=quickExpansionIncludedCityRoundEndPlans, huntOption=hunt_option)
+                    selected_hunt = self.expansion_plan.selected_option
+                    if isinstance(selected_hunt, WrpHuntOption):
+                        return WrpHuntMove(selected_hunt)
+                    reason = 'another plan goes first' if hunt_option in self.expansion_plan.all_paths else 'not packed'
+                    self.viewInfo.add_info_line(f'WRP {hunt_option.start.tile}: {reason}')
+
         if self.expansion_plan and self.expansion_plan.selected_option is not None:
             selectedCityOption = self.expansion_plan.selected_option
             selectedTargetCity = None
@@ -2700,7 +2736,10 @@ class EklipZBot(object):
         # the corridor -> 5,17 repetition, first attack t237 vs proof t222). The helper
         # returns None for non-iterative flow, so legacy flow stays suppressed under LKP.
         # Defense priority, all-in, and emergency intercept handling are unchanged.
-        if not self.defend_economy and (not self.likely_kill_push or BotExpansionOps.get_defensive_flow_path(self) is not None):
+        hasCurrentFogLaunch = (self.expansion_plan is not None and self.expansion_plan.calculated_turn == self._map.turn
+                               and isinstance(self.expansion_plan.selected_option, FogInterceptLaunchOption))
+        if ((not self.defend_economy and (not self.likely_kill_push or BotExpansionOps.get_defensive_flow_path(self) is not None))
+                or hasCurrentFogLaunch):
             expMove = BotExpansionOps.try_find_main_timing_expansion_move_if_applicable(self, offenseNegativeTileSet)
             if expMove is not None:
                 return expMove  # already logged
@@ -2899,7 +2938,7 @@ class EklipZBot(object):
         if not BotStateQueries.is_all_in(self):
             if self.expansion_plan and self.expansion_plan.all_paths:
                 for path in self.expansion_plan.all_paths:
-                    if not path.start.tile.isGeneral:
+                    if not isinstance(path, WrpHuntOption) and not path.start.tile.isGeneral:
                         self.info(f'NO MOVE quickexpand fallback: {path}')
                         return path.get_first_move()
 

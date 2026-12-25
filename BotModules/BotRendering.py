@@ -1,6 +1,6 @@
 from __future__ import annotations
 from BehaviorAlgorithms.ExpansionPlanPersistence import extract_persisted_option, serialize_persisted_options
-from BehaviorAlgorithms.LaunchPlanOption import CommittedFogLaunch
+from BehaviorAlgorithms.LaunchPlanOption import CommittedFogLaunch, CommittedGatherBranch
 
 import typing
 
@@ -796,6 +796,9 @@ class BotRendering:
         data.append(f'bot_count_failed_quick_attacks={bot.countFailedQuickAttacks}')
         data.append(f'bot_count_failed_high_depth_attacks={bot.countFailedHighDepthAttacks}')
         data.append(f'bot_last_target_attack_turn={bot.lastTargetAttackTurn}')
+        if bot.fog_launch_deadline is not None:
+            deadline = bot.fog_launch_deadline
+            data.append(f'bot_fog_launch_deadline={deadline.player},{deadline.cutoff}')
 
         data.append(f'bot_force_far_gathers={bot.force_far_gathers}')
         data.append(f'bot_force_far_gathers_turns={bot.force_far_gathers_turns}')
@@ -842,6 +845,8 @@ class BotRendering:
                 if isinstance(bot.curPath, CommittedFogLaunch):
                     contact = bot.curPath.contact
                     data.append(f'bot_cur_fog_launch={contact.turn},{contact.enemy_army},{contact.player},{contact.march_moves}')
+                elif isinstance(bot.curPath, CommittedGatherBranch):
+                    data.append('bot_cur_gather_branch=True')
         else:
             data.append(f'bot_cur_path={str(bot.curPath)}')
         # Tests/test_AllIn.py::AllInTests.test_should_continue_committed_kill_attack_instead_of_slow_gather

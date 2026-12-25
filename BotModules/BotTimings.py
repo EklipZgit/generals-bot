@@ -175,6 +175,7 @@ class BotTimings:
                 bot.cities_gathered_this_cycle.add(city)
 
         bot.locked_launch_point = None
+        bot.fog_launch_deadline = None
         bot.flanking = False
 
     @staticmethod

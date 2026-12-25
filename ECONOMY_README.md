@@ -123,6 +123,14 @@ captures while the large forward army wastes its real moves on short cleanup.
 (Live example: `Nlre3Gi9F` turn 132 - the 32 on (11,11) belonged on the deep
 westward enemy line, while the short (9,12)-(9,11)-(8,11) salient was general
 cleanup.)
+A round launch is a gather and a concrete march to a predicted intercept.
+Different departures may reach different contacts; compare the army delivered
+by each schedule against fog risk at its own contact, and reserve the winning
+schedule's turns and stacks before filling the round with captures. Once a
+funded gather starts, capture slack may shrink but may not regenerate just
+because the fog ETA moved later on the next solve. Unfunded staging is a
+fallback; it does not reserve turns or army against a ready city bid that
+passed the same round-plan feasibility checks.
 
 ## Gather vs expand efficiency ladder
 
@@ -268,6 +276,14 @@ while it can still capture. Nearby enemy blockers must be at least half its
 size and larger than a plausible ungathered tile for that player. A depleted
 probe does not get an extra move just because it has a committed waypoint; it
 still needs enough army to reach useful fog.
+
+Offensive micro is an enemy-side tool: a stack closer to our general than to
+theirs does not get micro analysis unless every pathable neighbor is enemy
+land (a fully engaged stack is a raid regardless of side). When our stack is
+strictly larger than every non-kill blocker it is NOT excluded from
+FlowExpansion - the micro options and flow options compete directly in the
+knapsack. Only kill-threat screens and stacks facing an equal-or-larger
+blocker stay reserved out of flow.
 
 ### Forward armies must attack - but only while winning
 

@@ -35,7 +35,7 @@ def _is_uncertain_city_wall(map: MapBase, tile: Tile) -> bool:
             and not map.is_low_cost_city_game)
 
 
-def get_watchman_path(map: MapBase, startTile: Tile, toDiscover: typing.Iterable[Tile], timeLimit: float = 1000.0, initialArmy: int = -1, target_weights: dict[int, float] | None = None) -> Path | None:
+def get_watchman_path(map: MapBase, startTile: Tile, toDiscover: typing.Iterable[Tile], timeLimit: float = 1000.0, initialArmy: int = -1, target_weights: dict[int, float] | None = None, blocked_tile_indexes: frozenset[int] = frozenset()) -> Path | None:
     """
     Will be updated with more efficient algorithms in future. Currently an optimized A* approach that searches
      tile by tile but compares against the frontier watchers of the disjoint pivot nodes that are at the extremes of the hunted territory.
@@ -49,10 +49,14 @@ def get_watchman_path(map: MapBase, startTile: Tile, toDiscover: typing.Iterable
     turns+combat coverage order.
     @return:
     """
+    if startTile.tile_index in blocked_tile_indexes:
+        return None
     if initialArmy == -1:
         initialArmy = startTile.army
     startTime = time.perf_counter()
-    pivot_wrp = PivotIterativeWRP(startTile, map, set(toDiscover), initialArmy=initialArmy, target_weights=target_weights)
+    # Tests/test_AllIn.py::AllInTests.test_process_wrp_job_converts_tile_indexes:
+    # reserved tiles are hard movement walls for the actual route, but not for optimistic vision heuristics.
+    pivot_wrp = PivotIterativeWRP(startTile, map, set(toDiscover), initialArmy=initialArmy, target_weights=target_weights, blocked_tile_indexes=blocked_tile_indexes)
     path = pivot_wrp.solve(cutoffTime=startTime + timeLimit)
 
     if path is None or path.length == 0:
@@ -705,8 +709,9 @@ class PivotIterativeWRP(PivotWRP):
     # high-emergence cluster first instead of sweeping cheap low-value tiles along the way.
     TARGET_LATENESS_WEIGHT = 1.0
 
-    def __init__(self, start: Tile, map: MapBase, toDiscover: typing.Set[Tile], initialArmy: int = 100000, noLog: bool = True, target_weights: dict[int, float] | None = None):
+    def __init__(self, start: Tile, map: MapBase, toDiscover: typing.Set[Tile], initialArmy: int = 100000, noLog: bool = True, target_weights: dict[int, float] | None = None, blocked_tile_indexes: frozenset[int] = frozenset()):
         super().__init__(start, map, toDiscover, noLog, initialArmy, target_weights=target_weights)
+        self.blocked_tile_indexes = blocked_tile_indexes
 
     def solve(self, cutoffTime: float | None = None) -> Path | None:
         current_f: float
@@ -816,7 +821,8 @@ class PivotIterativeWRP(PivotWRP):
                 closedSet.add(current_node)
 
                 for neighbor in current_node.tile.movable:
-                    if neighbor.isObstacle or _is_uncertain_city_wall(self.map, neighbor):  # Don't let it path through uncertain predicted cities as those are unlikely to ACTUALLY be routable.
+                    if (neighbor.isObstacle or _is_uncertain_city_wall(self.map, neighbor)
+                            or neighbor.tile_index in self.blocked_tile_indexes):
                         continue
 
                     component = self.component_lookup.raw[neighbor.tile_index]

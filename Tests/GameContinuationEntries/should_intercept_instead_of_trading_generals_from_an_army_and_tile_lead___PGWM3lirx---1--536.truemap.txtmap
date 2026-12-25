@@ -1,0 +1,61 @@
+|   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   
+                        M       a1          M               C45
+    M           M       C49 a2  a1  b2  M   a1  M           M   a1
+                a1  a1  a2  b3  a2  b2  M   a1  a2  M   M       a1  M
+    M                   M   b3  b2  b2  a2  a1  a1  M   a1  M   a1  M
+                    b3  b3  M   b2  b2  b2  M   a1  aG4 a1  a1  a1
+M           b3  b3  C45 b3  C48 b2  b2  b2  a1  a3  a1  M   a1  a1  a1
+        M   b6  b3  b3  b3  b3  b3  b3  b2  b2  M   a1  a1  a2  a2  a2
+    b2      M   b3  b3  b3  b3  b3  b2  b1  b1  a1  a1  a1  a1  a1  a1
+M   b2  M   b3  b3  b3  M   b2  b3  b2  a2  a61 a1  b2  b2  a1  a1  C50
+M   b2  b3  b3  b2  b2  a2  b2  C48 a2  b1  b1  a1  M   b2  a2  a1
+    b2  M   b2  b2  M   b1  b1  b1  b87 b1  b3  M   a3  b2  b3  a1
+M   b2  b2  b2  M   b1  b1  b1  M   M   b2  a3  a4  a3  a3  M
+b1  b2  M   b1  b1  bG6 M   a2  M   b1  b2  b3  b3  a3  a3  C45 M
+b1  b1  b1  b1  b2  b1  b2  b2  b1  b1  M   b2  b2  M   a2  a1  a1  a1
+M   M   M   b1  b1  b1  b1  M   b1  b1  C50 M   C45     a2  a1
+            b2  b2  M   b1  b1  b1  b1      C49                 M
+M           M   M   b1  b1  M   M   b4  M                   M
+        M   M       b1  M           M                   M   M
+                C45 M                                       M
+                    M                                           M
+|   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   
+turn=536
+player_index=1
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=0
+mode=1v1
+aUsername=zzd_bot EK
+aStars=73
+aScore=159
+aTiles=64
+aStandingArmy=95
+aCityCount=1
+aGeneral=13,4
+aDead=False
+aLeftGame=False
+aLeftGameTurn=-1
+aAggressionFactor=1932.5
+aDelta25Tiles=0
+aDelta25Score=-4
+aCityGainedTurn=0
+aCityLostTurn=0
+aLastSeenMoveTurn=536
+aKnowsKingLocation=True
+bUsername=Human.exe
+bStars=73
+bScore=304
+bTiles=108
+bStandingArmy=196
+bCityCount=1
+bGeneral=5,12
+bDead=False
+bLeftGame=True
+bLeftGameTurn=592
+bAggressionFactor=0
+bDelta25Tiles=4
+bDelta25Score=38
+bCityGainedTurn=0
+bCityLostTurn=0
+bLastSeenMoveTurn=536
+bKnowsKingLocation=False

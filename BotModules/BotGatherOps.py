@@ -155,14 +155,19 @@ class BotGatherOps:
         # live + in Tests/test_BotBehavior.py baselines); None means nothing to add, not an error.
         if path is not None:
             gatherTargets.update(path.tileList)
+        fogCoverage = (BM.BotExpansionOps.BotExpansionOps.get_fog_launch_coverage(bot, defenseCriticalTileSet)
+                       if bot.likely_kill_push else None)
         if bot.likely_kill_push and bot.enemy_attack_path is not None:
             # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_defend_against_obvious_incoming_all_in:
             # enemy_attack_path runs enemy fog -> our general (tail = our general); the full
             # tileSet made 'defensive' gathers value captures past the midpoint into enemy land.
             # Only the home-side half (tail segment near our general) is reachable before the
             # incoming head arrives, so only it is a valid defense target.
-            gatherTargets = set(bot.enemy_attack_path.tileList[bot.enemy_attack_path.length // 2:])
-            bot.info(f'LIKELY_KILL_PUSH_GATHER_TARGETS using enemy_attack_path home-half targets count={len(gatherTargets)} path={bot.enemy_attack_path}')
+            gatherTargets = ({fogCoverage.rally} if fogCoverage is not None else set(bot.enemy_attack_path.tileList[bot.enemy_attack_path.length // 2:]))
+            if fogCoverage is not None:
+                bot.info(f'LIKELY_KILL_PUSH_GATHER_TARGETS using fog rally {fogCoverage.rally} targets count={len(gatherTargets)} path={bot.enemy_attack_path}')
+            else:
+                bot.info(f'LIKELY_KILL_PUSH_GATHER_TARGETS using enemy_attack_path home-half targets count={len(gatherTargets)} path={bot.enemy_attack_path}')
         if len(gatherTargets) == 2:
             gatherTargets = set()
             gatherTargets.add(bot.general)
@@ -353,8 +358,11 @@ class BotGatherOps:
                     # enemy land. Only the home-side half (tail segment near our general) is
                     # reachable before the incoming head arrives, so only it is a valid defense
                     # target.
-                    gatherTargets = set(bot.enemy_attack_path.tileList[bot.enemy_attack_path.length // 2:])
-                    bot.info(f'LIKELY_KILL_PUSH_DEF_ECON_GATHER_TARGETS using enemy_attack_path home-half targets count={len(gatherTargets)} path={bot.enemy_attack_path}')
+                    gatherTargets = ({fogCoverage.rally} if fogCoverage is not None else set(bot.enemy_attack_path.tileList[bot.enemy_attack_path.length // 2:]))
+                    if fogCoverage is not None:
+                        bot.info(f'LIKELY_KILL_PUSH_DEF_ECON_GATHER_TARGETS using fog rally {fogCoverage.rally} targets count={len(gatherTargets)} path={bot.enemy_attack_path}')
+                    else:
+                        bot.info(f'LIKELY_KILL_PUSH_DEF_ECON_GATHER_TARGETS using enemy_attack_path home-half targets count={len(gatherTargets)} path={bot.enemy_attack_path}')
 
                 # gatherTargets = {centralDefensePoint}
                 bot.info(
@@ -775,7 +783,8 @@ class BotGatherOps:
         return sum(sample) / len(sample)
 
     @staticmethod
-    def get_gather_tiebreak_matrix(bot: EklipZBot) -> MapMatrixInterface[float]:
+    def get_gather_tiebreak_matrix(bot: EklipZBot, includeExpansionPlan: bool = True) -> MapMatrixInterface[float]:
+        """Return normal gather weights, optionally excluding speculative expansion bids."""
         matrix = MapMatrix(bot._map, 0.0)
 
         matRaw = matrix.raw
@@ -795,7 +804,7 @@ class BotGatherOps:
         # Tests/test_Gather.py::GatherTests.test_should_not_late_gather_through_drained_1s:
         # disabling these penalties produced a byte-identical flip-flop failure - they churn
         # but are not causal for that repro, so they stay enabled.
-        if bot.expansion_plan is not None:
+        if includeExpansionPlan and bot.expansion_plan is not None:
             if bot.expansion_plan.selected_option is not None:
                 for tile in bot.expansion_plan.selected_option.tileSet:
                     matRaw[tile.tile_index] -= 0.2
@@ -1325,14 +1334,20 @@ class BotGatherOps:
             shouldLog: bool = False,
             fastMode: bool = False,
             minTurnsForMaxArmyGatheredPerTurn: int = 0,
-            leafMoveSelectionValueFuncFactory: TreeMoveValueFuncFactory | None = None
+            leafMoveSelectionValueFuncFactory: TreeMoveValueFuncFactory | None = None,
+            planOnly: bool = False
     ) -> typing.Tuple[Move | None, int, int, typing.Union[None, typing.List[GatherTreeNode]]]:
         """
         Build/prune the gather forest and choose its first leaf move.
         leafMoveSelectionValueFunc and leafMoveSelectionValueFuncFactory are used only in
         that final leaf-ordering step, after forest construction/pruning; they do not affect
         forest membership. The factory form receives the final forest before building the func.
+        With planOnly, return the built forest without selecting or recording a leaf move.
         """
+        # Tests/test_FlowExpansion.py::FlowExpansionTests.test_should_always_make_sure_we_launch_a_big_attack_even_for_early_moved_up_round_plans:
+        # A speculative round bid must not prune its own supply to favor the last solve.
+        preferPrune = (bot.expansion_plan.preferred_tiles
+                       if not planOnly and bot.expansion_plan is not None else None)
         if useTrueValueGathered and targetArmy > -1:
             targetArmy += 1
 
@@ -1368,7 +1383,7 @@ class BotGatherOps:
                         searchingPlayer=bot.general.player,
                         teams=MapBase.get_teams_array(bot._map),
                         additionalIncrement=additionalIncrement,
-                        preferPrune=bot.expansion_plan.preferred_tiles if bot.expansion_plan is not None else None,
+                        preferPrune=preferPrune,
                         minTurns=minTurnsForMaxArmyGatheredPerTurn,
                         viewInfo=bot.viewInfo if bot.info_render_gather_values else None)
 
@@ -1381,6 +1396,11 @@ class BotGatherOps:
                 bot.info(
                     f"pcst gath achieved {totalValue} turns {gathCapPlan.gather_turns} (target turns {gatherTurns})")
                 if totalValue > targetArmy - gatherTurns // 2:
+                    # Tests/test_Expansion.py::ExpansionTests.test_should_expand_left_twos_before_launch:
+                    # fog launch evaluation needs the ordinary forest without consuming leaf selection.
+                    if planOnly:
+                        return ((None, totalValue, turns, gatherNodes) if turns > 0
+                                else (None, -1, -1, None))
                     move = BotGatherOps.get_tree_move_default(
                         bot,
                         gatherNodes,
@@ -1403,7 +1423,7 @@ class BotGatherOps:
                 gatherTurns - 1,
                 bot.general.player,
                 viewInfo=bot.viewInfo if bot.info_render_gather_values else None,
-                preferPrune=bot.expansion_plan.preferred_tiles if bot.expansion_plan is not None else None)
+                preferPrune=preferPrune)
 
             if maximizeArmyGatheredPerTurn:
                 turns, value, gatherNodes = Gather.prune_mst_to_max_army_per_turn_with_values(
@@ -1412,10 +1432,18 @@ class BotGatherOps:
                     searchingPlayer=bot.general.player,
                     teams=MapBase.get_teams_array(bot._map),
                     additionalIncrement=additionalIncrement,
-                    preferPrune=bot.expansion_plan.preferred_tiles if bot.expansion_plan is not None else None,
+                    preferPrune=preferPrune,
                     minTurns=minTurnsForMaxArmyGatheredPerTurn,
                     viewInfo=bot.viewInfo if bot.info_render_gather_values else None)
 
+            value = 0
+            turns = 0
+            for node in gatherNodes:
+                value += node.value
+                turns += node.gatherTurns
+            if planOnly:
+                return ((None, value, turns, gatherNodes) if turns > 0
+                        else (None, -1, -1, None))
             gatherMove = BotGatherOps.get_tree_move_default(
                 bot,
                 gatherNodes,
@@ -1423,11 +1451,6 @@ class BotGatherOps:
                     gatherNodes,
                     leafMoveSelectionValueFunc,
                     leafMoveSelectionValueFuncFactory))
-            value = 0
-            turns = 0
-            for node in gatherNodes:
-                value += node.value
-                turns += node.gatherTurns
             if gatherMove is not None:
                 bot.info(
                     f"gather_to_target_tiles OLD GATHER {gatherMove.source.toString()} -> {gatherMove.dest.toString()}  gatherTurns: {gatherTurns}")
@@ -1441,7 +1464,7 @@ class BotGatherOps:
                     # Tests/test_CityGather.py::CityGatherTests.test_should_take_neutral_city_immediately_when_behind_on_cities:
                     # max-set gather must honor the same caller-supplied priority matrix as the older gather
                     # paths; neutral-city capture uses it to deprioritize forward attack/expansion tiles.
-                    gatherMatrix = BotGatherOps.get_gather_tiebreak_matrix(bot) if priorityMatrix is None else priorityMatrix
+                    gatherMatrix = (BotGatherOps.get_gather_tiebreak_matrix(bot, includeExpansionPlan=not planOnly) if priorityMatrix is None else priorityMatrix)
                     captureMatrix = BM.BotExpansionOps.BotExpansionOps.get_expansion_weight_matrix(bot)
                     valueMatrix = Gather.build_gather_capture_pure_value_matrix(
                         bot._map,
@@ -1511,7 +1534,7 @@ class BotGatherOps:
                     searchingPlayer=bot.general.player,
                     teams=MapBase.get_teams_array(bot._map),
                     additionalIncrement=additionalIncrement,
-                    preferPrune=bot.expansion_plan.preferred_tiles if bot.expansion_plan is not None else None,
+                    preferPrune=preferPrune,
                     minTurns=minTurnsForMaxArmyGatheredPerTurn,
                     viewInfo=bot.viewInfo if bot.info_render_gather_values else None)
 
@@ -1525,6 +1548,9 @@ class BotGatherOps:
             logbook.info(
                 f"gather_to_target_tiles totalValue was {totalValue}. Setting gatherNodes for visual debugging regardless of using them")
             if totalValue > targetArmy - gatherTurns // 2:
+                if planOnly:
+                    return ((None, totalValue, turns, gatherNodes) if turns > 0
+                            else (None, -1, -1, None))
                 move = BotGatherOps.get_tree_move_default(
                     bot,
                     gatherNodes,

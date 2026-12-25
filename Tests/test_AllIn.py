@@ -1,4 +1,4 @@
-import io
+﻿import io
 import random
 import re
 import sys
@@ -16,7 +16,7 @@ from BoardAnalyzer import BoardAnalyzer
 from Gather.GatherCapturePlan import GatherCapturePlan
 from BotModules.BotCombatOps import BotCombatOps
 from BotModules.BotRendering import BotRendering
-from BotModules.BotStealthAllIn import BotStealthAllIn, StealthAllInState
+from BotModules.BotStealthAllIn import BotStealthAllIn, StealthAllInState, StealthWrpJob
 from BotModules.BotStateQueries import BotStateQueries
 from CityAnalyzer import CityAnalyzer
 from Directives import Timings
@@ -545,6 +545,7 @@ class AllInTests(TestBase):
         map_data = (
             "|   |   |   |\n"
             "aG18a1  bG6 \n"
+            "            \n"
             "|   |   |   |\n"
             "turn=427\n"
             "player_index=0\n"
@@ -562,6 +563,7 @@ class AllInTests(TestBase):
         bot.enable_stealth_all_in = True
         start_tile = game_map.GetTile(0, 0)
         destination_tile = game_map.GetTile(2, 0)
+        blocked_tile = game_map.GetTile(1, 0)
         wrp_log_handler = logbook.StreamHandler(sys.stderr, level=logbook.INFO)
         wrp_log_handler.push_application()
         try:
@@ -570,7 +572,8 @@ class AllInTests(TestBase):
                 start_tile,
                 [destination_tile],
                 17,
-                1)
+                1,
+                blocked_tile_indexes=frozenset({blocked_tile.tile_index}))
             bot.stealth_hunt_job = job
             worker = bot.wrp_worker_process
             self.assertIsNotNone(worker)
@@ -596,6 +599,7 @@ class AllInTests(TestBase):
         if converted_path is None:
             self.fail("process WRP result was not converted")
         self.assertGreater(converted_path.length, 0)
+        self.assertNotIn(blocked_tile, converted_path.tileSet)
         self.assertIs(game_map.tiles_by_index[start_tile.tile_index],
                       converted_path.start.tile)
         for tile in converted_path.tileList:
@@ -2629,6 +2633,60 @@ class AllInTests(TestBase):
         self.assertGreaterEqual(
             rearStack.army, 100,
             f'rear stack at 14,5 was stripped to {rearStack.army} - a fresh probe was pulled mid-route')
+
+
+    def test_should_not_commit_wrp_hunt_while_enemy_invasion_active(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_commit_wrp_hunt_while_enemy_invasion_active___dYgHdSAzhf---0--75.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_commit_wrp_hunt_while_enemy_invasion_active___dYgHdSAzhf---0--75.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 75, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=75)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 8 turns after turn 75
+        # simHost.queue_player_moves_str(general.player, '6,3->4,3->4,8->3,8')  # replay line for Human.exe
+        simHost.queue_player_moves_str(enemyGeneral.player, '7,8->7,7->6,7->6,3->4,3')  # replay moves: zzd_bot EK
+        bot = self.get_debug_render_bot(simHost, general.player)
+        # The live txtmap was written after the bad commit. Rewind only that post-decision
+        # state and restore the completed worker result that the txtmap format does not yet
+        # serialize, so the first simulated decision is the same t75 hunt evaluation.
+        bot.stealth_all_in = None
+        bot.stealth_hunt_last_evaluation_turn = 70
+        bot.stealth_hunt_last_evaluated_army = 14
+        bot.stealth_hunt_last_evaluated_enemy_defense = 0
+        route_coords = [
+            (6, 3), (5, 3), (4, 3), (4, 4), (4, 5), (4, 6), (4, 7),
+            (4, 8), (3, 8), (3, 9), (3, 10), (3, 11), (3, 12), (3, 13)]
+        candidate_coords = [(2, 12), (3, 13), (2, 13), (4, 14)]
+        bot.stealth_hunt_job = StealthWrpJob(
+            generation=1,
+            start_tile_index=bot._map.GetTile(6, 3).tile_index,
+            done=True,
+            result_tile_indexes=[bot._map.GetTile(x, y).tile_index for x, y in route_coords],
+            target_tile_indexes=[bot._map.GetTile(x, y).tile_index for x, y in candidate_coords],
+            initial_army=15,
+            time_limit=1.0,
+            submit_turn=70,
+            duration_sec=0.0038,
+            background_process=True)
+        bot.stealth_hunt_target_player = enemyGeneral.player
+        playerMap = simHost.get_player_map(general.player)
+
+        committed_turns: list[int] = []
+
+        def record_hunt_commitment():
+            state = bot.stealth_all_in
+            if state is not None and state.committed_route is not None:
+                committed_turns.append(simHost.sim.turn)
+
+        simHost.run_between_turns(record_hunt_commitment)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=8)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertEqual([], committed_turns)
 
 
 # AllIn baseline history

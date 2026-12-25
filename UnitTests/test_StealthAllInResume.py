@@ -1,8 +1,12 @@
 import unittest.mock
 
+from Behavior.ArmyInterceptionModels import ThreatBlockInfo
+from BehaviorAlgorithms.WrpHuntOption import WrpHuntOption
 from BotModules.BotRendering import BotRendering
 from BotModules.BotStealthAllIn import BotStealthAllIn, StealthAllInState, StealthWrpJob
 from BotModules.BotTargeting import BotTargeting
+from ExpandUtils import find_optimal_expansion_path_to_move_first
+from Models import Move
 from Path import Path
 from Sim.GameSimulator import GameSimulatorHost
 from Sim.TextMapLoader import TextMapLoader
@@ -196,12 +200,11 @@ class StealthAllInResumeTests(TestBase):
         bot.targetPlayerExpectedGeneralLocation = bot._map.GetTile(3, 3)
 
         def call_hunt():
-            return BotStealthAllIn.get_undefendable_hunt_move(
+            return BotStealthAllIn.get_undefendable_hunt_option(
                 bot,
                 threat=None,
                 defense_critical_tiles=set(),
-                king_kill_path=None,
-                race_chance=0.0)
+                turn_budget=50)
 
         # quiet board inside the hysteresis window: same defense, no city capture,
         # largest army (1) well under 58 * 1.2 -> skip, stamp untouched.
@@ -287,14 +290,17 @@ class StealthAllInResumeTests(TestBase):
                 type(bot.opponent_tracker),
                 'get_approximate_fog_army_risk',
                 return_value=5):
-            move = BotStealthAllIn.get_undefendable_hunt_move(
+            option = BotStealthAllIn.get_undefendable_hunt_option(
                 bot,
                 threat=None,
                 defense_critical_tiles=set(),
-                king_kill_path=None,
-                race_chance=0.0)
+                turn_budget=2)
 
-        self.assertIsNotNone(move, 're-anchored hunt should commit and return a route move')
+        self.assertIsNotNone(option, 're-anchored hunt should certify a knapsack option')
+        self.assertEqual(2, option.length)
+        self.assertIsNone(bot.stealth_all_in, 'an offered hunt must not commit before selection')
+        move = BotStealthAllIn.commit_hunt_option(bot, option)
+        self.assertIsNotNone(move, 'committing the selected option should return a route move')
         self.assertIs(route_tiles[1], move.source)
         self.assertIs(route_tiles[2], move.dest)
         committed = bot.stealth_all_in
@@ -306,6 +312,91 @@ class StealthAllInResumeTests(TestBase):
         # committing already played the first step, so the head (4,0) is popped off the
         # remaining route - what matters is the walked shell (3,0) is nowhere in it.
         self.assertEqual(route_tiles[2:], committed.committed_route.tileList)
+
+    def test_completed_hunt_rejects_new_defense_reservation(self):
+        """A completed route is rejected when defense newly reserves any remaining tile."""
+        for use_blocking_info in (False, True):
+            with self.subTest(use_blocking_info=use_blocking_info):
+                _, bot = self._load_bot_on_map(10, 10, 100)
+                bot.targetPlayer = 1
+                vision_map = bot._map
+                route_tiles = [vision_map.GetTile(x, 0) for x in range(3, 8)]
+                candidates = [vision_map.GetTile(7, 0), vision_map.GetTile(8, 0)]
+                route_tiles[0].player = 0
+                route_tiles[0].army = 100
+                bot.alt_en_gen_positions = [[], candidates]
+                self._seed_completed_hunt_job(bot, route_tiles, candidates, 100)
+
+                defense_critical_tiles = set()
+                if use_blocking_info:
+                    bot.blocking_tile_info[route_tiles[3]] = ThreatBlockInfo(
+                        route_tiles[3], amount_needed_to_block=1)
+                else:
+                    defense_critical_tiles = {route_tiles[3]}
+
+                option = BotStealthAllIn.get_undefendable_hunt_option(
+                    bot,
+                    threat=None,
+                    defense_critical_tiles=defense_critical_tiles,
+                    turn_budget=2)
+
+                self.assertIsNone(option)
+                self.assertIsNone(bot.stealth_all_in)
+                self.assertIn(
+                    'WRP skip 6,0: route now reserved',
+                    bot.viewInfo.infoLines)
+
+    def test_reserved_hunt_launch_skips_search(self):
+        """Defense can reserve the only qualifying stack before WRP does any work."""
+        _, bot = self._load_bot_on_map(10, 10, 100)
+        bot.targetPlayer = 1
+        vision_map = bot._map
+        launch = vision_map.GetTile(3, 0)
+        launch.player = 0
+        launch.army = 100
+        bot.alt_en_gen_positions = [[], [vision_map.GetTile(7, 0), vision_map.GetTile(8, 0)]]
+        generation_before = bot.stealth_all_in_generation
+
+        option = BotStealthAllIn.get_undefendable_hunt_option(bot, None, {launch}, 10)
+
+        self.assertIsNone(option)
+        self.assertIsNone(bot.stealth_hunt_job)
+        self.assertEqual(generation_before, bot.stealth_all_in_generation)
+        self.assertIn('WRP skip 3,0: defense reserve', bot.viewInfo.infoLines)
+
+    def test_packed_hunt_goes_before_expansion_but_after_city(self):
+        """The first-move urgency tier ranks a packed hunt above expansion and below city capture."""
+        _, bot = self._load_bot_on_map(10, 10, 100)
+        vision_map = bot._map
+        for tile in (vision_map.GetTile(3, 0), vision_map.GetTile(3, 2), vision_map.GetTile(3, 4)):
+            tile.player = 0
+            tile.army = 100
+        vision_map.GetTile(4, 2).player = 1
+        city_tile = vision_map.GetTile(4, 4)
+        city_tile.player = 1
+        city_tile.isCity = True
+
+        hunt_route = Path.from_move(Move(vision_map.GetTile(3, 0), vision_map.GetTile(4, 0)))
+        normal = Path.from_move(Move(vision_map.GetTile(3, 2), vision_map.GetTile(4, 2)))
+        city = Path.from_move(Move(vision_map.GetTile(3, 4), city_tile))
+        hunt = WrpHuntOption(hunt_route, 5, 1, False, 70, 20.0, 15, 86.0, 1)
+        normal.econValue = 2.2
+        city.econValue = 3.0
+
+        def select(options):
+            return find_optimal_expansion_path_to_move_first(
+                vision_map,
+                options,
+                set(),
+                set(),
+                lambda option, negatives: option.econValue,
+                5,
+                0,
+                [0],
+                None)
+
+        self.assertIs(hunt, select([normal, hunt]))
+        self.assertIs(city, select([normal, hunt, city]))
 
     def test_async_wrp_hunt_reanchors_when_stack_moved_off_route(self):
         """A stack moved off the route bridges back on before the first unrevealed candidate."""

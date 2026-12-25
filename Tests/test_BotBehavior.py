@@ -1,4 +1,4 @@
-﻿import logbook
+import logbook
 import random
 import typing
 from unittest.mock import patch
@@ -4333,10 +4333,21 @@ whoever has less extra troops will always get ahead
         simHost.queue_player_moves_str(enemyGeneral.player, '2,11->2,10')  # replay moves: zzd_bot EK
         # proof
         # simHost.queue_player_moves_str(general.player, '2,9->2,10')
-        self.get_debug_render_bot(simHost, general.player)
+        bot = self.get_debug_render_bot(simHost, general.player)
         self.begin_capturing_logging()
         simHost.set_move_assertions([((2, 9), (2, 10), False)])
-        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=1)
+        decisions = logbook.TestHandler(level=logbook.INFO)
+        with decisions.applicationbound():
+            simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=1)
+        decision_messages = [record.message for record in decisions.records]
+        self.assertIn('THREAT DEF play 2,9 -> 2,10', decision_messages)
+        self.assertFalse(any(
+            message.startswith('STEALTH_ALLIN_WRP_START turn=441')
+            for message in decision_messages))
+        self.assertFalse(any(
+            message.startswith('STEALTH_ALLIN_COMMIT turn=441')
+            for message in decision_messages))
+        self.assertIsNone(bot.stealth_all_in)
         self.assertNoFriendliesKilled(map, general)
 
     def test_should_gather_to_main_launch_line_before_incoming_attack(self):
@@ -4369,3 +4380,30 @@ whoever has less extra troops will always get ahead
         winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=6)
         self.assertNoFriendliesKilled(map, general)
         self.assertIsNone(winner)
+
+    def test_should_not_interrupt_larger_gather_with_worse_gather(self) -> None:
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_interrupt_larger_gather_with_worse_gather___PGWM3lirx---1--522.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_interrupt_larger_gather_with_worse_gather___PGWM3lirx---1--522.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 522, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=522)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 3 turns after turn 522
+        simHost.queue_player_moves_str(enemyGeneral.player, '12,3->12,4->13,4  12,9->12,8')  # replay moves: zzd_bot EK
+        # simHost.queue_player_moves_str(general.player, '4,12->5,12  5,13->5,12  10,7->11,7')  # replay line for Human.exe
+        # proof: finish the active branch, then merge the 43-army stack in two hops.
+        simHost.queue_player_moves_str(general.player, '4,12->5,12  5,14->5,12')
+        self.get_debug_render_bot(simHost, general.player)
+        simHost.set_move_assertions([
+            ((4, 12), (5, 12), False),
+            ((5, 14), (5, 13), False),
+            ((5, 13), (5, 12), False),
+        ], player=general.player)
+
+        self.begin_capturing_logging()
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=3)
+        self.assertEqual(525, simHost.sim.turn)
+        self.assertNoFriendliesKilled(map, general)

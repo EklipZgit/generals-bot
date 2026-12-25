@@ -283,6 +283,8 @@ class FogGatherQueue(object):
         if includeOnesAndZeros:
             minAmt = -1
         for tileSize in range(self._gather_amt_max, minAmt, -1):
+            if tileSize >= len(self._gather_amts):
+                continue
             amt = self._gather_amts[tileSize]
             if not amt:
                 continue

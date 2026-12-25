@@ -381,6 +381,10 @@ class OffenseEvasionResult:
     # Tests/test_OffenseAnalyzer.py::OffenseAnalyzerTests.test_should_avoid_contested_tiles_on_low_chance_quick_kill:
     # None is an ordinary evasion result; an empty dict means low-QK screening ran and found no safe kill.
     safe_kill_paths: dict[Tile, Path] | None = None
+    # Tests/test_Expansion.py::ExpansionTests.test_should_capture_enemy_expandable_tiles:
+    # largest blocker stack size (Army.value + 1 = tile army) so build_expansion_plan can tell
+    # a stack that out-muscles every blocker (keep it in FlowExpansion) from one that cannot.
+    max_blocker_army: int = 0
 
     def allows_dive(self, path: Path) -> bool:
         """Certify each move at its actual arrival time, not another stack's ETA."""
@@ -627,6 +631,10 @@ class OffenseAnalyzer(object):
         self.target_player = target_player
         self.friendly_team_id = self.map.friendly_team
         self.target_team_id = self.map.team_ids_by_player_index[target_player]
+        # Tests/test_Expansion.py::ExpansionTests.test_should_capture_enemy_expandable_tiles:
+        # Army.value excludes the 1 that cannot move, so +1 recovers each blocker's tile army;
+        # build_expansion_plan compares this against the source stack to decide FE exclusion.
+        max_blocker_army = max((army.value + 1 for army in blockers), default=0)
         seeds = {tile: (self.friendly_team_id, float(tile.army - 1)) for tile in friendly_sources}
         for army in blockers:
             seeds[army.tile] = (self.target_team_id, float(army.value))
@@ -647,7 +655,7 @@ class OffenseAnalyzer(object):
         ))
         options: list[OffensiveThreatOptionInfo] = []
         if not friendly_sources or turns_left <= 0 or (not targets and (has_kill_threat or scout_general_positions)):
-            return OffenseEvasionResult(safe, enemy_contact_turns, options, overlay)
+            return OffenseEvasionResult(safe, enemy_contact_turns, options, overlay, max_blocker_army=max_blocker_army)
 
         reveal_masks: dict[Tile, int] = {}
         if scout_general_positions:
@@ -658,7 +666,7 @@ class OffenseAnalyzer(object):
                  if not tile.discovered and not tile.visible and not tile.isObstacle},
                 key=lambda tile: tile.tile_index))
             if len(targets) < 2:
-                return OffenseEvasionResult(safe, enemy_contact_turns, options, overlay)
+                return OffenseEvasionResult(safe, enemy_contact_turns, options, overlay, max_blocker_army=max_blocker_army)
             # tile.adjacents is the simulator's symmetric 3x3 vision and includes the
             # tile itself, so stepping onto a candidate also counts as revealing it.
             for bit, target in enumerate(targets):
@@ -791,7 +799,7 @@ class OffenseAnalyzer(object):
                     scout_reveals=scout_reveals,
                     analysis_overlay=overlay,
                 ))
-        return OffenseEvasionResult(safe, enemy_contact_turns, options, overlay)
+        return OffenseEvasionResult(safe, enemy_contact_turns, options, overlay, max_blocker_army=max_blocker_army)
 
     def _reset_analysis_state(self) -> None:
         """

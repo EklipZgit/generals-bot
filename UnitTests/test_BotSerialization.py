@@ -1,5 +1,7 @@
 from Army import Army
+from BehaviorAlgorithms.LaunchPlanOption import CommittedFogLaunch, CommittedGatherBranch, FogLaunchContact, FogLaunchDeadline
 from BotModules.BotRendering import BotRendering
+from Models.Move import Move
 from Sim.GameSimulator import GameSimulatorHost
 from Sim.TextMapLoader import TextMapLoader
 from TestBase import TestBase
@@ -78,3 +80,39 @@ class BotSerializationTests(TestBase):
             70,
             trackedTile.lastMovedTurn,
             'the authoritative tile timestamp must override the legacy army.last_moved_turn fallback')
+
+    def test_fog_launch_restores_contact_and_exact_ordered_segment(self) -> None:
+        _, bot = self._load_bot_on_open_map()
+        moves = [Move(bot._map.At(1, 0), bot._map.At(2, 0)),
+                 Move(bot._map.At(2, 1), bot._map.At(2, 0)),
+                 Move(bot._map.At(2, 0), bot._map.At(3, 0))]
+        contact = FogLaunchContact(79, 63, 1, len(moves))
+        bot.curPath = CommittedFogLaunch(moves, 11.0, contact)
+        bot.fog_launch_deadline = FogLaunchDeadline(1, 76)
+        resumeData = TextMapLoader.load_data_from_string(BotRendering.dump_turn_data_to_string(bot))
+        bot.curPath = None
+        bot.fog_launch_deadline = None
+        bot.load_resume_data(resumeData)
+        self.assertIsInstance(bot.curPath, CommittedFogLaunch)
+        self.assertEqual(FogLaunchDeadline(1, 76), bot.fog_launch_deadline)
+        self.assertEqual(contact, bot.curPath.contact)
+        self.assertEqual((tuple(moves),), bot.curPath.flow_paths)
+        self.assertEqual(moves[0], bot.curPath.get_first_move())
+
+        legacyContact = FogLaunchContact(79, 63, 1, 1)
+        bot.curPath = CommittedFogLaunch(moves, 11.0, legacyContact)
+        resumeData = TextMapLoader.load_data_from_string(BotRendering.dump_turn_data_to_string(bot))
+        bot.curPath = None
+        bot.load_resume_data(resumeData)
+        self.assertIsNone(bot.curPath, 'legacy prebaked gather-plus-march curPaths must re-bid instead of resuming')
+
+    def test_gather_branch_restores_exact_ordered_segment(self) -> None:
+        _, bot = self._load_bot_on_open_map()
+        moves = (Move(bot._map.At(1, 0), bot._map.At(2, 0)),
+                 Move(bot._map.At(2, 0), bot._map.At(3, 0)))
+        bot.curPath = CommittedGatherBranch(moves)
+        resumeData = TextMapLoader.load_data_from_string(BotRendering.dump_turn_data_to_string(bot))
+        bot.curPath = None
+        bot.load_resume_data(resumeData)
+        self.assertIsInstance(bot.curPath, CommittedGatherBranch)
+        self.assertEqual((moves,), bot.curPath.flow_paths)

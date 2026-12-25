@@ -178,6 +178,24 @@ def _validate_schedule(
     return end_excess, sent_log
 
 
+# Tests/test_Expansion.py::ExpansionTests.test_should_merge_general_army_into_frontline_before_launch:
+# Fog launch funding must price the army delivered at the contact destination;
+# unrelated terminal branch excess is not available to the collision.
+def calculate_schedule_arrival_army(
+        moves: typing.Sequence[Move], player: int, map: MapBase, destination: Tile,
+) -> int | None:
+    """Return the army delivered at the terminal tile, not other terminal stacks."""
+    if not moves:
+        return destination.army if destination.player == player else None
+    checked = _validate_schedule(moves, player, map, lambda tile: tile.army, len(moves), {destination})
+    if checked is None:
+        return None
+    excess, _ = checked
+    if destination not in excess:
+        return None
+    return excess[destination] + 1
+
+
 def calculate_schedule_terminal_unused_army(
         moves: typing.Sequence[Move],
         player: int,

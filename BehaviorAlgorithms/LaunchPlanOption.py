@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import typing
+from collections import Counter
 from dataclasses import dataclass
 
 from BehaviorAlgorithms.ExpansionPlanPersistence import ReinjectedPlanOption
@@ -103,29 +104,81 @@ class FogLaunchContact:
     turn: int
     enemy_army: int
     player: int
-    march_moves: int  # Zero for friendly-only fallback staging.
+    march_moves: int  # Zero for staging without a march.
+
+
+@dataclass(frozen=True, slots=True)
+class FogLaunchDeadline:
+    """End of the pre-contact capture budget once a launch gather starts."""
+    player: int
+    cutoff: int
 
 
 class FogInterceptLaunchOption(LaunchPlanOption):
-    """A ready-to-start ordered gather and march, with no abstract captures."""
-    __slots__ = ('contact',)
+    """A ready-to-start gather and march with budgeted post-contact captures."""
+    __slots__ = ('contact', 'projected_captures', 'capture_cutoff')
 
+    # UnitTests/test_LaunchPlanOption.py::LaunchPlanOptionUnitTests.test_fog_contact_prices_blocked_damage_and_survivors_separately:
+    # Post-contact captures are a knapsack deadline cost, never concrete moves.
     def __init__(self, moves: list[Move], turn: int, econ_value: float,
-                 contact: FogLaunchContact, friendly_army: int) -> None:
+                 contact: FogLaunchContact, friendly_army: int, projected_captures: tuple[Tile, ...] = (),
+                 capture_cutoff: int | None = None) -> None:
         path = MoveListPath(moves)
         path.value = friendly_army
-        super().__init__(path, 0, turn, econ_value)
+        super().__init__(path, len(projected_captures), turn, econ_value)
         self.contact: FogLaunchContact = contact
+        self.projected_captures: tuple[Tile, ...] = projected_captures
+        self.capture_cutoff = min(contact.turn - 1, capture_cutoff) if capture_cutoff is not None else contact.turn - 1
+
+    @property
+    def is_staging(self) -> bool:
+        """Whether this is the fallback gather rather than a funded march."""
+        return self.contact.march_moves == 0
 
     @property
     def gather_turns(self) -> int:
         """Moves before the column departs, including all staging moves if unfunded."""
-        return max(0, self.length - self.contact.march_moves)
+        return max(0, self.path.length - self.contact.march_moves)
+
+    def initial_gather_branch(self, player: int) -> tuple[Move, ...]:
+        """Follow the first friendly gather leaf to its next junction or supply hub."""
+        gather_moves = self.get_move_list()[:self.gather_turns]
+        if not gather_moves:
+            return ()
+        incoming = Counter(move.dest for move in gather_moves)
+        source = gather_moves[0].source
+        branch: list[Move] = []
+        for move in gather_moves:
+            if move.source != source:
+                continue
+            if move.move_half or move.source.player != player or move.dest.player != player:
+                break
+            branch.append(move)
+            source = move.dest
+            if incoming[source] > 1 or source.isCity or source.isGeneral:
+                break
+        return tuple(branch)
+
+    @property
+    def tileSet(self) -> set[Tile]:
+        """Concrete tiles plus projected captures, so competitors cannot reprice either."""
+        return self.path.tileSet.union(self.projected_captures)
 
     def clone(self) -> FogInterceptLaunchOption:
         """Copy the concrete schedule without dropping the fog contact forecast."""
         return FogInterceptLaunchOption(self.get_move_list(), self.launch_turn, self.econValue,
-                                        self.contact, int(self.path.value))
+                                        self.contact, int(self.path.value), self.projected_captures, self.capture_cutoff)
+
+
+class CommittedGatherBranch(ReinjectedPlanOption):
+    """A single dependent branch, ending before the rest of the gather or launch."""
+    __slots__ = ()
+
+    def __init__(self, moves: tuple[Move, ...]) -> None:
+        super().__init__(list(moves), [], 0.0, len(moves), paths=(moves,))
+
+    def clone(self) -> CommittedGatherBranch:
+        return CommittedGatherBranch(self.flow_paths[0] if self.flow_paths else ())
 
 
 class CommittedFogLaunch(ReinjectedPlanOption):

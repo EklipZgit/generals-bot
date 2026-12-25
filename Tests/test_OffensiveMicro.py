@@ -198,3 +198,29 @@ class OffensiveMicroTests(TestBase):
 
                 self.assertIsNone(killMove, 'should not have found a depth increasing killpath that does not kill....')
                 self.assertIsNone(kingKillPath, 'should not have found a depth increasing killpath that does not kill....')
+
+    def test_should_hold_contested_cities_that_are_about_to_be_recaptured_by_playing_forcing_moves(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_hold_contested_cities_that_are_about_to_be_recaptured_by_playing_forcing_moves___zcwaremGI---0--308.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_hold_contested_cities_that_are_about_to_be_recaptured_by_playing_forcing_moves___zcwaremGI---0--308.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 308, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=308)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 8 turns after turn 308
+        # simHost.queue_player_moves_str(general.player, '9,9->9,8  10,9->9,9  17,7->16,7  17,10->17,9  16,5->16,6->13,6')  # replay line for Human.exe
+        simHost.queue_player_moves_str(enemyGeneral.player, '5,5->5,4->6,4->6,6->5,6  2,6->3,6  2,7->3,7  4,8->4,7')  # replay moves: abibasi
+        # proof: escape the recapture and keep the full stack moving down the flank.
+        # simHost.queue_player_moves_str(general.player, '6,4->7,4->7,5')
+        self.get_debug_render_bot(simHost, general.player)
+        simHost.set_move_assertions([
+            ((6, 4), (7, 4), False),
+            ((7, 4), (7, 5), False),
+        ])
+
+        self.begin_capturing_logging()
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=2)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertOwned(general.player, map.At(7, 5))

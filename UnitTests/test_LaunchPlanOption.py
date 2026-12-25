@@ -5,14 +5,18 @@ from unittest.mock import patch
 
 from BehaviorAlgorithms.FlowExpansion import ArmyFlowExpanderV2
 from BehaviorAlgorithms.IterativeExpansion import ITERATIVE_EXPANSION_EN_CAP_VAL
-from BehaviorAlgorithms.LaunchPlanOption import LaunchPlanOption
-from BotModules.BotExpansionOps import BotExpansionOps
+from BehaviorAlgorithms.LaunchPlanOption import CommittedGatherBranch, FogInterceptLaunchOption, FogLaunchContact, LaunchPlanOption
+from BotModules.BotExpansionOps import BotExpansionOps, FogAttackForecast
+from BotModules.BotGatherOps import BotGatherOps
 from BotModules.BotPathingUtils import BotPathingUtils
 from CityAnalyzer import CityAnalyzer
 from Directives import Timings
 from ExpandUtils import find_optimal_expansion_path_to_move_first
+from Interfaces import TilePlanInterface
 from MapMatrix import MapMatrix
+from Models.Move import Move
 from Path import Path
+from PerformanceTimer import PerformanceTimer
 from TestBase import TestBase
 from base.client.map import MapBase
 from base.client.tile import Tile
@@ -98,6 +102,7 @@ player_index=0
             # reads bot.ffa_endgame; None yields the inactive default and, on
             # this 2-player map, no unattackable set.
             ffa_endgame=None,
+            threats_we_care_about_by_tile=None,
             timings=Timings(50, 10, 20, launch_timing, 0, 999, False),
             cityAnalyzer=cityAnalyzer,
             targetPlayerExpectedGeneralLocation=self.enemyGeneral,
@@ -154,7 +159,7 @@ player_index=0
         self.assertEqual(moveCountBefore - 1, len(option.get_move_list()))
 
     def test_get_launch_plan_options_values_n_zero_through_max_captures(self) -> None:
-        """Every N in 0..(remainingCycleTurns-path.length) gets a LaunchPlanOption variant."""
+        """Every N in 0..min(remaining capacity, post-route army // 2) gets a variant."""
         route = self._launch_route()
         bot = self._fake_bot(80, route)
 
@@ -164,7 +169,11 @@ player_index=0
         self.assertGreater(len(options), 0)
         remainingTurns = self.map.remainingCycleTurns
         concretePath = options[0].path
-        maxCaptures = remainingTurns - concretePath.length
+        turnLimitedMaxCaptures = remainingTurns - concretePath.length
+        maxCaptures = min(turnLimitedMaxCaptures, int(concretePath.value) // 2)
+        # This fixture's 23-army post-route surplus intentionally engages the
+        # army//2 projection cap before the 17-turn round capacity cap.
+        self.assertLess(maxCaptures, turnLimitedMaxCaptures)
         self.assertEqual(maxCaptures + 1, len(options))
 
         cityTile = self.map.At(2, 1)
@@ -224,7 +233,7 @@ player_index=0
 
         self.assertGreater(len(options), 0)
         remainingTurns = self.map.remainingCycleTurns
-        maxCaptures = remainingTurns - options[0].path.length
+        maxCaptures = min(remainingTurns - options[0].path.length, int(options[0].path.value) // 2)
         flatBonus = float(maxCaptures // 4)
         # 3.05 base econ + 2x-scaled city bonus.
         self.assertAlmostEqual(3.05 + flatBonus * 2.0, options[0].econValue, places=6)
@@ -351,3 +360,160 @@ player_index=0
         # Wrong anchor or missing score -> 1.0 (cache is gen-scoped).
         self.assertEqual(1.0, analyzer.get_enemy_city_loop_factor(cityTile, otherGeneral))
         self.assertEqual(1.0, analyzer.get_enemy_city_loop_factor(self.map.At(0, 1), self.enemyGeneral))
+
+    def test_fog_intercept_launch_options_compare_contacts_and_fallback_stages(self) -> None:
+        """Forecast contacts are sized independently; unwinnable contacts stage at the choke."""
+        mapText = """|    |    |    |    |    |    |    |    |
+a8   a9   a4   a4   aC4  b5   b8   bG50
+a8   a4   aG60 a7   a4   b3   b8   b12
+||
+player_index=0"""
+        fogMap, general, _ = self.load_map_and_generals_from_string(mapText, 125)
+        attackPath = Path()
+        for coord in ((7, 0), (6, 0), (5, 0), (4, 0), (3, 0), (2, 0), (2, 1)):
+            attackPath.add_next(fogMap.At(*coord))
+        attackPath.tileList[0].visible = False
+        territoryMap = MapMatrix(fogMap, -1)
+        territoryMap[fogMap.At(5, 0)] = 0
+        lines: list[str] = []
+
+        def fake_bot(risk_offset: int) -> SimpleNamespace:
+            tracker = SimpleNamespace(
+                did_player_already_attack_this_round=lambda p: False,
+                get_current_cycle_stats_by_player=lambda p: SimpleNamespace(moves_spent_gathering_fog_tiles=4),
+                get_predicted_attack_turn_by_dist_to_fog=lambda p, distance: 8,
+                get_approximate_fog_army_risk=lambda p, inTurns: risk_offset + inTurns)
+            perf_timer = PerformanceTimer()
+            perf_timer.begin_move(fogMap.turn)
+            return SimpleNamespace(
+                _map=fogMap,
+                enemy_attack_path=attackPath,
+                targetPlayer=1,
+                flanking=False,
+                defend_economy=False,
+                curPath=None,
+                lastTargetAttackTurn=0,
+                fog_launch_deadline=None,
+                opponent_tracker=tracker,
+                general=general,
+                territories=SimpleNamespace(territoryMap=territoryMap),
+                timings=Timings(50, 0, 15, 15, 0, 150, False),
+                gather_use_pcst=False,
+                gather_use_max_set=True,
+                info_render_gather_values=False,
+                likely_kill_push=False,
+                expansion_plan=None,
+                offense_micro_results={},
+                last_leaf_gather_move=None,
+                player=fogMap.players[general.player],
+                perf_timer=perf_timer,
+                board_analysis=SimpleNamespace(shortest_path_distances=MapMatrix(fogMap, 0)),
+                _expansion_value_matrix=MapMatrix(fogMap, 0.0),
+                last_leaf_moves=[],
+                cities_gathered_this_cycle=set(),
+                info=lambda *args: None,
+                viewInfo=SimpleNamespace(lines=lines, add_info_line=lines.append))
+
+        with (patch.object(BotGatherOps, 'get_timing_gather_negatives_unioned', side_effect=lambda bot, negs: negs),
+              patch.object(BotGatherOps, 'get_gather_tiebreak_matrix', return_value=MapMatrix(fogMap, 0.0)),
+              patch.object(BotPathingUtils, 'is_move_safe_valid', return_value=True)):
+            options = BotExpansionOps.get_fog_intercept_launch_options(fake_bot(20), set(), 25)
+
+        self.assertGreater(len(options), 0)
+        self.assertTrue(all(isinstance(option, FogInterceptLaunchOption) for option in options))
+        self.assertGreater(len({option.contact.turn for option in options}), 1)
+        self.assertGreater(len({option.contact.enemy_army for option in options}), 1)
+        for option in options:
+            self.assertGreater(option.path.value, option.contact.enemy_army)
+            self.assertLess(125 + option.path.length, option.contact.turn)
+        self.assertTrue(any(any(move.source is general for move in option.get_move_list()) for option in options),
+                        'at least one funded route should use the general army')
+        self.assertTrue(lines)
+        self.assertTrue(all(len(line) < 70 for line in lines), lines)
+
+        lines.clear()
+        with (patch.object(BotGatherOps, 'get_timing_gather_negatives_unioned', side_effect=lambda bot, negs: negs),
+              patch.object(BotGatherOps, 'get_gather_tiebreak_matrix', return_value=MapMatrix(fogMap, 0.0)),
+              patch.object(BotPathingUtils, 'is_move_safe_valid', return_value=True)):
+            fallbackBot = fake_bot(200)
+            fallback = BotExpansionOps.get_fog_intercept_launch_options(fallbackBot, set(), 25)
+            rally = fogMap.At(2, 0)
+            reserved = {rally, fogMap.At(0, 0)}
+            reservedStage = BotExpansionOps.get_fog_intercept_launch_options(fake_bot(20), reserved, 25)
+
+        self.assertEqual(1, len(fallback))
+        self.assertEqual(0, fallback[0].contact.march_moves)
+        self.assertTrue(all(len(line) < 70 for line in lines), lines)
+
+        self.assertEqual(1, len(reservedStage), 'The reserved choke should still accept reinforcements')
+        self.assertEqual(0, reservedStage[0].contact.march_moves)
+        reservedMoves = reservedStage[0].get_move_list()
+        self.assertIs(rally, reservedMoves[-1].dest)
+        self.assertTrue(reserved.isdisjoint(move.source for move in reservedMoves))
+
+        move = fallback[0].get_first_move()
+        BotExpansionOps.commit_launch(fallbackBot, fallback[0], move)
+        self.assertEqual([move], fallbackBot.last_leaf_moves)
+        self.assertTrue(all(len(line) < 70 for line in lines), lines)
+
+    def test_fog_contact_prices_blocked_damage_and_survivors_separately(self) -> None:
+        """An invasion stopped at the contact can't price a sweep with spent army."""
+        lane = (self.map.At(0, 1), self.map.At(1, 1), self.map.At(1, 0), self.map.At(0, 0))
+        fight = FogAttackForecast(lane, 2, 0, 80, (10, 9, 7, 0))
+        blocked, followups, captureValue = BotExpansionOps._price_fog_contact(
+            self.map, fight, 2, 11, 81, self.general.player, self.enemyGeneral.player, 15, set())
+        self.assertAlmostEqual(2.1, blocked)
+        self.assertEqual((0, 0.0), (len(followups), captureValue))
+        unopposed = FogAttackForecast(lane, 2, 0, 80, (0, 0, 0, 0))
+        blocked, followups, captureValue = BotExpansionOps._price_fog_contact(
+            self.map, unopposed, 2, 11, 81, self.general.player, self.enemyGeneral.player, 15, set())
+        self.assertEqual((0.0, 2), (blocked, len(followups)))
+        self.assertAlmostEqual(2 * ITERATIVE_EXPANSION_EN_CAP_VAL, captureValue)
+        projected = FogInterceptLaunchOption(
+            [Move(self.general, self.map.At(1, 0))], 80, captureValue,
+            FogLaunchContact(82, 0, self.enemyGeneral.player, 1), 11, followups)
+        self.assertTrue(all(tile in projected.tileSet for tile in followups))
+        self.assertEqual(1, len(projected.get_move_list()))
+        self.assertEqual(3, projected.length)
+
+    def test_funded_fog_launch_competes_without_renewing_capture_slack(self) -> None:
+        """A funded launch can go now; a later ETA can't make spent slack free again."""
+        now = self.map.turn
+        move = Move(self.map.At(0, 0), self.map.At(1, 0))
+        contact = FogLaunchContact(now + 9, 10, self.enemyGeneral.player, 1)
+        capture = Path()
+        capture.add_next(self.map.At(2, 0))
+        capture.add_next(self.map.At(3, 0))
+        capture.econValue = 1.0
+
+        def first(launch: FogInterceptLaunchOption) -> TilePlanInterface | None:
+            return find_optimal_expansion_path_to_move_first(
+                self.map, [capture, launch], set(), set(),
+                postPathEvalFunction=lambda plan, _negs: plan.econValue,
+                remainingTurns=20, searchingPlayer=self.general.player,
+                friendlyPlayers=[self.general.player], territoryMap=MapMatrix(self.map, -1))
+
+        valuable = FogInterceptLaunchOption([move], now, 2.1, contact, 20)
+        self.assertIs(valuable, first(valuable))
+        capture.econValue = 5.0
+        self.assertIs(capture, first(valuable))
+        noSlack = FogInterceptLaunchOption([move], now, 2.1, contact, 20, capture_cutoff=now + 1)
+        self.assertIs(noSlack, first(noSlack))
+
+    def test_fog_launch_commits_only_the_first_gather_branch(self) -> None:
+        """An interleaved donor and the march remain open for the next solve."""
+        board, general, _ = self.load_map_and_generals_from_string(
+            '|    |    |    |    |\naG30 a4   a8   a2\na7   a5   a3   bG20\n||\nplayer_index=0', 125)
+        moves = [Move(board.At(*source), board.At(*dest)) for source, dest in (
+            ((0, 1), (1, 1)), ((3, 0), (2, 0)), ((1, 1), (2, 1)),
+            ((2, 0), (2, 1)), ((2, 1), (3, 1)))]
+        path = FogInterceptLaunchOption(moves, 125, 1.0, FogLaunchContact(140, 20, 1, 1), 30)
+        lines: list[str] = []
+        bot = SimpleNamespace(_map=board, general=general, curPath=None, expansion_plan=SimpleNamespace(includes_intercept=False),
+                              last_leaf_moves=[], cities_gathered_this_cycle=set(),
+                              viewInfo=SimpleNamespace(add_info_line=lines.append))
+        self.assertIs(moves[0], BotExpansionOps.commit_launch(bot, path, moves[0]))
+        self.assertIsInstance(bot.curPath, CommittedGatherBranch)
+        self.assertEqual(((moves[0], moves[2]),), bot.curPath.flow_paths)
+        self.assertEqual((False, None), BotPathingUtils.continue_cur_path(bot, None, {moves[2].dest}))
+        self.assertIsNone(bot.curPath)

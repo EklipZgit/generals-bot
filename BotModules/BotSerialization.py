@@ -1,5 +1,6 @@
 from __future__ import annotations
 from BehaviorAlgorithms.ExpansionPlanPersistence import deserialize_persisted_options, restore_segmented_option
+from BehaviorAlgorithms.LaunchPlanOption import CommittedFogLaunch, CommittedGatherBranch, FogLaunchContact, FogLaunchDeadline
 
 import typing
 
@@ -98,6 +99,11 @@ class BotSerialization:
             bot.countFailedHighDepthAttacks = int(resume_data[f'bot_count_failed_high_depth_attacks'])
         if f'bot_last_target_attack_turn' in resume_data:
             bot.lastTargetAttackTurn = int(resume_data[f'bot_last_target_attack_turn'])
+        deadlineData = resume_data.get('bot_fog_launch_deadline')
+        bot.fog_launch_deadline = None
+        if deadlineData is not None:
+            player, cutoff = map(int, deadlineData.split(','))
+            bot.fog_launch_deadline = FogLaunchDeadline(player, cutoff)
 
         if f'bot_force_far_gathers' in resume_data:
             bot.force_far_gathers = BotStateQueries.parse_bool(bot, resume_data[f'bot_force_far_gathers'])
@@ -164,6 +170,21 @@ class BotSerialization:
                     int(resume_data.get('bot_cur_flow_path_delay', '0')))
                 bot.curPathPrio = int(resume_data.get('bot_cur_flow_path_prio', '-1'))
                 bot.flow_cur_path_advanced_turn = int(resume_data.get('bot_cur_flow_path_turn', '-1'))
+                fogLaunchData = resume_data.get('bot_cur_fog_launch')
+                if fogLaunchData is not None and bot.curPath is not None:
+                    contactTurn, enemyArmy, targetPlayer, marchMoves = map(int, fogLaunchData.split(','))
+                    if bot.curPath.length > marchMoves:
+                        # Legacy snapshots prebaked the gather into curPath; only an active
+                        # march may resume, while gathers must re-bid from current fog state.
+                        bot.curPath = None
+                        bot.curPathPrio = -1
+                    else:
+                        bot.curPath = CommittedFogLaunch(
+                            [move for move in bot.curPath.get_move_list() if move is not None],
+                            bot.curPath.econValue,
+                            FogLaunchContact(contactTurn, enemyArmy, targetPlayer, marchMoves))
+                elif resume_data.get('bot_cur_gather_branch') == 'True' and bot.curPath is not None:
+                    bot.curPath = CommittedGatherBranch(tuple(move for move in bot.curPath.get_move_list() if move is not None))
         committedQuickKill = resume_data.get('bot_committed_quick_kill')
         bot.committed_quick_kill = (
             TextMapLoader.parse_path(bot._map, committedQuickKill) if committedQuickKill is not None else None)

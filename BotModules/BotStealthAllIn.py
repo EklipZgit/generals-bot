@@ -15,8 +15,10 @@ import Gather
 import SearchUtils
 from Algorithms import WatchmanRouteUtils
 from Behavior.OffenseAnalyzer import OffenseAnalysisMove, OffenseEvasionResult
+from BehaviorAlgorithms.WrpHuntOption import WrpHuntOption
 from BotModules.BotCombatOps import BotCombatOps
 from BotModules.BotDefense import BotDefense
+from BotModules.BotPathingUtils import BotPathingUtils
 from BotModules.BotRepetition import BotRepetition
 from BotModules.BotStateQueries import BotStateQueries
 from BotModules import BotWrpHuntRoute
@@ -29,6 +31,7 @@ from MapMatrix import MapMatrix
 from Models import Move
 from Path import Path
 from Sim.TextMapLoader import TextMapLoader
+from Strategy.FfaKillGatherMath import calculate_kill_value
 from BotModules.WrpWorkerProcess import (
     WrpRequest,
     WrpResult,
@@ -59,6 +62,7 @@ class StealthWrpJob:
     target_weights: list[float] = field(default_factory=list)
     """Per-target priority weights aligned with target_tile_indexes (emergence value of the
     candidate); empty means unweighted coverage-order routing."""
+    blocked_tile_indexes: frozenset[int] = frozenset()
 
 
 @dataclass(slots=True)
@@ -189,14 +193,13 @@ class BotStealthAllIn:
     # Tests/test_AllIn.py::AllInTests.test_should_commit_wrp_hunt_when_enemy_cannot_defend:
     # evaluate the shared fog-defense estimate only after a cloned-map WRP job completes.
     @staticmethod
-    def get_undefendable_hunt_move(
+    def get_undefendable_hunt_option(
         bot: EklipZBot,
         threat: ThreatObj | None,
         defense_critical_tiles: set[Tile],
-        king_kill_path: Path | None,
-        race_chance: float,
-    ) -> Move | None:
-        """Commit a WRP hunt only when its predicted reveal army beats fog defense."""
+        turn_budget: int,
+    ) -> WrpHuntOption | None:
+        """Certify an opportunistic WRP option without committing or taking a move."""
         BotStealthAllIn.poll_wrp_worker_results(bot)
         if not BotStealthAllIn.is_undefendable_hunt_active(bot):
             BotStealthAllIn.clear_pending_hunt_job(bot)
@@ -226,6 +229,7 @@ class BotStealthAllIn:
         turn = bot._map.turn
         if bot.stealth_hunt_last_evaluation_turn == turn:
             return None
+        blocked_tiles = frozenset(defense_critical_tiles | bot.blocking_tile_info.keys())
         enemy_player = bot.targetPlayer
         # Tests/test_GeneralHunting.py::GeneralPredictionTests.test_should_quick_kill_wrp_hunt_after_enemy_takes_city:
         # cheap O(1) fog-defense estimate so the hysteresis below can see a defense collapse
@@ -266,6 +270,29 @@ class BotStealthAllIn:
             bot.stealth_hunt_last_evaluation_turn = turn
             bot.stealth_hunt_last_evaluated_army = largest_army
             bot.stealth_hunt_last_evaluated_enemy_defense = current_enemy_defense
+            fog_defense = max(
+                1,
+                BotCombatOps.get_fog_defense_amount_available_for_tiles(
+                    bot,
+                    bot.alt_en_gen_positions[enemy_player],
+                    enemy_player,
+                    fog_defense_turns=0,
+                    fog_reach_turns=5))
+            minimum_army = fog_defense * 1.2 + 2
+            army_tile = BotStealthAllIn._get_hunt_army_tile(
+                bot, threat, minimum_army,
+                bot.stealth_hunt_excluded_start_tile_indexes | {tile.tile_index for tile in blocked_tiles})
+            # UnitTests/test_StealthAllInResume.py::StealthAllInResumeTests.test_reserved_hunt_launch_skips_search:
+            # defense reservation is a pre-search exclusion, not a post-selection veto.
+            if army_tile is None:
+                reserved_launch = max(
+                    (tile for tile in blocked_tiles
+                     if tile.player == bot.general.player and tile.army >= minimum_army
+                     and (not tile.isGeneral or threat is None)),
+                    key=lambda tile: (tile.army, -tile.tile_index), default=None)
+                if reserved_launch is not None:
+                    bot.viewInfo.add_info_line(f'WRP skip {reserved_launch}: defense reserve')
+                return None
             candidates = BotTargeting.get_target_player_possible_general_location_tiles_sorted(
                 bot,
                 elimNearbyRange=0,
@@ -275,31 +302,12 @@ class BotStealthAllIn:
             # two candidates are a real hunt when one route can cover both; only a lone candidate remains an unpriced dive.
             if len(candidates) < 2:
                 return None
-            fog_defense = max(
-                1,
-                BotCombatOps.get_fog_defense_amount_available_for_tiles(
-                    bot,
-                    bot.alt_en_gen_positions[enemy_player],
-                    enemy_player,
-                    fog_defense_turns=0,
-                    fog_reach_turns=5))
-            army_tile = BotStealthAllIn._get_hunt_army_tile(
-                bot,
-                threat,
-                fog_defense * 1.2 + 2,
-                bot.stealth_hunt_excluded_start_tile_indexes)
-            if not candidates or army_tile is None:
-                logbook.info(
-                    f"STEALTH_ALLIN_HUNT_EVAL turn={turn} "
-                    f"armyTile={army_tile} army={army_tile.army if army_tile else 0} "
-                    f"enemyDefense={fog_defense} routeLen=0 "
-                    f"minArmyAtReveal=None commit=False reason=no_candidate_or_army")
-                return None
 
             pre_gate_path = BotStealthAllIn._get_shortest_path_to_candidate(
                 bot,
                 army_tile,
-                candidates)
+                candidates,
+                blocked_tiles=blocked_tiles)
             if pre_gate_path is None or pre_gate_path.tail is None:
                 logbook.info(
                     f"STEALTH_ALLIN_HUNT_EVAL turn={turn} "
@@ -334,7 +342,8 @@ class BotStealthAllIn:
                 army_tile,
                 candidates,
                 army_tile.army,
-                bot.stealth_all_in_generation)
+                bot.stealth_all_in_generation,
+                blocked_tile_indexes=frozenset(tile.tile_index for tile in blocked_tiles))
             bot.stealth_hunt_job = job
             if not job.done:
                 return None
@@ -361,7 +370,15 @@ class BotStealthAllIn:
                 job,
                 wrp_path,
                 candidates,
-                threat)
+                threat,
+                blocked_tiles=blocked_tiles)
+        # UnitTests/test_StealthAllInResume.py::StealthAllInResumeTests.test_completed_hunt_rejects_new_defense_reservation:
+        # A worker can return a valid old route after defense reserved one of its remaining tiles.
+        if wrp_path is not None:
+            reserved_tile = next((tile for tile in wrp_path.tileList if tile in blocked_tiles), None)
+            if reserved_tile is not None:
+                bot.viewInfo.add_info_line(f'WRP skip {reserved_tile}: route now reserved')
+                wrp_path = None
         route_length = wrp_path.length if wrp_path is not None else 0
         # Tests/test_OffenseAnalyzer.py::OffenseAnalyzerTests.test_should_open_evasion_instead_of_diving_through_blocker:
         # A blocker need not reach the general to intercept this hunt's first hop.
@@ -402,9 +419,8 @@ class BotStealthAllIn:
         if wrp_path is not None and not route_safety.safe_at_every_reveal:
             # Tests/test_AllIn.py::AllInTests.test_should_not_switch_to_all_in_and_time_with_cycle_appropriately:
             # a front that can only safely probe a minority of the candidates, or one that
-            # ends with the stack spent (less army left than it burned on the prefix, or
-            # too weak to cover the reveal defense plus the predicted general garrison on
-            # top), is a mostly-failed search rather than a hunt - there it was a 23-army
+            # ends with the stack spent (less army left than it burned on the prefix),
+            # is a mostly-failed search rather than a hunt - there it was a 23-army
             # stack decaying to ~4 army by its deepest safe reveal, so even finding the
             # general wins nothing. Committing it displaces the correct non-all-in plan
             # for a search that can't answer the question anyway.
@@ -416,10 +432,6 @@ class BotStealthAllIn:
                 len(route_safety.candidate_results) > 0
                 and unsafe_reveal_count * 2
                 <= len(route_safety.candidate_results))
-            predicted_general_army = max(
-                1,
-                bot.opponent_tracker.get_current_cycle_stats_by_player(
-                    enemy_player).approximate_fog_army_available_total)
             safe_results = [
                 result
                 for result in route_safety.candidate_results
@@ -428,14 +440,14 @@ class BotStealthAllIn:
                 safe_results,
                 key=lambda result: result.reveal_turns,
                 default=None)
-            # the front must end holding a strike force, not a spent stack: more
-            # army than it burned walking the prefix AND enough to cover the local
-            # reveal defense plus the predicted general garrison.
+            # the front must end holding a strike force, not a spent stack. The
+            # reveal-turn defense projection already includes the defender's
+            # production/gathering, so adding a second general-garrison term here
+            # double-counts it and rejects fronts like CharlesIII's open-general
+            # hunt that are safe at every candidate they actually reach.
             front_can_still_kill = (
                 deepest_safe_result is not None
-                and deepest_safe_result.remaining_army * 2 > army_tile.army
-                and deepest_safe_result.remaining_army
-                > deepest_safe_result.required_army + predicted_general_army)
+                and deepest_safe_result.remaining_army * 2 > army_tile.army)
             if (first_unsafe_reveal > 1
                     and front_covers_majority
                     and front_can_still_kill):
@@ -448,30 +460,21 @@ class BotStealthAllIn:
                     f"fullLen={full_route_length} "
                     f"firstUnsafeReveal={first_unsafe_reveal} "
                     f"candidateResults={BotStealthAllIn._format_candidate_safety_results(route_safety)}")
-        commit = (
+        tightest_reveal = min(
+            (result for result in route_safety.candidate_results if result.reveal_turns <= route_length),
+            key=lambda result: result.remaining_army - result.required_army,
+            default=None)
+        eligible = (
             wrp_path is not None
             and wrp_path.length > 0
             and wrp_path.start is not None
             and wrp_path.start.tile.tile_index == army_tile.tile_index
             and army_tile.player == bot.general.player
             and army_tile.army > 1
+            and tightest_reveal is not None
             and (route_safety.safe_at_every_reveal
-                 or is_truncated_front))
-        # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_intercept_visible_general_threat_before_stealth_hunt:
-        # A moving stack's kill deadline is real; a parked garrison's is still
-        # hypothetical. Give defense the turn if the hunt cannot reveal in time.
-        if (commit
-                and threat is not None
-                and threat.threatType == ThreatType.Kill
-                and threat.path.tail.tile == bot.general
-                and threat.path.start.tile.visible
-                and threat.path.start.tile.lastMovedTurn > turn - 2
-                and not any(
-                    result.reveal_turns <= route_length and result.reveal_turns < threat.turns
-                    for result in route_safety.candidate_results)):
-            bot.viewInfo.add_info_line(
-                f'WRP hunt too slow vs {threat.path.start.tile} ({threat.turns}t to defend)')
-            commit = False
+                 or is_truncated_front)
+            and BotPathingUtils.is_move_safe_valid(bot, wrp_path.get_first_move()))
         logbook.info(
             f"STEALTH_ALLIN_HUNT_EVAL turn={turn} "
             f"armyTile={army_tile.x},{army_tile.y} army={army_tile.army} "
@@ -479,12 +482,12 @@ class BotStealthAllIn:
             f"routeLen={route_length} "
             f"minArmyAtReveal={route_safety.min_army_at_reveal} "
             f"candidateResults={BotStealthAllIn._format_candidate_safety_results(route_safety)} "
-            f"commit={commit}")
+            f"eligible={eligible}")
         # Tests/test_GeneralHunting.py::GeneralPredictionTests.test_should_quick_kill_wrp_hunt_after_enemy_takes_city:
         # a rejected eval must remember the board's real largest stack, not whatever is
         # parked on the (possibly vacated) route start tile - otherwise a moved-out stack
         # records army=1 and the 1.2x hysteresis never gates anything again.
-        if commit:
+        if eligible:
             bot.stealth_hunt_last_evaluated_army = army_tile.army
         else:
             largest_friendly_army = 0
@@ -496,9 +499,32 @@ class BotStealthAllIn:
         bot.stealth_hunt_last_evaluated_enemy_defense = current_enemy_defense
         bot.stealth_hunt_job = None
         bot.stealth_hunt_target_player = -1
-        if not commit or wrp_path is None:
+        if not eligible or wrp_path is None or tightest_reveal is None:
+            if tightest_reveal is not None and tightest_reveal.remaining_army < tightest_reveal.required_army:
+                bot.viewInfo.add_info_line(
+                    f'WRP skip {army_tile}: {tightest_reveal.remaining_army}a < {tightest_reveal.required_army:.1f}a')
             return None
+        enemy = bot._map.players[enemy_player]
+        queue_sources = list(
+            bot.opponent_tracker.get_player_gather_queue(enemy_player).as_tile_list(
+                includeOnesAndZeros=True))
+        kill_econ_value = float(calculate_kill_value(
+            enemy.tileCount,
+            enemy.cityCount,
+            queue_sources).total)
+        first_reveal_turns = min(result.reveal_turns for result in route_safety.candidate_results)
+        return WrpHuntOption(wrp_path, turn_budget, job.generation, is_truncated_front,
+                             tightest_reveal.remaining_army, tightest_reveal.required_army,
+                             tightest_reveal.enemy_defense, kill_econ_value, first_reveal_turns)
 
+    @staticmethod
+    def commit_hunt_option(bot: EklipZBot, option: WrpHuntOption) -> Move:
+        """Commit a knapsack-selected certified hunt and consume its first route step."""
+        turn = bot._map.turn
+        wrp_path = option.route.clone()
+        move = wrp_path.get_first_move()
+        assert move is not None
+        army_tile = move.source
         flank_path = Path()
         flank_path.add_next(army_tile)
         bot.stealth_all_in = StealthAllInState(
@@ -506,33 +532,31 @@ class BotStealthAllIn:
             entry_tile=army_tile,
             flank_path=flank_path,
             launch_turn=turn,
-            wrp_job=job,
+            wrp_job=None,
             committed_route=wrp_path,
             committed_turn=turn,
             last_route_move=None,
             used_normal_gather_fallback_turns=0,
-            generation=job.generation,
+            generation=option.generation,
             is_undefendable_hunt=True,
-            is_truncated_front=is_truncated_front)
-        bot.stealth_all_in.committed_route_army_snapshot = (
+            is_truncated_front=option.truncated_front)
+        state = bot.stealth_all_in
+        state.committed_route_army_snapshot = (
             BotStealthAllIn._snapshot_route_enemy_army(bot, wrp_path))
         bot.stealth_hunt_render_path = None
         bot.curPath = None
         bot.curPathPrio = -1
-        # Committing a ~routeLen-turn all-in is a fundamental decision (see the viewInfo
-        # rule in AGENTS.md): the sidebar must show the verdict AND the why - the
-        # projected reveal army beats every candidate's fog defense - not just logbook.
+        bot.viewInfo.add_info_line(f'WRP KNAPSACK {move}: {option.econValue:.1f}e/{option.length}t')
         bot.viewInfo.add_info_line(
+            f'WRP first reveal {option.first_reveal_turns}t; {option.econValue / option.length:.2f}e/t')
+        bot.viewInfo.add_info_line(
+            f'WRP {wrp_path.length}t: {option.reveal_army}a need {option.reveal_required:.1f}a, def {option.reveal_defense}a')
+        logbook.info(
             f"STEALTH_ALLIN_COMMIT turn={turn} routeLen={wrp_path.length} "
             f"headArmy={army_tile.army} hunt=True "
-            f"enemyDefense={route_safety.max_enemy_defense} "
-            f"minArmyAtReveal={route_safety.min_army_at_reveal}")
-        return BotStealthAllIn.get_committed_route_move(
-            bot,
-            threat,
-            defense_critical_tiles,
-            king_kill_path,
-            race_chance)
+            f"enemyDefense={option.reveal_defense} "
+            f"revealArmy={option.reveal_army}")
+        return BotStealthAllIn._consume_committed_route_move(bot, state, wrp_path, move)
 
     # Tests/test_AllIn.py::AllInTests.test_should_stealth_flank_all_in_when_enemy_general_unknown:
     # verify the enemy-vision matrix includes the target's diagonal visibility.
@@ -753,6 +777,7 @@ class BotStealthAllIn:
         to_discover: list[Tile],
         initial_army: int,
         generation: int,
+        blocked_tile_indexes: frozenset[int] = frozenset(),
     ) -> StealthWrpJob:
         """Run simulator WRP inline or submit a pickled live-map snapshot to a process."""
         target_tile_indexes = [tile.tile_index for tile in to_discover]
@@ -779,7 +804,8 @@ class BotStealthAllIn:
                     initial_army,
                     generation,
                     1.0,
-                    target_weights)
+                    target_weights,
+                    blocked_tile_indexes=blocked_tile_indexes)
 
         pickle_start = time.perf_counter()
         map_payload = pickle.dumps(bot._map, protocol=pickle.HIGHEST_PROTOCOL)
@@ -798,7 +824,8 @@ class BotStealthAllIn:
             background_process=True,
             pickle_duration_sec=pickle_duration,
             payload_bytes=len(map_payload),
-            target_weights=target_weights)
+            target_weights=target_weights,
+            blocked_tile_indexes=blocked_tile_indexes)
         request = WrpRequest(
             generation=generation,
             map_payload=map_payload,
@@ -806,7 +833,8 @@ class BotStealthAllIn:
             target_tile_indexes=target_tile_indexes,
             initial_army=initial_army,
             time_limit=3.0,
-            target_weights=target_weights)
+            target_weights=target_weights,
+            blocked_tile_indexes=blocked_tile_indexes)
         bot.wrp_worker_process.submit(request)
         logbook.info(
             f"STEALTH_ALLIN_WRP_START turn={bot._map.turn} "
@@ -876,6 +904,7 @@ class BotStealthAllIn:
         generation: int,
         time_limit: float,
         target_weights: list[float],
+        blocked_tile_indexes: frozenset[int] = frozenset(),
     ) -> StealthWrpJob:
         """Run a WRP job synchronously on a caller-created private map clone."""
         job = StealthWrpJob(
@@ -888,7 +917,8 @@ class BotStealthAllIn:
             time_limit=time_limit,
             submit_turn=bot._map.turn,
             background_process=False,
-            target_weights=target_weights)
+            target_weights=target_weights,
+            blocked_tile_indexes=blocked_tile_indexes)
         logbook.info(
             f"STEALTH_ALLIN_WRP_START turn={bot._map.turn} "
             f"generation={generation} start={start_tile_index} "
@@ -1042,6 +1072,9 @@ class BotStealthAllIn:
                 f"entry={state.entry_tile.x},{state.entry_tile.y} "
                 f"flankLen={state.flank_path.length} visionTiles={vision_tile_count} "
                 f"candidates={len(candidates)} launchTurn={state.launch_turn}")
+            bot.viewInfo.add_info_line(
+                f'STEALTH launch {state.launch_tile.x},{state.launch_tile.y} '
+                f'flankLen={state.flank_path.length}')
 
         if state is None:
             raise AssertionError("Stealth plan creation must produce state")
@@ -1114,6 +1147,9 @@ class BotStealthAllIn:
             f"STEALTH_ALLIN_GATHER turn={bot._map.turn} "
             f"stealthArmy={stealth_army} normalArmy={normal_army} "
             f"usedFallback={used_normal_fallback} move={gather_move}")
+        fallback_text = ' fallback' if used_normal_fallback else ''
+        bot.viewInfo.add_info_line(
+            f'STEALTH gather to launch {state.launch_tile.x},{state.launch_tile.y}{fallback_text}')
 
         # Tests/test_AllIn.py::AllInTests.test_should_stop_allinning_and_city_after_failed_attack__long
         # and test_should_stealth_flank_all_in_when_enemy_general_unknown:
@@ -1297,7 +1333,7 @@ class BotStealthAllIn:
             BotStealthAllIn._abort_committed_route(bot, "broken_head")
             return None
 
-        # Safe-front commit (losing all-in only; hunts stay strict in get_undefendable_hunt_move):
+        # Safe-front commit (losing all-in only; hunts stay strict in get_undefendable_hunt_option):
         # evaluate the whole combined route over all WRP candidates. If a later reveal is unsafe,
         # commit only the prefix that ends one step before the first unsafe reveal, then re-check
         # from the frontier when the segment completes (frontier rebase in get_committed_route_move).
@@ -1680,6 +1716,19 @@ class BotStealthAllIn:
                 BotStealthAllIn._abort_committed_route(bot, "army_wall")
                 return None
 
+        consumed_move = BotStealthAllIn._consume_committed_route_move(bot, state, route, next_move)
+        if state.is_offensive_evasion and low_analysis_active and analysis is not None:
+            return OffenseAnalysisMove(consumed_move, analysis.overlay)
+        return consumed_move
+
+    @staticmethod
+    def _consume_committed_route_move(
+        bot: EklipZBot,
+        state: StealthAllInState,
+        route: Path,
+        next_move: Move,
+    ) -> Move:
+        """Consume one already-selected committed route step without re-running defense."""
         state.last_route_move = next_move
         route.remove_start()
         bot.curPath = None
@@ -1687,8 +1736,6 @@ class BotStealthAllIn:
         bot.viewInfo.add_info_line(
             f"STEALTH_ALLIN_ROUTE_MOVE turn={bot._map.turn} "
             f"move={next_move} remaining={route.length} replay=False")
-        if state.is_offensive_evasion and low_analysis_active and analysis is not None:
-            return OffenseAnalysisMove(next_move, analysis.overlay)
         return next_move
 
     @staticmethod
@@ -1793,6 +1840,7 @@ class BotStealthAllIn:
         start_tile: Tile,
         candidates: list[Tile],
         skip_undiscovered_cities: bool = True,
+        blocked_tiles: frozenset[Tile] = frozenset(),
     ) -> Path | None:
         """Return a shortest map path from a launch tile to the first candidate."""
         candidate_indexes = {tile.tile_index for tile in candidates}
@@ -1809,6 +1857,10 @@ class BotStealthAllIn:
                 if tile.isCity
                 and not tile.discovered
                 and tile.tile_index not in candidate_indexes}
+        if blocked_tiles:
+            if skip_tiles is None:
+                skip_tiles = set()
+            skip_tiles.update(blocked_tiles)
         return SearchUtils.breadth_first_dynamic(
             bot._map,
             [start_tile],
@@ -1892,6 +1944,7 @@ class BotStealthAllIn:
         target_tile_indexes: set[int],
         candidate_indexes: set[int],
         max_depth: int,
+        blocked_tile_indexes: frozenset[int] = frozenset(),
     ) -> dict[int, list[Tile]]:
         """Return {target_tile_index: tile path from start_tile} for route tiles within max_depth."""
         skip_undiscovered_cities = (
@@ -1911,6 +1964,8 @@ class BotStealthAllIn:
                 if adjacent_index in parents:
                     continue
                 if adjacent.isObstacle:
+                    continue
+                if adjacent_index in blocked_tile_indexes:
                     continue
                 if adjacent.isCity and adjacent.isNeutral:
                     continue
@@ -1943,8 +1998,10 @@ class BotStealthAllIn:
         wrp_path: Path,
         candidates: list[Tile],
         threat: ThreatObj | None,
+        blocked_tiles: frozenset[Tile] = frozenset(),
     ) -> tuple[Tile, Path]:
         """Return the hunt stack's current tile and the route re-rooted onto it when moved."""
+        blocked_tile_indexes = frozenset(tile.tile_index for tile in blocked_tiles)
         orig_start_tile = bot._map.tiles_by_index[job.start_tile_index]
         if (orig_start_tile.player == bot.general.player
                 and orig_start_tile.army >= max(2, job.initial_army // 2)):
@@ -1965,6 +2022,7 @@ class BotStealthAllIn:
             if (tile.player == bot.general.player
                     and tile.army >= min_stack_army
                     and tile.tile_index not in bot.stealth_hunt_excluded_start_tile_indexes
+                    and tile.tile_index not in blocked_tile_indexes
                     and (not tile.isGeneral
                          or (orig_start_tile.isGeneral and threat is None))):
                 key = (tile.army, -step_idx)
@@ -1985,6 +2043,7 @@ class BotStealthAllIn:
             if (tile.player != bot.general.player
                     or tile.army < min_stack_army
                     or tile.tile_index in bot.stealth_hunt_excluded_start_tile_indexes
+                    or tile.tile_index in blocked_tile_indexes
                     or (tile.isGeneral
                         and not (orig_start_tile.isGeneral and threat is None))):
                 continue
@@ -2019,7 +2078,8 @@ class BotStealthAllIn:
                 moved_tile,
                 set(join_index_by_tile.keys()),
                 {candidate.tile_index for candidate in candidates},
-                max_drift + 2)
+                max_drift + 2,
+                blocked_tile_indexes=blocked_tile_indexes)
             best_join_idx = -1
             best_bridge: list[Tile] | None = None
             best_cost: int | None = None
@@ -2186,7 +2246,7 @@ class BotStealthAllIn:
         small buffer - we are betting on the opponent misplaying an unexpected all-in, not
         that they defend perfectly with their entire fog army.
         """
-        fog_defense = max(
+        current_fog_defense = max(
             1,
             BotCombatOps.get_fog_defense_amount_available_for_tiles(
                 bot,
@@ -2212,8 +2272,7 @@ class BotStealthAllIn:
         # our own territory and still priced ~14 into the hunt defense (29), rejecting a
         # clear kill as 32 < 36.8. Two signals mark committed attackers: a visible enemy
         # stack standing inside our territory partition, and the intercept threat dict
-        # (last-turn-fresh - it refreshes during INTERCEPTIONS which runs after this eval
-        # within a turn). Excluding them keeps the strict margin but prices only real
+        # (last-turn-fresh intercept evidence). Excluding them keeps the strict margin but prices only real
         # defenders.
         if bot.threats_we_care_about_by_tile is not None:
             for threatTile in bot.threats_we_care_about_by_tile:
@@ -2229,11 +2288,11 @@ class BotStealthAllIn:
             and tile.tile_index not in committed_to_attack_indexes]
         candidate_indexes = {tile.tile_index for tile in candidates}
         if route.start is None or not candidate_indexes:
-            return StealthRouteSafetyEstimate(None, fog_defense, False, [])
+            return StealthRouteSafetyEstimate(None, current_fog_defense, False, [])
 
         remaining_army = initial_army
         min_army_at_reveal: int | None = None
-        max_enemy_defense = fog_defense
+        max_enemy_defense = current_fog_defense
         safe_at_every_reveal = True
         candidate_results: list[StealthCandidateSafety] = []
         revealed_candidates: set[int] = set()
@@ -2250,7 +2309,19 @@ class BotStealthAllIn:
                     continue
                 revealed_candidates.add(candidate.tile_index)
                 reveal_turns = distance_offset + step_index
-                enemy_defense = fog_defense + sum(
+                # Tests/test_AllIn.py::AllInTests.test_should_not_commit_wrp_hunt_while_enemy_invasion_active:
+                # defense must be projected to the reveal turn, not priced at commit time -
+                # a 13-turn hunt against a currently empty defense gives the enemy 13 turns
+                # of general/city production and gathering before the attack arrives.
+                projected_fog_defense = max(
+                    1,
+                    BotCombatOps.get_fog_defense_amount_available_for_tiles(
+                        bot,
+                        bot.alt_en_gen_positions[enemy_player],
+                        enemy_player,
+                        fog_defense_turns=reveal_turns,
+                        fog_reach_turns=5))
+                enemy_defense = projected_fog_defense + sum(
                     enemy_tile.army - 1
                     for enemy_tile in visible_enemy_tiles
                     if bot._map.get_distance_between(
@@ -2353,7 +2424,8 @@ class BotStealthAllIn:
             target_weights=(
                 dict(zip(job.target_tile_indexes, job.target_weights))
                 if job.target_weights
-                else None))
+                else None),
+            blocked_tile_indexes=job.blocked_tile_indexes)
         job.result_tile_indexes = (
             [tile.tile_index for tile in wrp_path.tileList]
             if wrp_path is not None

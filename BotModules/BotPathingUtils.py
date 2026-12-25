@@ -6,7 +6,7 @@ import typing
 import BotModules as BM
 import SearchUtils
 from Behavior.ArmyInterceptor import InterceptionOptionInfo
-from BehaviorAlgorithms.LaunchPlanOption import CommittedFogLaunch
+from BehaviorAlgorithms.LaunchPlanOption import CommittedFogLaunch, CommittedGatherBranch
 from BotModules.BotStateQueries import BotStateQueries
 from BotModules.BotRepetition import BotRepetition
 from DangerAnalyzer import ThreatObj
@@ -76,6 +76,21 @@ class BotPathingUtils:
             return (False, None)
 
         if bot.curPath is None:
+            return (False, None)
+
+        if isinstance(bot.curPath, CommittedGatherBranch):
+            branch = bot.curPath
+            move = branch.get_first_move()
+            if (move is not None and branch.length <= bot._map.remainingCycleTurns
+                    and branch.tileSet.isdisjoint(defenseCriticalTileSet)
+                    and all(tile.player == bot.general.player for tile in branch.tileSet)
+                    and BotPathingUtils.is_move_safe_valid(bot, move, allowNonKill=False)):
+                move = Move(move.source, move.dest, move.move_half)
+                bot.last_leaf_moves.append(move)
+                return (True, move)
+            bot.viewInfo.add_info_line('FOG branch replan: route blocked')
+            bot.curPath = None
+            bot.curPathPrio = -1
             return (False, None)
 
         if isinstance(bot.curPath, CommittedFogLaunch):

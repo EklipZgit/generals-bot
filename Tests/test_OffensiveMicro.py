@@ -1,4 +1,5 @@
 import SearchUtils
+from BotModules.BotCombatOps import BotCombatOps
 from Sim.GameSimulator import GameSimulatorHost
 from TestBase import TestBase
 
@@ -13,11 +14,11 @@ class OffensiveMicroTests(TestBase):
 
     def test_should_not_prefer_intercept_when_can_just_tile_trade_while_ahead(self):
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
-        for enPath, proof in [
-            ('12,5->11,5->11,6  19,5->19,6  11,6->12,6->12,7->11,7', '11,7->12,7->12,8z  12,7->12,6  12,8->16,8'),
-            ('12,5->11,5->11,6->11,7->12,7->12,8', '11,7->12,7->12,8z  12,7->12,6->13,6->14,6'),
-            ('12,5->8,5->8,10', '11,7->12,7->12,8z  12,7->12,6->13,6->14,6'),
-            ('12,5->11,5->11,7->12,7->12,8->14,8', '11,7->12,7->12,8z  12,7->12,6->13,6->14,6'),
+        for enPath, proof, minimum_tile_lead in [
+            ('12,5->11,5->11,6  19,5->19,6  11,6->12,6->12,7->11,7', '11,7->12,7->12,8z  12,7->12,6  12,8->16,8', 4),
+            ('12,5->11,5->11,6->11,7->12,7->12,8', '11,7->12,7->12,8z  12,7->12,6->13,6->14,6', 3),
+            ('12,5->8,5->8,10', '11,7->12,7->12,8z  12,7->12,6->13,6->14,6', 3),
+            ('12,5->11,5->11,7->12,7->12,8->14,8', '11,7->12,7->12,8z  12,7->12,6->13,6->14,6', 3),
         ]:
             with self.subTest(enPath=enPath):
                 mapFile = 'GameContinuationEntries/should_not_prefer_intercept_when_can_just_tile_trade_while_ahead___TooE-srNn---1--145.txtmap'
@@ -28,15 +29,42 @@ class OffensiveMicroTests(TestBase):
                 self.enable_search_time_limits_and_disable_debug_asserts()
                 simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
                 simHost.queue_player_moves_str(enemyGeneral.player, enPath)
-                simHost.queue_player_moves_str(general.player, proof)
+                # simHost.queue_player_moves_str(general.player, proof)
                 bot = self.get_debug_render_bot(simHost, general.player)
                 playerMap = simHost.get_player_map(general.player)
+                simHost.set_move_assertions([
+                    ((11, 7), (12, 7)),
+                    (12, 8),
+                    (13, 8),
+                    (14, 8),
+                    ((14, 8), [(14, 7), (15, 8)]),
+                ])
 
+                def assert_opening_matchup() -> None:
+                    if simHost.sim.turn != 145:
+                        return
+                    source = playerMap.At(11, 7)
+                    analysis = bot.offense_micro_results.get(source)
+                    self.assertIsNotNone(analysis, 'opening stack must be screened before expansion')
+                    self.assertIn(playerMap.At(12, 5), analysis.overlay.enemy_sources)
+                    self.assertTrue(any(option.path.get_first_move().dest == playerMap.At(12, 7)
+                                        for option in analysis.options))
+
+                simHost.run_between_turns(assert_opening_matchup)
                 self.begin_capturing_logging()
                 winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=5)
                 self.assertIsNone(winner)
 
-                self.assertTileDifferentialGreaterThan(3, simHost)
+                self.assertNoFriendliesKilled(map, general)
+                self.assertOwned(general.player, map.At(14, 8))
+                exit_tile = max(
+                    (map.At(14, 7), map.At(15, 8)),
+                    key=lambda tile: tile.army if tile.player == general.player else -1,
+                )
+                self.assertOwned(general.player, exit_tile)
+                self.assertGreater(exit_tile.army, 12, 'the raiding stack must survive the chase')
+                # The opponent may spend its moves recapturing behind the raid.
+                self.assertTileDifferentialGreaterThan(minimum_tile_lead - 1, simHost)
 
     def test_should_split_to_guarantee_territory_capture_to_end_of_round(self):
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
@@ -110,8 +138,6 @@ class OffensiveMicroTests(TestBase):
         simHost.queue_player_moves_str(enemyGeneral.player, 'None')
         bot = self.get_debug_render_bot(simHost, general.player)
         playerMap = simHost.get_player_map(general.player)
-        army = bot.armyTracker.armies[playerMap.GetTile(16, 5)]
-        army.expectedPaths.append(SearchUtils.a_star_find([army.tile], general))
 
         self.begin_capturing_logging()
         winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=5)
@@ -165,7 +191,7 @@ class OffensiveMicroTests(TestBase):
                 simHost.queue_player_moves_str(enemyGeneral.player, 'None')
                 bot = self.get_debug_render_bot(simHost, general.player)
                 playerMap = simHost.get_player_map(general.player)
-                killMove, kingKillPath, chance = bot.check_for_king_kills_and_races(bot.threat)
+                killMove, kingKillPath, chance = BotCombatOps.check_for_king_kills_and_races(bot, bot.threat)
 
                 winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=1)
                 self.assertNoFriendliesKilled(map, general)

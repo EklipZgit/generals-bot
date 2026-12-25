@@ -78,6 +78,96 @@ class _TradeSideProjection:
 
 class BotCombatOps:
 
+    # Tests/test_OffenseAnalyzer.py::OffenseAnalyzerTests.test_should_avoid_contested_tiles_on_low_chance_quick_kill:
+    # low-chance quick kills use the same evasion fill as high-confidence screens, but keep
+    # only exact candidate-ending paths that can pay the estimated kill defense.
+    @staticmethod
+    def analyze_low_chance_quick_kill(
+            bot: EklipZBot,
+            source: Tile,
+            target_player: int,
+            targets: tuple[Tile, ...],
+            attack_negatives: set[Tile],
+            max_depth: int,
+            min_kill_army: int,
+            additional_increment: float,
+    ) -> OffenseEvasionResult | None:
+        """Compare a low-chance attacker with recently observed blocking armies."""
+        if not targets or source.isGeneral or source.army <= 1 or max_depth <= 0:
+            return None
+        cached = bot.offense_micro_results.get(source)
+        if (cached is not None and cached.safe_kill_paths is not None
+                and cached.overlay.target_player == target_player):
+            return cached
+        min_blocker = max(8, (source.army - 1) // 3)
+        blockers = tuple(sorted((
+            army for army in bot.armyTracker.armies.values()
+            if not army.scrapped and army.player >= 0 and army.value >= min_blocker
+            and bot._map.is_player_on_team_with(army.player, target_player)
+            and (army.tile.visible or (army.last_seen_turn > 0
+                 and 0 < bot._map.turn - army.last_seen_turn <= 5))
+            and abs(army.tile.x - source.x) + abs(army.tile.y - source.y) <= max_depth + 1
+        ), key=lambda army: army.tile.tile_index))
+        if not blockers:
+            return None
+
+        def move_blocked(src: Tile, dst: Tile) -> bool:
+            """Respect per-source movement constraints before valuing a route."""
+            blocked = bot.blocking_tile_info.get(src)
+            return blocked is not None and dst in blocked.blocked_destinations
+
+        with bot.perf_timer.begin_move_event('Offensive evasion'):
+            analyzer = OffenseAnalyzer(bot._map, bot.board_analysis, bot.armyTracker, bot.opponent_tracker, bot.perf_timer)
+            result = analyzer.analyze_evasion(
+                (source,), blockers, target_player, targets, False,
+                bot.board_analysis.inter_general_distance, max_depth,
+                move_blocked=move_blocked, skip_tiles=attack_negatives | get_reserved_tiles(bot),
+            )
+        safe_kill_paths: dict[Tile, Path] = {}
+        target_set = set(targets)
+        for option in result.options:
+            path = option.path
+            target = path.tail.tile
+            if target not in target_set or path.value <= min_kill_army + additional_increment * path.length:
+                continue
+            previous = safe_kill_paths.get(target)
+            if previous is None or (path.length, -path.value) < (previous.length, -previous.value):
+                safe_kill_paths[target] = path
+        result.safe_kill_paths = safe_kill_paths
+        bot.offense_micro_results[source] = result
+        bot.viewInfo.offense_analysis = result.overlay
+        return result
+
+    @staticmethod
+    def best_safe_quick_kill(paths: dict[Tile, Path]) -> Path | None:
+        """Prefer the closest affordable candidate, breaking ties deterministically."""
+        return min(paths.values(), key=lambda path: (path.length, -path.value, path.tail.tile.tile_index), default=None)
+
+    @staticmethod
+    def _get_safe_quick_kill_race_chance(
+            bot: EklipZBot,
+            target_player: int,
+            targets: tuple[Tile, ...],
+            safe_paths: dict[Tile, Path],
+            turns_to_death: int | None,
+    ) -> float:
+        """Score only sized direct paths on safe space as reachable kill probability.
+
+        Contested fog positions and mere vision of a candidate contribute nothing: a
+        candidate counts only when its exact target tile has an affordable safe path that
+        arrives before the projected death deadline.
+        """
+        if not targets or not safe_paths:
+            return 0.0
+        total = reached = 0.0
+        for candidate in targets:
+            weight = 1 + bot.armyTracker.get_tile_emergence_for_player(candidate, target_player)
+            total += weight
+            path = safe_paths.get(candidate)
+            if path is not None and (turns_to_death is None or path.length + path.requiredDelay < turns_to_death):
+                reached += weight
+        return reached / total if total > 0.0 else 0.0
+
     @staticmethod
     def _screen_quick_kill_for_evasion(
             bot: EklipZBot,
@@ -842,6 +932,24 @@ class BotCombatOps:
                                     bot.viewInfo.add_info_line(f'skipped QK wrpPath (addl {additionalKillDist}) was {wrpPath}')
 
                         killRaceChance = BotCombatOps.get_kill_race_chance(bot, quickKill, enGenProbabilityCutoff=cutoffEmergence + 0.1, turnsToDeath=turnsToDeath, cutoffKillArmy=cutoffKillArmy, againstPlayer=enPlayer, threat=threat)
+                        # Tests/test_OffenseAnalyzer.py::OffenseAnalyzerTests.test_should_quick_kill_through_a_survivable_blocker:
+                        # A reveal tour must not replace an affordable direct capture that
+                        # covers the same candidates and gets to the general no later.
+                        preferDirectCapture = False
+                        if (not threatIsGeneralKill and quickKill is not ogQuickKill
+                                and ogQuickKill.value > effectiveKillCutoff
+                                and ogQuickKill.length + ogQuickKill.requiredDelay
+                                <= quickKill.length + quickKill.requiredDelay + additionalKillDist):
+                            directChance = BotCombatOps.get_kill_race_chance(
+                                bot, ogQuickKill.clone(), enGenProbabilityCutoff=cutoffEmergence + 0.1,
+                                turnsToDeath=turnsToDeath, cutoffKillArmy=cutoffKillArmy,
+                                againstPlayer=enPlayer, threat=threat,
+                            )
+                            if directChance == 1.0:
+                                quickKill = ogQuickKill
+                                killRaceChance = directChance
+                                additionalKillDist = ogAdditionalKillDist
+                                preferDirectCapture = True
                         # Tests/test_OffenseAnalyzer.py::test_should_abuse_loop_against_wait_dive_and_defend
                         # The reveal sweep trades turns for army. In a race it
                         # must not discard a faster concrete kill route before
@@ -883,6 +991,8 @@ class BotCombatOps:
                             bot.viewInfo.color_path(PathColorer(quickKill, 255, 240, 79, 244, 5, 200))
                             move = Move(quickKill.start.tile, quickKill.start.next.tile)
                             if BotPathingUtils.is_move_safe_valid(bot, move):
+                                if preferDirectCapture and quickKill is ogQuickKill:
+                                    bot.viewInfo.add_info_line(f'QK direct {move.dest}: full coverage')
                                 bot.curPath = None
                                 if quickKill.start.next.tile.isCity:
                                     bot.curPath = quickKill
@@ -909,8 +1019,22 @@ class BotCombatOps:
                                 return move, quickKill, killRaceChance
                         elif killRaceChance > kingKillChance:
                             bot.info(f"QK (low chance) {quickKill.value} {quickKill.length}t kill race chance {killRaceChance:.3f} < {killRaceCutoff:.2f} but > kkc {kingKillChance:.2f} (with cutoffKillArmy {cutoffKillArmy} in {maxEnDefTurns}t +{additionalKillDist} (death {turnsToDeath}t) :^(")
-                            kingKillPath = quickKill
-                            kingKillChance = killRaceChance
+                            # Tests/test_OffenseAnalyzer.py::OffenseAnalyzerTests.test_should_avoid_contested_tiles_on_low_chance_quick_kill:
+                            # A raw-positive but low-assurance QK may not pay a contested shortcut;
+                            # replace it only with an exact candidate path certified inside the safe fill.
+                            low_chance_analysis = BotCombatOps.analyze_low_chance_quick_kill(
+                                bot, ogQuickKill.start.tile, enPlayer, tuple(altEnGenPositions), set(attackNegTiles),
+                                max(qkDist, ogQuickKill.length), max(1, targetArmy, effectiveKillCutoff), addlIncrement,
+                            )
+                            if low_chance_analysis is not None and low_chance_analysis.safe_kill_paths is not None:
+                                safe_paths = low_chance_analysis.safe_kill_paths
+                                quickKill = BotCombatOps.best_safe_quick_kill(safe_paths)
+                                killRaceChance = min(killRaceChance, BotCombatOps._get_safe_quick_kill_race_chance(
+                                    bot, enPlayer, tuple(altEnGenPositions), safe_paths, turnsToDeath,
+                                ))
+                            if quickKill is not None and killRaceChance > kingKillChance:
+                                kingKillPath = quickKill
+                                kingKillChance = killRaceChance
                         else:
                             bot.info(f"NO QK {quickKill.value} {quickKill.length}t kill race chance {killRaceChance:.3f} vs cutoff {killRaceCutoff:.2f} with cutoffKillArmy {cutoffKillArmy} in {maxEnDefTurns}t +{additionalKillDist} :(")
                             # Tests/test_GeneralTradeStrategy.py: an
@@ -3354,7 +3478,7 @@ class BotCombatOps:
         probe = BotProbeHunt.find_probe(bot, defenseCriticalTileSet)
         if probe is None:
             return None
-        skip = BotProbeHunt.get_cached_hunt_skips(bot, defenseCriticalTileSet)
+        skip = BotProbeHunt.get_cached_hunt_skips(bot, defenseCriticalTileSet, probe=probe)
         return BM.BotFfaEndgame.get_cached_hunt_move(bot, bot.targetPlayer, skip, source=probe)
 
 BM.BotCombatOps = BotCombatOps

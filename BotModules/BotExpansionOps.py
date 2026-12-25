@@ -65,7 +65,6 @@ if typing.TYPE_CHECKING:
 # Round budget / fog-recency window for offensive-micro discovery: a large friendly
 # stack in enemy territory next to a recently-seen enemy stack that could contest it.
 OFFENSIVE_MICRO_TURNS: int = 6
-OFFENSIVE_MICRO_FOG_AGE: int = 5
 # Recapture lines are ordinary enemy captures plus a bounded low-contest-risk premium;
 # see ECONOMY_README.md "Recapture lines are cleanup, not a large-army magnet".
 RECAPTURE_LINE_CERTAINTY_BONUS_PER_TILE: float = 0.5
@@ -1715,50 +1714,46 @@ class BotExpansionOps:
         (including zero-option QK screens, which own their source for the whole turn)
         are skipped.
         """
-        if not bot.largePlayerTiles:
+        sources = BotStateQueries.forward_tactical_sources(bot)
+        if not sources:
             return
         cache = bot.offense_micro_results
         unattackable = BotStateQueries.get_ffa_unattackable_players(bot) or set()
         blocked = expansion_negatives | get_reserved_tiles(bot)
         if unattackable:
             blocked.update(tile for tile in bot._map.pathable_tiles if tile.player in unattackable)
-        tracked = [army for army in bot.armyTracker.armies.values()
-                   if not army.scrapped and army.player >= 0 and army.player not in unattackable
-                   and not bot._map.players[army.player].dead
-                   and (army.tile.visible or (army.last_seen_turn > 0
-                        and 0 < bot._map.turn - army.last_seen_turn <= OFFENSIVE_MICRO_FOG_AGE))]
-        if not tracked:
-            return
-        max_contact_distance = 2 * OFFENSIVE_MICRO_TURNS + 1
         analyzer: OffenseAnalyzer | None = None
-        for source in sorted(bot.largePlayerTiles, key=lambda tile: tile.tile_index):
+        for source in sources:
             if (source in cache or source in blocked or source.isGeneral
-                    or source.player != bot._map.player_index or source.army < BotProbeHunt.PROBE_MIN_ARMY):
+                    or source.player != bot._map.player_index or source.army <= 1):
                 continue
-            target = bot.territories.get_tile_territory(source)
-            if (target < 0 or target in unattackable or bot._map.players[target].dead
-                    or bot._map.is_player_on_team_with(target, source.player)):
-                continue
-            # Same one-third / minimum-8 first-pass blocker eligibility as the scout;
-            # the contact range admits stacks that could reach adjacency within either
-            # side's OFFENSIVE_MICRO_TURNS moves.
-            min_blocker = max(8, (source.army - 1) // 3)
-            nearby = [army for army in tracked
-                      if bot._map.is_player_on_team_with(army.player, target)
-                      and army.value >= min_blocker
-                      and abs(source.x - army.tile.x) + abs(source.y - army.tile.y) <= max_contact_distance]
-            if not nearby:
-                continue
-            distances = SearchUtils.build_distance_map_matrix_with_max_depth(bot._map, (source,), max_contact_distance)
-            blockers = tuple(sorted((army for army in nearby if distances[army.tile] <= max_contact_distance),
-                                    key=lambda army: army.tile.tile_index))
-            if not blockers:
+            # Tests/test_OffensiveMicro.py::OffensiveMicroTests.test_should_not_prefer_intercept_when_can_just_tile_trade_while_ahead:
+            # A large stack at the mouth of enemy land can be chased before the territory map flips.
+            territory = bot.territories.get_tile_territory(source)
+            if territory >= 0 and not bot._map.is_player_on_team_with(territory, source.player):
+                targets = [territory]
+            else:
+                targets = sorted({
+                    tile.player for step in source.movable
+                    if not step.isObstacle and not step.isNotPathable
+                    for tile in (step, *step.movable)
+                    if tile.visible and not tile.isObstacle and not tile.isNotPathable
+                    and tile.player >= 0 and not bot._map.is_tile_on_team_with(tile, source.player)
+                }, key=lambda player: (player != bot.targetPlayer, player))
+            for target in targets:
+                if target in unattackable or bot._map.players[target].dead:
+                    continue
+                # UnitTests/test_BotExpansionOps.py::OffensiveMicroDiscoveryTests.test_discover_offensive_micro_keeps_moved_capture_capable_stack:
+                blockers = BotStateQueries.forward_tactical_blockers(bot, source, target, unattackable)
+                if blockers:
+                    break
+            else:
                 continue
             if analyzer is None:
                 analyzer = OffenseAnalyzer(bot._map, bot.board_analysis, bot.armyTracker, bot.opponent_tracker, bot.perf_timer)
             with bot.perf_timer.begin_move_event('Offensive micro'):
                 result = analyzer.analyze_evasion((source,), blockers, target, (), False, 0, OFFENSIVE_MICRO_TURNS,
-                                                   skip_tiles=blocked)
+                                                   skip_tiles=blocked, allow_trailing_contact=True)
                 cache[source] = result
                 bot.viewInfo.offense_analysis = result.overlay
 

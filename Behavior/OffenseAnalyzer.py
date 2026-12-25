@@ -378,6 +378,9 @@ class OffenseEvasionResult:
     enemy_contact_turns: MapMatrixInterface[int]
     options: list[OffensiveThreatOptionInfo]
     overlay: OffenseAnalysisOverlay
+    # Tests/test_OffenseAnalyzer.py::OffenseAnalyzerTests.test_should_avoid_contested_tiles_on_low_chance_quick_kill:
+    # None is an ordinary evasion result; an empty dict means low-QK screening ran and found no safe kill.
+    safe_kill_paths: dict[Tile, Path] | None = None
 
     def allows_dive(self, path: Path) -> bool:
         """Certify each move at its actual arrival time, not another stack's ETA."""
@@ -606,12 +609,15 @@ class OffenseAnalyzer(object):
             move_blocked: typing.Callable[[Tile, Tile], bool] | None = None,
             scout_general_positions: bool = False,
             skip_tiles: typing.AbstractSet[Tile] = frozenset(),
+            *,
+            allow_trailing_contact: bool = False,
     ) -> OffenseEvasionResult:
         """Generate capture routes that keep the moving stack out of interception range.
 
         With scout_general_positions, targets are hidden general-position hypotheses and
         options are scored by the distinct candidates their 3x3 vision reveals instead of
         requiring captures; skip_tiles removes tiles from the safe route layer entirely.
+        allow_trailing_contact can use a one-move lead for moving captures, not for dives.
         """
         # UnitTests/test_OffenseAnalyzer.py: test_evasion_uses_both_friendly_sources_and_both_blockers,
         # test_evasion_prices_current_threat_for_entire_path,
@@ -625,7 +631,8 @@ class OffenseAnalyzer(object):
         for army in blockers:
             seeds[army.tile] = (self.target_team_id, float(army.value))
         contested_tiles: set[Tile] = set()
-        enemy_contact_turns = self._build_collective_offensive_space(seeds, contested_tiles)
+        trailing_tiles: set[Tile] | None = set() if allow_trailing_contact else None
+        enemy_contact_turns = self._build_collective_offensive_space(seeds, contested_tiles, trailing_tiles)
         ownership = self.offensive_tile_team_matrix
         assert ownership is not None
         overlay = OffenseAnalysisOverlay(
@@ -659,22 +666,45 @@ class OffenseAnalyzer(object):
                     reveal_masks[vantage] = reveal_masks.get(vantage, 0) | (1 << bit)
 
         sources = sorted(friendly_sources, key=lambda tile: tile.tile_index)
+        # Tests/test_OffensiveMicro.py::OffensiveMicroTests.test_should_not_prefer_intercept_when_can_just_tile_trade_while_ahead:
+        # A pursuer can be adjacent without reaching the same tile this turn. Let
+        # the stack keep its one-turn lead, but don't certify those tiles for dives.
+        route_space = safe
+        if trailing_tiles:
+            trailing_tiles.difference_update(skip_tiles)
+            route_space = MapMatrixSet(self.map, (*safe, *trailing_tiles))
         # Distance-first ordering alone still permits detours. Use a shortest
         # safe-space layer from each source to prevent reversals and loops.
         layers = {
-            tile.tile_index: SearchUtils.build_distance_map_matrix_include_set(self.map, [tile], safe)
+            tile.tile_index: SearchUtils.build_distance_map_matrix_include_set(self.map, [tile], route_space)
             for tile in sources
         }
-        target_distances = SearchUtils.build_distance_map_matrix(self.map, targets) if has_kill_threat else None
+        # Tests/test_OffenseAnalyzer.py::OffenseAnalyzerTests.test_should_avoid_contested_tiles_on_low_chance_quick_kill:
+        # low-chance kill screening still needs goal-aware queue ordering even though its
+        # capture options are priced as ordinary non-kill threats.
+        target_distances = (
+            SearchUtils.build_distance_map_matrix(self.map, targets)
+            if targets and (has_kill_threat or not scout_general_positions) else None)
         mid_distance = intergeneral_distance / 2
+
+        # Tests/test_OffensiveMicro.py::OffensiveMicroTests.test_should_not_prefer_intercept_when_can_just_tile_trade_while_ahead:
+        # Don't trade away the escape buffer for a denser capture line when a
+        # stronger blocker can immediately chase it.
+        quiet_sources = {
+            source.tile_index for source in sources
+            if trailing_tiles and any(army.value >= source.army - 1 for army in blockers)
+            and any(adj in safe and enemy_contact_turns[adj] > 1 for adj in source.movable)
+        }
 
         def priority(tile: Tile, previous: EvasionPriority) -> EvasionPriority | None:
             """Advance the stack one affordable hop in its shortest safe layer."""
             steps, _, neg_econ, _, neg_army, source_index, previous_index, revealed_mask, _ = previous
             steps += 1
             index = tile.tile_index
-            if (tile not in safe or layers[source_index].raw[index] != steps
-                    or enemy_contact_turns.raw[index] <= steps
+            if (tile not in route_space or layers[source_index].raw[index] != steps
+                    or enemy_contact_turns.raw[index] < steps
+                    or (enemy_contact_turns.raw[index] == steps and (trailing_tiles is None or tile not in trailing_tiles))
+                    or (steps == 1 and source_index in quiet_sources and enemy_contact_turns.raw[index] <= 1)
                     or (move_blocked is not None and move_blocked(self.map.tiles_by_index[previous_index], tile))):
                 return None
             army = -neg_army - 1
@@ -697,6 +727,10 @@ class OffenseAnalyzer(object):
             steps, neg_score, neg_econ, distance, neg_army, _, tile_index, revealed_mask, new_reveals = state
             if steps == 0 or (scout_general_positions and not new_reveals) or (not scout_general_positions and neg_econ == 0):
                 return None
+            if trailing_tiles and tile in trailing_tiles and enemy_contact_turns[tile] == steps:
+                # We cannot stop one move ahead of the pursuer without another exit.
+                if not any(priority(adj, state) is not None for adj in tile.movable):
+                    return None
             return -neg_score, -neg_econ, -distance, -neg_army, revealed_mask.bit_count(), -tile_index
 
         def path_army(path: Path, score: tuple[float, int, int, int, int, int]) -> float:
@@ -707,11 +741,22 @@ class OffenseAnalyzer(object):
             tile: ((0, 0.0, 0, 0, -tile.army, tile.tile_index, tile.tile_index, 0, 0), 0)
             for tile in sources
         }
-        paths_by_source = SearchUtils.breadth_first_dynamic_max_per_tile_per_distance(
-            self.map, start_tiles, value, maxTime=0.010, maxTurns=turns_left, maxDepth=turns_left,
-            noNeutralCities=True, searchingPlayer=self.map.player_index, priorityFunc=priority,
-            useGlobalVisitedSet=False, pathValueFunc=path_army, maxIterations=4096,
-        )
+        def search(starts: dict[Tile, tuple[EvasionPriority, int]]) -> dict[Tile, list[Path]]:
+            """Find valued capture paths with the current first-hop constraints."""
+            return SearchUtils.breadth_first_dynamic_max_per_tile_per_distance(
+                self.map, starts, value, maxTime=0.010, maxTurns=turns_left, maxDepth=turns_left,
+                noNeutralCities=True, searchingPlayer=self.map.player_index, priorityFunc=priority,
+                useGlobalVisitedSet=False, pathValueFunc=path_army, maxIterations=4096,
+            )
+
+        paths_by_source = search(start_tiles)
+        retry_sources = {
+            source: start for source, start in start_tiles.items()
+            if source.tile_index in quiet_sources and not paths_by_source.get(source)
+        }
+        if retry_sources:
+            quiet_sources.difference_update(source.tile_index for source in retry_sources)
+            paths_by_source.update(search(retry_sources))
         for source in sources:
             for path in paths_by_source.get(source, []):
                 path.econValue = float(sum(
@@ -1097,7 +1142,12 @@ class OffenseAnalyzer(object):
             army_remaining_matrix=remaining_matrix,
         )
 
-    def _build_collective_offensive_space(self, seeds: dict[Tile, tuple[int, float]] | None = None, contested_tiles: set[Tile] | None = None) -> MapMatrixInterface[int]:
+    def _build_collective_offensive_space(
+            self,
+            seeds: dict[Tile, tuple[int, float]] | None = None,
+            contested_tiles: set[Tile] | None = None,
+            trailing_tiles: set[Tile] | None = None,
+    ) -> MapMatrixInterface[int]:
         """
         Section D: search from both teams' army seeds and record first-arrival
         route data. A tile is contested if the other team can be on it or one
@@ -1250,6 +1300,11 @@ class OffenseAnalyzer(object):
                 contested = opposing_arrivals[tile_idx] <= contact_turn or any(
                     opposing_arrivals[adj.tile_index] <= contact_turn for adj in tile.movable)
             if contested:
+                if (trailing_tiles is not None and team == self.friendly_team_id
+                        and self.offensive_tile_distance_matrix.raw[tile_idx] > 0
+                        and enemy_contact_turns.raw[tile_idx] == contact_turn
+                        and enemy_arrivals[tile_idx] > contact_turn):
+                    trailing_tiles.add(tile)
                 if contested_tiles is not None:
                     contested_tiles.add(tile)
                 self.offensive_tile_team_matrix.raw[tile_idx] = -1

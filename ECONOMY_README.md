@@ -245,6 +245,21 @@ This collapses to a binary rule. A large visible army MUST be either:
 
 There is no third state. Any large visible army doing neither is a leak.
 
+### Dodging while capturing enemy land
+
+A raiding stack does not need a kill threat to be worth keeping alive. If a
+larger enemy stack catches it, the enemy stops our captures and can spend its
+remaining army retaking the strip. Prefer captures that buy room from the
+pursuer. If the only useful route leaves the pursuer one move behind, keep
+moving only while the stack still has an affordable exit.
+
+Use the same stack eligibility for offensive micro and probe hunting: include
+already-large stacks and keep evaluating a stack we just moved in enemy land
+while it can still capture. Nearby enemy blockers must be at least half its
+size and larger than a plausible ungathered tile for that player. A depleted
+probe does not get an extra move just because it has a committed waypoint; it
+still needs enough army to reach useful fog.
+
 ### Forward armies must attack - but only while winning
 
 "Forward" means: not simultaneously covering **both** the riskiest flank-path

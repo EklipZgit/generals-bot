@@ -20,6 +20,8 @@ import typing
 import logbook
 
 import BotModules as BM
+from Behavior.OffenseAnalyzer import OffenseAnalyzer
+from BotModules.BotStateQueries import BotStateQueries
 from base.client.tile import Tile
 from Models import Move
 
@@ -28,7 +30,7 @@ if typing.TYPE_CHECKING:
 
 # Tweakable constants (logged in viewInfo so live behavior can be tuned).
 PROBE_MIN_ARMY: int = 30
-"""Absolute minimum army for a tile to be considered a probe."""
+"""Minimum for speculative expansion scout options, not Probe Hunt admission."""
 
 PROBE_ARMY_PER_FOG_DIST: int = 15
 """Scale: a probe may be this many tiles away from enemy fog per PROBE_MIN... the
@@ -119,7 +121,10 @@ def _iter_move_neighbors(tile: Tile) -> typing.Iterable[Tile]:
             yield adj
 
 
-def _bfs_path(bot: 'EklipZBot', source: Tile, is_target: typing.Callable[[Tile], bool], max_len: int = 60, passable: typing.Callable[[Tile], bool] | None = None) -> typing.List[Tile] | None:
+def _bfs_path(
+        bot: 'EklipZBot', source: Tile, is_target: typing.Callable[[Tile], bool], max_len: int = 60,
+        passable: typing.Callable[[Tile], bool] | None = None, *, project_army: bool = False,
+) -> typing.List[Tile] | None:
     """Plain BFS shortest path from source to the nearest tile satisfying
     is_target, through probe-passable tiles. Returns the tile list including
     source as element 0, or None if unreachable."""
@@ -131,9 +136,9 @@ def _bfs_path(bot: 'EklipZBot', source: Tile, is_target: typing.Callable[[Tile],
     parent: typing.Dict[int, int] = {}
     tiles_by_index = bot._map.tiles_by_index
     queue: collections.deque = collections.deque()
-    queue.append((source, 0))
+    queue.append((source, 0, source.army))
     while queue:
-        cur, depth = queue.popleft()
+        cur, depth, army = queue.popleft()
         if depth >= max_len:
             continue
         for adj in _iter_move_neighbors(cur):
@@ -141,6 +146,17 @@ def _bfs_path(bot: 'EklipZBot', source: Tile, is_target: typing.Callable[[Tile],
                 continue
             if not passable(adj):
                 continue
+            # UnitTests/test_BotProbeHunt.py::ProbeHuntTests.test_committed_probe_needs_enough_army_to_reach_fog:
+            # the route must keep a moving army after every projected capture.
+            remaining = army
+            if project_army:
+                remaining -= 1
+                if adj.player == source.player:
+                    remaining += adj.army
+                elif not bot._map.is_tile_on_team_with(adj, source.player):
+                    remaining -= adj.army
+                if remaining <= 1:
+                    continue
             visited.add(adj.tile_index)
             parent[adj.tile_index] = cur.tile_index
             if is_target(adj):
@@ -151,7 +167,7 @@ def _bfs_path(bot: 'EklipZBot', source: Tile, is_target: typing.Callable[[Tile],
                     path.append(tiles_by_index[cur_idx])
                 path.reverse()
                 return path
-            queue.append((adj, depth + 1))
+            queue.append((adj, depth + 1, remaining))
     return None
 
 
@@ -237,17 +253,15 @@ def _is_contested_city_garrison(bot: 'EklipZBot', tile: Tile) -> bool:
     return False
 
 
-def _is_eligible_probe_source(bot: 'EklipZBot', tile: Tile, defense_critical_tiles: typing.Set[Tile], *, minimum_army: int = PROBE_MIN_ARMY) -> bool:
-    """Shared probe-source eligibility used both when ranking fresh candidates
-    (minimum_army=PROBE_MIN_ARMY) and when validating a committed probe head
-    across turns (minimum_army=2 - a whittled-down committed probe keeps its
-    commitment rather than being replaced mid-route):
+def _is_eligible_probe_source(bot: 'EklipZBot', tile: Tile, defense_critical_tiles: typing.Set[Tile], sources: typing.AbstractSet[Tile]) -> bool:
+    """Shared probe-source eligibility for both fresh candidates and committed
+    probe heads, using BotStateQueries.forward_tactical_sources for admission:
     - own-player tile only (team tiles include allies, and the probe cannot
       send a teammate's army),
     - not the general tile, not a contested-city garrison,
     - not defense-critical and outside the general-defense neighborhood.
     """
-    if tile.army < minimum_army:
+    if tile.army <= 1 or tile not in sources:
         return False
     if tile.player != bot.general.player:
         return False
@@ -260,7 +274,7 @@ def _is_eligible_probe_source(bot: 'EklipZBot', tile: Tile, defense_critical_til
     gen = bot.general
     dist_to_gen = abs(tile.x - gen.x) + abs(tile.y - gen.y)
     if dist_to_gen <= PROBE_GENERAL_DEFENSE_RADIUS:
-        if tile.army >= PROBE_MIN_ARMY + 20:
+        if tile.army >= 50:
             logbook.info(f'PROBE-HUNT scan: {tile} army {tile.army} rejected general-radius dist {dist_to_gen}')
         return False
     # Tests/test_AllIn.py::AllInTests.test_should_rally_idle_large_army_forward_when_winning_all_in:
@@ -289,27 +303,24 @@ def find_probe(bot: 'EklipZBot', defense_critical_tiles: typing.Set[Tile], exclu
 
     Tests/test_AllIn.py::AllInTests.test_should_rally_idle_large_army_forward_when_winning_all_in
     """
-    best: Tile | None = None
-    best_army = 0
-    for tile in bot._map.tiles_by_index:
+    sources = set(BotStateQueries.forward_tactical_sources(bot))
+    for tile in sorted(sources, key=lambda candidate: (-candidate.army, candidate.tile_index)):
         if exclude is not None and tile.tile_index == exclude.tile_index:
             continue
-        if not _is_eligible_probe_source(bot, tile, defense_critical_tiles):
+        if not _is_eligible_probe_source(bot, tile, defense_critical_tiles, sources):
             continue
         # the larger the army, the further from fog it may sit and still probe
         max_fog_dist = max(2, tile.army // PROBE_ARMY_PER_FOG_DIST)
         if not _bfs_distance_limited(bot, tile, max_fog_dist, lambda t: not t.discovered and _is_passable_for_probe(bot, t)):
             logbook.info(f'PROBE-HUNT scan: {tile} army {tile.army} rejected fog-dist (max {max_fog_dist})')
             continue
-        if tile.army > best_army:
-            best = tile
-            best_army = tile.army
-    return best
+        return tile
+    return None
 
 
-def _pick_probe_target(bot: 'EklipZBot', probe: Tile) -> Tile | None:
+def _pick_probe_target(bot: 'EklipZBot', probe: Tile, *, contact_skips: set[Tile]) -> Tile | None:
     """Find a fog waypoint for the general hunt, not a city objective."""
-    passable = lambda t: _is_combat_passable(bot, t, probe.army)
+    passable = lambda t: t not in contact_skips and _is_combat_passable(bot, t, probe.army)
     # Tests/test_AllIn.py::AllInTests.test_should_rally_idle_large_army_forward_when_winning_all_in:
     # prefer deep-fog tiles the opponent tracker has painted as predicted enemy
     # land: that is the bot's own best model of where the enemy is, and probing
@@ -317,7 +328,7 @@ def _pick_probe_target(bot: 'EklipZBot', probe: Tile) -> Tile | None:
     # contradicted fog paints), which is exactly the candidate-elimination
     # behavior the probing-army rule describes. Unpainted fog is the fallback.
     target_player = bot.targetPlayer
-    path = _bfs_path(bot, probe, lambda t: _is_deep_fog(bot, t) and t.player == target_player, passable=passable)
+    path = _bfs_path(bot, probe, lambda t: _is_deep_fog(bot, t) and t.player == target_player, passable=passable, project_army=True)
     if path is not None and len(path) > 1:
         return path[-1]
     # next: fog tiles ADJACENT to painted enemy land - the frontier of the
@@ -331,16 +342,16 @@ def _pick_probe_target(bot: 'EklipZBot', probe: Tile) -> Tile | None:
                 return True
         return False
 
-    path = _bfs_path(bot, probe, _near_painted, passable=passable)
+    path = _bfs_path(bot, probe, _near_painted, passable=passable, project_army=True)
     if path is not None and len(path) > 1:
         return path[-1]
 
-    path = _bfs_path(bot, probe, lambda t: _is_deep_fog(bot, t), passable=passable)
+    path = _bfs_path(bot, probe, lambda t: _is_deep_fog(bot, t), passable=passable, project_army=True)
     if path is not None and len(path) > 1:
         return path[-1]
     # no deep fog in reach - fall back to any undiscovered tile so the probe
     # still sweeps edges rather than stalling
-    path = _bfs_path(bot, probe, lambda t: not t.discovered and _is_passable_for_probe(bot, t) and t is not probe, passable=passable)
+    path = _bfs_path(bot, probe, lambda t: not t.discovered and _is_passable_for_probe(bot, t) and t is not probe, passable=passable, project_army=True)
     if path is not None and len(path) > 1:
         return path[-1]
     return None
@@ -361,7 +372,17 @@ def _waypoint_has_reveal_potential(bot: 'EklipZBot', waypoint: Tile) -> bool:
     return False
 
 
-def get_cached_hunt_skips(bot: 'EklipZBot', defense_critical_tiles: set[Tile]) -> set[Tile]:
+def _probe_contact_skips(bot: 'EklipZBot', probe: Tile) -> set[Tile]:
+    """Exclude contested departures before the cached hunt or waypoint search selects a move."""
+    blockers = BotStateQueries.forward_tactical_blockers(bot, probe, bot.targetPlayer)
+    if not blockers:
+        return set()
+    analyzer = OffenseAnalyzer(bot._map, bot.board_analysis, bot.armyTracker, bot.opponent_tracker, bot.perf_timer)
+    result = analyzer.analyze_evasion((probe,), blockers, bot.targetPlayer, (), False, 0, 0)
+    return {tile for tile in probe.movable if result.enemy_contact_turns[tile] <= 1}
+
+
+def get_cached_hunt_skips(bot: 'EklipZBot', defense_critical_tiles: set[Tile], *, probe: Tile, contact_skips: set[Tile] | None = None) -> set[Tile]:
     """Block reserves, uncertain cities and bystanders before routing the probe.
 
     Tests/test_CityContestation.py::CityContestationTests.test_should_not_capture_cities_while_probe_hunting_in_losing_all_in:
@@ -372,6 +393,7 @@ def get_cached_hunt_skips(bot: 'EklipZBot', defense_critical_tiles: set[Tile]) -
     consumer and the probe consumer; FFA forced non-probe hunting keeps its
     own route policy."""
     skip = defense_critical_tiles | {bot.general}
+    skip.update(_probe_contact_skips(bot, probe) if contact_skips is None else contact_skips)
     skip.update(t for t in bot._map.get_all_tiles()
                 if not _is_passable_for_probe(bot, t)
                 or (bot._map.is_tile_enemy(t) and t.player != bot.targetPlayer))
@@ -384,6 +406,7 @@ def _get_probe_move_from(bot: 'EklipZBot', probe: Tile, state: ProbeHuntState, d
     or None when no useful probe move exists - the caller owns probe_hunt
     state cleanup so a retired probe cannot win the fresh ranking and then
     starve every fallback candidate."""
+    contact_skips = _probe_contact_skips(bot, probe)
     # Tests/test_AllIn.py::AllInTests.test_should_probe_inbound_flank_with_out_of_position_army:
     # Switching from cyclic to a winning army-advantage all-in must not turn a
     # WRP spear around to chase unrelated nearby fog. Keep the existing source ranking.
@@ -391,7 +414,7 @@ def _get_probe_move_from(bot: 'EklipZBot', probe: Tile, state: ProbeHuntState, d
             and (bot.is_all_in_army_advantage
                  or BM.BotStateQueries.BotStateQueries.is_cyclic_winning_gather_viable(bot))
             and bot.opponent_tracker.up_on_cities(againstPlayer=bot.targetPlayer)):
-        skip = get_cached_hunt_skips(bot, defense_critical_tiles)
+        skip = get_cached_hunt_skips(bot, defense_critical_tiles, probe=probe, contact_skips=contact_skips)
         move = BM.BotFfaEndgame.get_cached_hunt_move(bot, bot.targetPlayer, skip, source=probe)
         if move is not None:
             return move
@@ -417,7 +440,7 @@ def _get_probe_move_from(bot: 'EklipZBot', probe: Tile, state: ProbeHuntState, d
             target = committed
 
     if target is None:
-        target = _pick_probe_target(bot, probe)
+        target = _pick_probe_target(bot, probe, contact_skips=contact_skips)
         if target is None:
             # literally cannot reach any more enemy fog - the probe is done,
             # release to the ordinary all-in pipeline for re-evaluation.
@@ -427,16 +450,16 @@ def _get_probe_move_from(bot: 'EklipZBot', probe: Tile, state: ProbeHuntState, d
         bot.viewInfo.add_info_line(
             f'PROBE-HUNT target {target} from {probe} (army {probe.army})')
 
-    passable = lambda t: _is_combat_passable(bot, t, probe.army)
-    path = _bfs_path(bot, probe, lambda t: t is target, passable=passable)
+    passable = lambda t: t not in contact_skips and _is_combat_passable(bot, t, probe.army)
+    path = _bfs_path(bot, probe, lambda t: t is target, passable=passable, project_army=True)
     if path is None or len(path) < 2:
         # committed target unreachable (mountain prediction update etc) - re-pick once
         state.target_tile_index = -1
-        target = _pick_probe_target(bot, probe)
+        target = _pick_probe_target(bot, probe, contact_skips=contact_skips)
         if target is None:
             return None
         state.target_tile_index = target.tile_index
-        path = _bfs_path(bot, probe, lambda t: t is target, passable=passable)
+        path = _bfs_path(bot, probe, lambda t: t is target, passable=passable, project_army=True)
         if path is None or len(path) < 2:
             logbook.info(f'PROBE-HUNT none: target {target} unreachable from {probe}')
             return None
@@ -474,7 +497,7 @@ def can_keep_forward_probe(bot: 'EklipZBot', defense_critical_tiles: set[Tile]) 
     state = bot.probe_hunt
     if state is not None and state.target_player == bot.targetPlayer:
         head = _current_probe_head(bot, state)
-        if _is_eligible_probe_source(bot, head, defense_critical_tiles, minimum_army=2):
+        if _is_eligible_probe_source(bot, head, defense_critical_tiles, set(BotStateQueries.forward_tactical_sources(bot))):
             probe = head
     if probe is None:
         probe = find_probe(bot, defense_critical_tiles)
@@ -486,23 +509,14 @@ def can_keep_forward_probe(bot: 'EklipZBot', defense_critical_tiles: set[Tile]) 
             tile.player == bot.targetPlayer
             or bot.territories.get_tile_territory(tile) == bot.targetPlayer)
 
+    contact_skips = _probe_contact_skips(bot, probe)
     max_fog_dist = max(2, probe.army // PROBE_ARMY_PER_FOG_DIST)
     path = _bfs_path(bot, probe, is_enemy_fog, max_len=max_fog_dist,
                      passable=lambda tile: tile not in defense_critical_tiles
-                     and _is_combat_passable(bot, tile, probe.army))
-    if path is None or len(path) < 2:
-        return False
-
-    army = probe.army
-    for tile in path[1:]:
-        army -= 1
-        if tile.player == probe.player:
-            army += tile.army
-        elif not bot._map.is_tile_on_team_with(tile, probe.player):
-            army -= tile.army
-        if army <= 1:
-            return False
-    return True
+                     and tile not in contact_skips
+                     and _is_combat_passable(bot, tile, probe.army),
+                     project_army=True)
+    return path is not None and len(path) > 1
 
 
 def get_probe_move(bot: 'EklipZBot', defense_critical_tiles: typing.Set[Tile]) -> Move | None:
@@ -534,7 +548,7 @@ def get_probe_move(bot: 'EklipZBot', defense_critical_tiles: typing.Set[Tile]) -
     if state is not None and state.target_player == bot.targetPlayer:
         probe = _current_probe_head(bot, state)
         state.probe_tile_index = probe.tile_index
-        if _is_eligible_probe_source(bot, probe, defense_critical_tiles, minimum_army=2):
+        if _is_eligible_probe_source(bot, probe, defense_critical_tiles, set(BotStateQueries.forward_tactical_sources(bot))):
             move = _get_probe_move_from(bot, probe, state, defense_critical_tiles)
             if move is not None:
                 return move

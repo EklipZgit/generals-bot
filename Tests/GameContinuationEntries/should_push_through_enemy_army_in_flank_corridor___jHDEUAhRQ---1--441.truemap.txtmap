@@ -1,0 +1,61 @@
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+a1   M    a4   a4   a4   a4   a4   a4   a2   a1   aC28      M              M    M         M
+a1   a7   a4   a1   a1   a1   a1   a1   a1   a1   a2   M    a1   M    M    M
+M    M    a4   a4   a4   a2   a2   a2   a2   aC13 a1   a1   a1   M
+M    a5   a4   a5   a5   M    a3   M    M    a1   a1   a1   a1   M    a2   M
+a3   a4   a4   a3   a3   a3   a3   a1   a1   a1   aC8  M    a1   M    a2        M
+a3   a2   a2   M    a5   a3   a3   a1   a3   a2   a8   b2   b5   a2   a2        M
+a3   a2   a2   aC5  a2   aC11 a1   a1   M    a2   M    b1   a2   a5   M
+a3   a2   a2   a1   a1   a1   a1   a1   a2   a2   a2   b2   b1   b4   M    M         M    C41
+a3   a2   a1   a1   M         M    a1   a1   a1   a60  a2   b2   b2   b2   M    M    b6   b7
+a2   aG7  a1   M         M    M    a3   a2   a3   M    a2   b2   M    M    b3   b3   b3   b6
+a2   a2   M              b2   M    M    a2   M    a2   a2   M    b3   b1   b1   b1   b1   b5
+M    M    M         M    b2   b3   M         M    b1   b84  b1   b1   b1   M    b1   M    b5
+               M    b2   b2   b3        M    M    M    b1   b1   M    M    b1   b1   b4   M
+          M         b12  b3   b2   b2   M    M    b1   b1   b1   b3   M    b3   M    b4   M
+               M    b2   b2   b3   M    b1   bC5  b1   b1   b2   M    b3   b3   b3   b3   b4
+               M         M    b3   b3   b1   M    b1   M    b2   M    M    b2   b2   b2   b2
+M                   C43       M    M    b1   b1   b1   b1   b1   b1   b1   b1   bC20 b1   b2
+M                             b4   b2   b3   M    M    bC8  b2   M    b4   b2   b2   M    b2
+M    M         M    M         M    M    M    b2   b2   b2   b2   b2   b2   b2   b2   b2   bG36
+          M              M              b3   b2   b2   b2   b7   b2   b2   b4   M    b1   b7
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+turn=441
+player_index=1
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=0
+mode=1v1
+aUsername=dust
+aStars=49
+aScore=371
+aTiles=111
+aStandingArmy=260
+aCityCount=6
+aGeneral=1,9
+aDead=False
+aLeftGame=False
+aLeftGameTurn=-1
+aAggressionFactor=204.5
+aDelta25Tiles=3
+aDelta25Score=69
+aCityGainedTurn=427
+aCityLostTurn=428
+aLastSeenMoveTurn=441
+aKnowsKingLocation=False
+bUsername=Human.exe
+bStars=76
+bScore=408
+bTiles=112
+bStandingArmy=296
+bCityCount=4
+bGeneral=18,18
+bDead=False
+bLeftGame=True
+bLeftGameTurn=732
+bAggressionFactor=0
+bDelta25Tiles=8
+bDelta25Score=136
+bCityGainedTurn=0
+bCityLostTurn=0
+bLastSeenMoveTurn=441
+bKnowsKingLocation=False

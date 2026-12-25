@@ -3,6 +3,7 @@ from __future__ import annotations
 import heapq
 import time
 from collections import deque
+from collections.abc import Container
 from dataclasses import dataclass
 from enum import Enum
 from typing import Callable, Protocol
@@ -128,6 +129,20 @@ class ArmyInterceptorV1Protocol(Protocol):
         """Return V1's middlest-per-distance intercept tile set."""
         ...
 
+    def _get_concrete_intercept_tail_step(
+        self, tail: Tile, enemyTile: Tile, friendlyArmy: int,
+        pathTiles: Container[Tile],
+    ) -> tuple[Tile, int] | None:
+        """Find a legal continuation into contact with the next enemy position."""
+        ...
+
+    def _is_general_source_intercept_safe(
+        self, interception: ArmyInterception, path: Path,
+        turnsLeftInCycle: int, requiredDelay: int,
+    ) -> bool:
+        """Check whether moving the general's garrison leaves it defended."""
+        ...
+
     def _evaluate_intercept_path_into_table(
         self,
         interception: ArmyInterception,
@@ -207,6 +222,16 @@ class FriendlyMultiSourceMatrix:
     these prefixes into a gate-rejected group winner's suffix to retry
     the equal-valueFunc alternates V1's heap could have popped
     instead."""
+
+
+@dataclass(slots=True)
+class V2ReverseSuffix:
+    index: int
+    next: V2ReverseSuffix | None
+    visited: int
+    delta: int
+    need: int
+    caps: int
 
 
 @dataclass(slots=True)
@@ -528,6 +553,7 @@ class ArmyInterceptorV2:
         'proxy_shadow_enabled',
         'last_proxy_shadow',
         'preselection_enabled',
+        'backward_wave_enabled',
         'last_preselection',
     )
 
@@ -540,6 +566,7 @@ class ArmyInterceptorV2:
     proxy_shadow_enabled: bool
     last_proxy_shadow: V2ProxyShadowResult | None
     preselection_enabled: bool
+    backward_wave_enabled: bool
     last_preselection: PreselectionResult | None
 
     def __init__(self, v1: ArmyInterceptorV1Protocol) -> None:
@@ -553,6 +580,7 @@ class ArmyInterceptorV2:
         self.proxy_shadow_enabled = False
         self.last_proxy_shadow = None
         self.preselection_enabled = True
+        self.backward_wave_enabled = False
         self.last_preselection = None
 
     def get_intercept_plan_options(
@@ -649,7 +677,11 @@ class ArmyInterceptorV2:
             # to its source seed through parent links — no per-choke
             # distance matrices, no source selection, no per-source
             # reach construction.
-            friendly_reach = self.build_friendly_multi_source_matrix(
+            build_friendly_reach = (
+                self.build_backward_friendly_multi_source_matrix
+                if self.backward_wave_enabled
+                else self.build_friendly_multi_source_matrix)
+            friendly_reach = build_friendly_reach(
                 interception,
                 threat_reach,
                 choke_search_depths,
@@ -935,7 +967,6 @@ class ArmyInterceptorV2:
             interception,
             max_depth,
             tiles_by_index,
-            threat_path_mask,
             step_deltas,
             choke_search_depths,
             allowed_search_region)
@@ -969,7 +1000,6 @@ class ArmyInterceptorV2:
         interception: ArmyInterception,
         max_depth: int,
         tiles_by_index: list[Tile],
-        threat_path_mask: list[int],
         step_deltas: ArmyStepDeltaMatrix,
         choke_search_depths: dict[Tile, int],
         allowed_search_region: bytearray,
@@ -998,18 +1028,8 @@ class ArmyInterceptorV2:
             bfs_dist[choke_index] = offset
             frontier.append((choke_index, offset))
 
-        full_path_mask = (1 << len(interception.threats)) - 1
         candidate_sources: list[Tile] = []
         candidate_source_seen = bytearray(tile_count)
-        # The negative filter needs each tile's distance to its NEAREST
-        # searched choke. One multi-seed bounded field gives exactly min
-        # over the per-choke distance matrices in a single flood, built
-        # lazily on the first negative-subsegment source tile. The cap
-        # is max_limit because every tile this BFS pops has a
-        # no-neutral-cities distance <= max_limit to some choke (the
-        # offset encoding subtracts, never adds), and the
-        # neutral-allowed mapper distance can only be shorter.
-        nearest_choke_dist_raw: list[int] | None = None
         # Hoisted locals for the inlined _ensure_friendly_step_delta —
         # one method call per popped tile dominated this BFS's per-tile
         # cost on wide allowed regions.
@@ -1042,42 +1062,16 @@ class ArmyInterceptorV2:
                 else:
                     friendly_step_delta[tile_index] = -tile.army - 1
                 friendly_delta_computed[tile_index] = 1
-            # Tests/test_Defense.py::DefenseTests.test_should_not_move_general_toward_incoming_eight:
-            # Exclude reserved sources before the wave can rank them over legal ones.
+            # Tests/test_ArmyInterception.py::ArmyInterceptionTests.test_should_gather_enough_to_intercept_and_recapture:
+            # Reachable sources can gather on the way; judge strength at contact, not at launch.
             if (
-                max_limit - dist >= 0
-                and friendly_tile_mask[tile_index]
+                tile.player == self.v1.map.player_index
                 and tile not in interception.excluded_source_tiles
                 and tile.army >= 2
+                and not candidate_source_seen[tile_index]
             ):
-                is_source = True
-                if negative_tile_mask[tile_index]:
-                    if threat_path_mask[tile_index] == full_path_mask:
-                        is_source = False
-                    else:
-                        if nearest_choke_dist_raw is None:
-                            nearest_choke_dist_raw = (
-                                self._build_min_distance_field(
-                                    [
-                                        choke_tile
-                                        for choke_tile, _ in choke_limits
-                                    ],
-                                    max_limit,
-                                    tiles_by_index))
-                        nearest_choke_distance = (
-                            nearest_choke_dist_raw[tile_index])
-                        if nearest_choke_distance >= UNREACHABLE_DISTANCE:
-                            is_source = False
-                        else:
-                            minimum_army = (
-                                interception.base_threat_army
-                                * (nearest_choke_distance + 1)
-                            ) // (nearest_choke_distance + 2)
-                            if tile.army < minimum_army:
-                                is_source = False
-                if is_source and not candidate_source_seen[tile_index]:
-                    candidate_source_seen[tile_index] = 1
-                    candidate_sources.append(tile)
+                candidate_source_seen[tile_index] = 1
+                candidate_sources.append(tile)
 
             if dist >= max_limit:
                 continue
@@ -1102,12 +1096,6 @@ class ArmyInterceptorV2:
                 max_limit - dist
                 if dist < UNREACHABLE_DISTANCE and dist <= max_limit
                 else -1)
-        diag_source_summary = ','.join(
-            f'{t.x},{t.y}a{t.army}b{bfs_dist[t.tile_index]}'
-            for t in candidate_sources)
-        logbook.error(
-            f'INTV2DIAG @{interception.target_tile} limits={choke_limits} '
-            f'fullmask={full_path_mask} sources=[{diag_source_summary}]')
         return ChokeBudgetBuildResult(
             matrix=ChokeBudgetMatrix(budget=bfs_dist),
             candidate_sources=candidate_sources)
@@ -1143,50 +1131,6 @@ class ArmyInterceptorV2:
                 step_deltas.enemy_step_delta[tile_index] = -tile.army - 1
             step_deltas.enemy_delta_computed[tile_index] = 1
         return step_deltas.enemy_step_delta[tile_index]
-
-    def _build_min_distance_field(
-        self,
-        seed_tiles: list[Tile],
-        depth_cap: int,
-        tiles_by_index: list[Tile],
-    ) -> list[int]:
-        """DistanceMapper-equivalent min-distance field, depth-capped.
-
-        Mirrors _build_distance_map_matrix_fast's semantics exactly for
-        tiles within depth_cap of a seed: a neighbor's distance is
-        marked on first sight (obstacle tiles included), and every
-        non-obstacle tile expands — neutral cities included — so the
-        values match the mapper's matrices at every tile the callers
-        read. Tiles beyond depth_cap keep UNREACHABLE_DISTANCE, which
-        callers treat identically to the mapper's own unreachable
-        sentinel (arrival drop / is_source=False). One bounded flood
-        replaces a full-map matrix build per searched choke, and with
-        multiple seeds gives the negative-subsegment filter's
-        nearest-searched-choke distance — min over the same per-choke
-        matrices — in a single pass.
-        """
-        dist_raw = [UNREACHABLE_DISTANCE] * len(tiles_by_index)
-        frontier: deque[tuple[int, int]] = deque()
-        for seed_tile in seed_tiles:
-            seed_index = seed_tile.tile_index
-            if dist_raw[seed_index] == 0:
-                continue
-            dist_raw[seed_index] = 0
-            frontier.append((seed_index, 0))
-        while frontier:
-            tile_index, dist = frontier.popleft()
-            if dist >= depth_cap:
-                continue
-            new_dist = dist + 1
-            for next_tile in tiles_by_index[tile_index].movable:
-                next_index = next_tile.tile_index
-                if dist_raw[next_index] != UNREACHABLE_DISTANCE:
-                    continue
-                dist_raw[next_index] = new_dist
-                if next_tile.isObstacle:
-                    continue
-                frontier.append((next_index, new_dist))
-        return dist_raw
 
     def build_friendly_multi_source_matrix(
         self,
@@ -1276,9 +1220,6 @@ class ArmyInterceptorV2:
             for _ in range(max_depth + 1)
         ]
 
-        logbook.error(
-            f'INTV2POS @{interception.threats[0].path.start.tile} '
-            f'numPos={num_positions} pos={positions_by_turn[:10]}')
         frontier: list[V2WaveState] = []
         for source_index, source in enumerate(candidate_sources):
             # A source the choke budget never reached can produce no
@@ -1299,51 +1240,40 @@ class ArmyInterceptorV2:
             frontier.append(seed)
             states_by_depth[0][source.tile_index] = [seed]
 
+        # The wave can expand the same tile from many sources. Cache board
+        # properties per tile without changing neighbor or claim order.
+        tile_steps: list[tuple[int, int, tuple[int, ...]] | None] = [None] * tile_count
         depth = 0
-        while frontier:
+        while frontier and depth < max_depth:
             next_depth = depth + 1
             next_slots: dict[int, list[V2WaveState]] = {}
             for state in frontier:
                 tile_index = state.tile_index
-                tile = tiles_by_index[tile_index]
                 source_bit = 1 << state.source_index
-                # The departing tile's delta is added when LEAVING it
-                # (see V2WaveState): a state at depth d+1 sums the
-                # deltas of its chain's first d+1 tiles, i.e.
-                # path[:-1] relative to the pushed endpoint. The
-                # accumulation is V1's prioFunc/_advance_friendly_
-                # intercept_army walk exactly — +(army-1) per
-                # friendly-team tile, -(army+1) otherwise; the -1
-                # positive-subsegment refinement in step_deltas.
-                # friendly_step_delta is intentionally NOT used here
-                # because it diverges from V1's scorer semantics
-                # (UnitTests/test_ArmyInterceptionV2Unit.py::
-                # test_should_build_v2_invariants_for_one_kill_threat
-                # asserts the plain walk).
-                if team_ids[tile.player] == friendly_team:
-                    next_net = state.net_army + tile.army - 1
-                    next_cap = state.cap_points
-                elif tile.isNeutral:
-                    next_net = state.net_army - tile.army - 1
-                    next_cap = state.cap_points + 1
-                else:
-                    next_net = state.net_army - tile.army - 1
-                    next_cap = state.cap_points + 2
-                for next_tile in tile.movable:
-                    if next_tile.isObstacle or (
-                        next_tile.isCity and next_tile.isNeutral
-                    ):
+                step = tile_steps[tile_index]
+                if step is None:
+                    tile = tiles_by_index[tile_index]
+                    # Do not use the threat-specific negative-subsegment delta here.
+                    # The V1 walk prices the departing tile, not the endpoint.
+                    if team_ids[tile.player] == friendly_team:
+                        army_delta = tile.army - 1
+                        cap_delta = 0
+                    else:
+                        army_delta = -tile.army - 1
+                        cap_delta = 1 if tile.isNeutral else 2
+                    next_indices = tuple(
+                        neighbor.tile_index for neighbor in tile.movable
+                        if not neighbor.isObstacle
+                        and not (neighbor.isCity and neighbor.isNeutral))
+                    step = (army_delta, cap_delta, next_indices)
+                    tile_steps[tile_index] = step
+                army_delta, cap_delta, next_indices = step
+                next_net = state.net_army + army_delta
+                next_cap = state.cap_points + cap_delta
+                for next_index in next_indices:
+                    if next_depth > choke_budget[next_index]:
                         continue
-                    next_index = next_tile.tile_index
-                    if (
-                        next_depth > choke_budget[next_index]
-                        or next_depth > max_depth
-                    ):
-                        continue
-                    if (
-                        claimed_source_bits[next_index]
-                        & source_bit
-                    ):
+                    if claimed_source_bits[next_index] & source_bit:
                         continue
                     # Tests/test_ArmyInterception.py::ArmyInterceptionTests.test_should_intercept_enemy_24_instead_of_moving_down_away
                     # (live Nlre3Gi9F t72): V1's prioFunc monotonicity gate previously rejected
@@ -1493,24 +1423,6 @@ class ArmyInterceptorV2:
             states_by_depth,
             choke_search_depths,
             max_depth)
-        diag_choke_parts = []
-        for diag_choke, diag_sdepth in choke_search_depths.items():
-            diag_per_depth = []
-            for diag_d in range(1, min(diag_sdepth, len(states_by_depth) - 1) + 1):
-                diag_states = states_by_depth[diag_d].get(diag_choke.tile_index)
-                if diag_states:
-                    diag_per_depth.append(
-                        f'd{diag_d}['
-                        + ','.join(
-                            f'{candidate_sources[s.source_index].x},'
-                            f'{candidate_sources[s.source_index].y}'
-                            for s in diag_states)
-                        + ']')
-            diag_choke_parts.append(
-                f'{diag_choke.x},{diag_choke.y}:{"|".join(diag_per_depth)}')
-        logbook.error(
-            f'INTV2WAVE @{interception.target_tile} '
-            + ' '.join(diag_choke_parts))
         # Ownership/damage scoring used to pick a handful of sources;
         # every candidate source now participates in one shared wave,
         # so the scores are reported as zeros for shadow diagnostics.
@@ -1522,6 +1434,132 @@ class ArmyInterceptorV2:
             states_by_depth=states_by_depth,
             alternates_by_depth=alternates_by_depth,
         )
+
+    def build_backward_friendly_multi_source_matrix(
+        self,
+        interception: ArmyInterception,
+        reach: ThreatReachMatrix,
+        choke_depths: dict[Tile, int],
+        positions_by_turn: list[tuple[float, float] | None],
+    ) -> FriendlyMultiSourceMatrix:
+        """Search toward sources from timed concrete contact windows at existing chokes.
+
+        This keeps one suffix per same tile at each exact depth. That is an
+        approximation: differently shaped visited sets or army requirements
+        can dominate each other depending on the eventual source, so the
+        default remains the forward wave until broader coverage is proven.
+        """
+        game_map = self.v1.map
+        tiles = reach.tiles_by_index
+        sources = reach.candidate_sources
+        by_tile = {t.tile_index: i for i, t in enumerate(sources)}
+        budget = reach.choke_budget.budget
+        links = [
+            tuple(
+                n.tile_index for n in t.movable
+                if not n.isObstacle
+                and not (n.isCity and n.isNeutral)
+                and budget[n.tile_index] >= 0)
+            for t in tiles
+        ]
+        friendly = [game_map.is_tile_friendly(t) for t in tiles]
+        delta = [
+            t.army - 1 if ours else -t.army - 1
+            for ours, t in zip(friendly, tiles)
+        ]
+        caps = [
+            0 if ours else 1 if t.isNeutral else 2
+            for ours, t in zip(friendly, tiles)
+        ]
+        latest = [0] * len(tiles)
+        for threat in interception.threats:
+            for turn, node in enumerate(threat.path):
+                index = node.tile.tile_index
+                if turn == 0:
+                    if not game_map.has_slippery:
+                        latest[index] = max(latest[index], 1)
+                    continue
+                for contact in (index, *links[index]):
+                    latest[contact] = max(latest[contact], turn)
+                    if turn > 1:
+                        for hop in links[contact]:
+                            latest[hop] = max(latest[hop], turn - 1)
+
+        layers: list[dict[int, list[V2WaveState]]] = [
+            {}
+            for _ in range(reach.max_depth + 1)
+        ]
+        selected: set[int] = set()
+        for choke, choke_depth in choke_depths.items():
+            endpoint = choke.tile_index
+            cap = min(choke_depth, reach.max_depth, latest[endpoint])
+            # Contact can be a valuable losing trade. Only intermediate tiles
+            # must be captured strongly enough to continue the route.
+            frontier = {
+                endpoint: V2ReverseSuffix(
+                    endpoint, None, 1 << endpoint, 0, 1 + delta[endpoint], 0)
+            }
+            for depth in range(1, cap + 1):
+                following: dict[int, V2ReverseSuffix] = {}
+                for index, suffix in frontier.items():
+                    need = max(1, suffix.need - delta[index])
+                    acc = suffix.delta + delta[index]
+                    points = suffix.caps + caps[index]
+                    key = (need, -acc, points)
+                    for prev in links[index]:
+                        bit = 1 << prev
+                        if suffix.visited & bit:
+                            continue
+                        before = following.get(prev)
+                        if before is None or key < (
+                            before.need, -before.delta, before.caps
+                        ):
+                            following[prev] = V2ReverseSuffix(
+                                prev,
+                                suffix,
+                                suffix.visited | bit,
+                                acc,
+                                need,
+                                points)
+                frontier = following
+                if not frontier:
+                    break
+                top: list[tuple[tuple[int, int, int], int, V2ReverseSuffix]] = []
+                for index, suffix in frontier.items():
+                    source_idx = by_tile.get(index)
+                    if source_idx is None or tiles[index].army - 1 < suffix.need:
+                        continue
+                    before_end = (
+                        tiles[index].army - 1 + suffix.delta - delta[endpoint])
+                    cap_before_end = suffix.caps - caps[endpoint]
+                    rank = (
+                        before_end - cap_before_end,
+                        -cap_before_end,
+                        before_end)
+                    top.append((rank, source_idx, suffix))
+                top.sort(key=lambda pick: (pick[0], -pick[1]), reverse=True)
+                for _, source_idx, suffix in top[:2]:
+                    selected.add(source_idx)
+                    state = V2WaveState(
+                        suffix.index, 0, source_idx, 0, 0, None)
+                    next_suffix = suffix.next
+                    while next_suffix is not None:
+                        state = V2WaveState(
+                            next_suffix.index,
+                            state.depth + 1,
+                            source_idx,
+                            state.net_army + delta[state.tile_index],
+                            state.cap_points + caps[state.tile_index],
+                            state)
+                        next_suffix = next_suffix.next
+                    layers[depth].setdefault(endpoint, []).append(state)
+
+        return FriendlyMultiSourceMatrix(
+            sources,
+            [0.0] * len(sources),
+            sorted(selected),
+            layers,
+            [{} for _ in layers])
 
     def _v1_wave_parent_pop_key(
         self,
@@ -2202,8 +2240,6 @@ class ArmyInterceptorV2:
                         max_dict,
                     ))
 
-        negative_indexes = (
-            interception.positive_threat_subsegment_negative_tile_indexes)
         paths_by_dist: dict[int, list[int]] = {}
         # V1 iterates its recorded table in insertion order (ascending dist).
         for dist, record in recorded.items():
@@ -2222,19 +2258,6 @@ class ArmyInterceptorV2:
             while walk_index != NO_PARENT:
                 tile_indices.append(walk_index)
                 walk_index = visited_parent[walk_index]
-            endpoint_tile = tiles_by_index[endpoint_index]
-            if endpoint_tile in negative_indexes:
-                all_in_set = True
-                for threat in interception.threats:
-                    if endpoint_tile not in threat.path.tileSet:
-                        all_in_set = False
-                        break
-                if all_in_set:
-                    continue
-                army_fact = (
-                    interception.base_threat_army * (dist + 1)) // (dist + 2)
-                if endpoint_tile.army < army_fact:
-                    continue
             paths_by_dist[dist] = tile_indices
         return paths_by_dist
 
@@ -2574,7 +2597,8 @@ class ArmyInterceptorV2:
                     not candidate_eval.entries
                     and candidate_eval.skip_reason in (
                         'unsplittable_blocked_destination',
-                        'best_case_intercept_1000')
+                        'best_case_intercept_1000',
+                        'unsafe_general_source')
                 ):
                     # V1's heap commits arbitrarily among equal-key
                     # pushes, so when the winner's path is gate-rejected
@@ -3391,6 +3415,20 @@ class ArmyInterceptorV2:
         if should_split:
             move_half_flags[0] = True
 
+        if source_tile.isGeneral and not should_delay:
+            safety_path = self.build_path_from_tile_indices(tiles_by_index, tile_indices)
+            for node, move_half in zip(safety_path, move_half_flags):
+                node.move_half = move_half
+            if not self.v1._is_general_source_intercept_safe(
+                    context.interception, safety_path, context.turns_left_in_cycle, 0):
+                return V2NativeCandidateEval(
+                    candidate=candidate,
+                    tile_indices=tile_indices,
+                    move_half_flags=move_half_flags,
+                    entries=[],
+                    evaluation_continued=True,
+                    skip_reason='unsafe_general_source')
+
         intercept_info = context.interception.common_intercept_chokes[
             candidate.choke_tile]
         turns_used_with_recap += intercept_info.max_extra_moves_to_capture
@@ -3583,6 +3621,11 @@ class ArmyInterceptorV2:
         test_should_collect_city_army_after_round_end_before_general_intercept.
         """
         enemy_tiles = threat_data.enemy_tiles
+        # Tests/test_ArmyInterception.py::ArmyInterceptionTests.test_should_never_consider_intercepting_parallel_to_be_better_than_literally_hitting_the_tile:
+        # Normal move dependencies make this a real first-turn hit, not a same-layer guess.
+        if (not self.v1.map.has_slippery and len(tiles) == 2 and tiles[1] is enemy_tiles[0]
+                and (len(enemy_tiles) == 1 or enemy_tiles[1] is not tiles[0])):
+            return V2NativeCollisionResult(0, enemy_tiles[0].army, tiles[0].army - 1, 1, 1)
         enemy_prefix = threat_data.enemy_prefix_army
         enemy_last_index = len(enemy_tiles) - 1
         path_last_index = len(tiles) - 1
@@ -3629,9 +3672,8 @@ class ArmyInterceptorV2:
         direct_concrete_index = -1
         direct_concrete_enemy_physical = 0
         direct_concrete_friendly = 0
-        same_tile_index = -1
-        same_tile_enemy_physical = 0
-        same_tile_friendly = 0
+        direct_concrete_turn = 1000
+        fallback_intercept_estimated = False
 
         i = 0
         enemy_index = 0
@@ -3682,48 +3724,30 @@ class ArmyInterceptorV2:
                     closest_friendly = friendly_army
                     closest_enemy_physical = enemy_physical
 
-            if i == 0:
-                if (
-                    tiles_at_dist
-                    and len(tiles_at_dist) == 1
-                    and path_last_index == 1
-                    and tiles[1] is tiles_at_dist[0]
-                ):
-                    worst_case = min(i + 1, worst_case)
-                    best_case = min(i + 1, best_case)
-                    direct_intercept = True
-            elif tiles_at_dist:
-                all_in_movable = len(tiles_at_dist) < 4
+            # Tests/test_ArmyInterception.py::ArmyInterceptionTests.test_should_delay_intercept_instead_of_chasing_upward:
+            # Only the concrete enemy path can certify synchronized contact.
+            if i > 0 and tile is enemy_tiles[enemy_index]:
+                best_case = min(i, best_case)
+                worst_case = i
+                if team_ids[tile.player] == friendly_team:
+                    enemy_physical = enemy_physical_before
+                    friendly_army = friendly_before + tile.army
+                direct_intercept = True
+            elif i > 0 and tile in enemy_tiles[enemy_index].movable and direct_concrete_index < 0:
+                direct_concrete_index = enemy_index
+                direct_concrete_enemy_physical = enemy_physical
+                direct_concrete_friendly = friendly_army
+                direct_concrete_turn = i + 1
+
+            if i > 0 and tiles_at_dist:
                 found_at_dist = False
                 for dist_tile in tiles_at_dist:
                     if tile in dist_tile.movable:
                         # hasPrio is hardcoded True in V1, so offs stays 1.
                         best_case = min(best_case, i + 1)
-                        if (
-                            dist_tile is enemy_tiles[i]
-                            and direct_concrete_index < 0
-                        ):
-                            direct_concrete_index = i
-                            direct_concrete_enemy_physical = enemy_physical
-                            direct_concrete_friendly = friendly_army
                     elif dist_tile is tile:
                         found_at_dist = True
-                        if (
-                            i == path_last_index
-                            and team_ids[tile.player] == friendly_team
-                        ):
-                            # Same-tile friendly collision: our move lands
-                            # first and reinforces the tail garrison, so the
-                            # defending army includes the full tile army.
-                            same_tile_index = i
-                            same_tile_enemy_physical = enemy_physical_before
-                            same_tile_friendly = friendly_before + tile.army
-                        if len(tiles_at_dist) == 1:
-                            direct_intercept = True
-                            worst_case = min(i, worst_case)
                         best_case = min(best_case, i)
-                    elif all_in_movable:
-                        all_in_movable = False
 
                 if (
                     not found_at_dist
@@ -3733,9 +3757,6 @@ class ArmyInterceptorV2:
                     if threat_dist > 0:
                         best_case = min(best_case, threat_dist)
 
-                if all_in_movable:
-                    offs = 0 if direct_intercept else 1
-                    worst_case = min(i + offs, worst_case)
 
             if direct_intercept:
                 if (
@@ -3750,26 +3771,18 @@ class ArmyInterceptorV2:
                         f'SHOULD DROP THIS IMMEDIATELY FROM INTERCEPT OUTPUT! '
                         f'{tile}, interceptPath '
                         f'{tiles[0]}..{tiles[path_last_index]}')
+                enemy_index += 1
                 break
 
             enemy_index += 1
             i += 1
 
-        # Scenario 1: same-tile direct collision at the candidate tail.
-        if (
-            worst_case == 1000
-            and best_case < 1000
-            and closest_index >= 0
-            and tiles[closest_index] is tiles[path_last_index]
-        ):
-            worst_case = best_case
-            if same_tile_index >= 0:
-                enemy_physical = same_tile_enemy_physical
-                friendly_army = same_tile_friendly
 
         # Scenario 2a: concrete movable-adjacent collision while synchronized.
         if worst_case == 1000 and direct_concrete_index >= 0:
-            worst_case = best_case
+            worst_case = direct_concrete_turn
+            best_case = min(best_case, worst_case)
+            turns_left = turns_left_in_cycle - worst_case
             enemy_physical = direct_concrete_enemy_physical
             friendly_army = direct_concrete_friendly
             enemy_intercept_index = direct_concrete_index
@@ -3778,19 +3791,44 @@ class ArmyInterceptorV2:
         # Scenario 2b: friendly waits at tail; enemy walks until adjacent.
         if worst_case == 1000 and enemy_index <= enemy_last_index:
             tail_tile = tiles[path_last_index]
+            tail_step = (
+                self.v1._get_concrete_intercept_tail_step(tail_tile, enemy_tiles[enemy_index], friendly_army, tiles)
+                if i > path_last_index and i + 1 < turns_left_in_cycle else None)
             waiting_index = enemy_index
             waiting_physical = enemy_physical
             waiting_turn = i
+            first_waiting_turn = waiting_turn
             while (
                 waiting_index <= enemy_last_index
                 and waiting_turn < turns_left_in_cycle
             ):
+                before_enemy_army = waiting_physical
                 waiting_physical = enemy_prefix[waiting_index]
-                if tail_tile in enemy_tiles[waiting_index].movable:
+                same_tile = tail_tile is enemy_tiles[waiting_index]
+                if same_tile or tail_tile in enemy_tiles[waiting_index].movable:
+                    if same_tile:
+                        waiting_physical = before_enemy_army
+                        friendly_army += 1
                     best_case = waiting_turn
                     worst_case = waiting_turn
                     turns_left = turns_left_in_cycle - waiting_turn
                     enemy_physical = waiting_physical
+                    enemy_intercept_index = waiting_index
+                    enemy_index = waiting_index + 1
+                    break
+                if tail_step is not None and waiting_turn == first_waiting_turn:
+                    step_tile, step_army = tail_step
+                    contact_turn = waiting_turn + 1
+                    if step_tile is enemy_tiles[waiting_index]:
+                        contact_turn = waiting_turn
+                        if team_ids[step_tile.player] == friendly_team:
+                            waiting_physical = before_enemy_army
+                            step_army += 1
+                    best_case = contact_turn
+                    worst_case = contact_turn
+                    turns_left = turns_left_in_cycle - contact_turn
+                    enemy_physical = waiting_physical
+                    friendly_army = step_army
                     enemy_intercept_index = waiting_index
                     enemy_index = waiting_index + 1
                     break
@@ -3836,7 +3874,7 @@ class ArmyInterceptorV2:
             if feasible_catch:
                 fallback_turn = closest_index + extra_enemy_moves
                 best_case = fallback_turn
-                worst_case = fallback_turn
+                fallback_intercept_estimated = True
                 turns_left = turns_left_in_cycle - fallback_turn
                 friendly_army = closest_friendly
                 enemy_physical = enemy_prefix[fallback_index]
@@ -3850,7 +3888,12 @@ class ArmyInterceptorV2:
         # so prefix indexing would incorrectly re-add skipped enemy nodes.
         threat_players = threat_data.threat_players
         turns_used = turns_left_in_cycle - turns_left
-        while turns_used < worst_case and enemy_index <= enemy_last_index:
+        drain_end_turn = -1
+        if worst_case < 1000:
+            drain_end_turn = worst_case
+        elif not fallback_intercept_estimated:
+            drain_end_turn = 1000
+        while turns_used < drain_end_turn and enemy_index <= enemy_last_index:
             turns_used += 1
             turns_left -= 1
             enemy_tile = enemy_tiles[enemy_index]

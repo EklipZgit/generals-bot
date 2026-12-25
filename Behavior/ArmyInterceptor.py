@@ -1,13 +1,22 @@
 from __future__ import annotations
 
-import itertools
+import math
 import typing
 from collections import deque
 
 import logbook
 
 import DebugHelper
-import SearchUtils
+from ArmyAnalyzer import ArmyAnalyzer
+from BoardAnalyzer import BoardAnalyzer
+from DangerAnalyzer import ThreatObj, ThreatType
+from Interfaces.TilePlanInterface import PathMove
+from Models import Move
+from Path import Path
+from Strategy import OpponentTracker
+from ViewInfo import TargetStyle
+from base.client.map import MapBase, Tile
+
 from Behavior.ArmyInterceptionModels import (
     DEBUG_BYPASS_BAD_INTERCEPTIONS,
     GENERAL_CAP_VALUE,
@@ -25,16 +34,281 @@ from Behavior.ArmyInterceptionModels import (
     ThreatValueInfo,
     get_contiguous_target_recapture_capacity,
 )
-from Behavior.ArmyInterceptorV2 import ArmyInterceptorV2
-from ArmyAnalyzer import ArmyAnalyzer
-from BoardAnalyzer import BoardAnalyzer
-from DangerAnalyzer import ThreatObj, ThreatType, DangerAnalyzer
-from Interfaces.TilePlanInterface import PathMove
-from Models import Move
-from Path import Path
-from Strategy import OpponentTracker
-from ViewInfo import TargetStyle
-from base.client.map import MapBase, Tile
+
+
+class EnemyBranch(object):
+    """One concrete forward-simulated enemy path branch from a threat source."""
+
+    __slots__ = (
+        'threat',
+        'threat_value_info',
+        'enemy_player',
+        'tiles',
+        'nodes',
+        'enemy_army',
+        'step_gain',
+        'step_defense',
+        'step_regen',
+        'step_hostile',
+        'damage_at_step',
+        'cum_damage',
+        'total_damage',
+        'effective_turns',
+        'damage_limit',
+        'is_kill_general',
+        'is_kill_city',
+    )
+
+    def __init__(
+            self,
+            threat: ThreatObj,
+            threat_value_info: ThreatValueInfo,
+            enemy_player: int,
+            tiles: typing.List[Tile],
+            nodes: typing.List[PathMove],
+            enemy_army: typing.List[int],
+            step_gain: typing.List[float],
+            step_defense: typing.List[int],
+            step_regen: typing.List[int],
+            step_hostile: typing.List[bool],
+            damage_at_step: typing.List[float],
+            cum_damage: typing.List[float],
+            total_damage: float,
+            effective_turns: int,
+            damage_limit: int,
+            is_kill_general: bool,
+            is_kill_city: bool,
+    ):
+        self.threat: ThreatObj = threat
+        self.threat_value_info: ThreatValueInfo = threat_value_info
+        self.enemy_player: int = enemy_player
+        self.tiles: typing.List[Tile] = tiles
+        self.nodes: typing.List[PathMove] = nodes
+        self.enemy_army: typing.List[int] = enemy_army
+        self.step_gain: typing.List[float] = step_gain
+        self.step_defense: typing.List[int] = step_defense
+        self.step_regen: typing.List[int] = step_regen
+        self.step_hostile: typing.List[bool] = step_hostile
+        self.damage_at_step: typing.List[float] = damage_at_step
+        self.cum_damage: typing.List[float] = cum_damage
+        self.total_damage: float = total_damage
+        self.effective_turns: int = effective_turns
+        self.damage_limit: int = damage_limit
+        self.is_kill_general: bool = is_kill_general
+        self.is_kill_city: bool = is_kill_city
+
+
+class ReverseSuffix(object):
+    """Backward time-expanded suffix from a tile to a concrete enemy contact seed."""
+
+    __slots__ = (
+        'tile',
+        'next',
+        'depth',
+        'visited_mask',
+        'delta_army',
+        'route_econ',
+        'required',
+        'required_free',
+        'cap_points',
+        'deadline',
+        'contact_tile',
+        'move_half',
+        'army_rank_key',
+        'econ_rank_key',
+        'deadline_rank_key',
+    )
+
+    def __init__(
+            self,
+            tile: Tile,
+            next: ReverseSuffix | None,
+            depth: int,
+            visited_mask: int,
+            delta_army: float,
+            route_econ: float,
+            required: int,
+            required_free: int,
+            cap_points: float,
+            deadline: int,
+            contact_tile: Tile,
+            move_half: bool = False,
+    ):
+        self.tile: Tile = tile
+        self.next: ReverseSuffix | None = next
+        self.depth: int = depth
+        self.visited_mask: int = visited_mask
+        self.delta_army: float = delta_army
+        self.route_econ: float = route_econ
+        self.required: int = required
+        self.required_free: int = required_free
+        self.cap_points: float = cap_points
+        self.deadline: int = deadline
+        self.contact_tile: Tile = contact_tile
+        self.move_half: bool = move_half
+        self.army_rank_key: typing.Tuple[int, int, float, float] = (
+            required,
+            required_free,
+            -delta_army,
+            -route_econ,
+        )
+        self.econ_rank_key: typing.Tuple[float, int, float] = (
+            -(route_econ + 0.05 * delta_army),
+            required,
+            -delta_army,
+        )
+        self.deadline_rank_key: typing.Tuple[int, int, float, float] = (
+            deadline,
+            required,
+            -delta_army,
+            -route_econ,
+        )
+
+
+class RouteCandidate(object):
+    """A concrete friendly route emitted by the backward search."""
+
+    __slots__ = (
+        'source',
+        'tiles',
+        'move_half_flags',
+        'depth',
+        'contact_tile',
+        'deadline',
+        'route_econ',
+        'delta_army',
+        'required',
+        'first_move_half',
+    )
+
+    def __init__(
+            self,
+            source: Tile,
+            tiles: typing.List[Tile],
+            move_half_flags: typing.List[bool],
+            depth: int,
+            contact_tile: Tile,
+            deadline: int,
+            route_econ: float,
+            delta_army: float,
+            required: int,
+            first_move_half: bool = False,
+    ):
+        self.source: Tile = source
+        self.tiles: typing.List[Tile] = tiles
+        self.move_half_flags: typing.List[bool] = move_half_flags
+        self.depth: int = depth
+        self.contact_tile: Tile = contact_tile
+        self.deadline: int = deadline
+        self.route_econ: float = route_econ
+        self.delta_army: float = delta_army
+        self.required: int = required
+        self.first_move_half: bool = first_move_half
+
+
+class BranchCollisionResult(object):
+    """Exact concrete-branch collision outcome used by scoring and BotDefense."""
+
+    __slots__ = (
+        'collided',
+        'hit_turn',
+        'enemy_hit_index',
+        'enemy_resume_index',
+        'friendly_hit_index',
+        'friendly_army_at_intercept',
+        'enemy_physical_army_at_intercept',
+        'friendly_remaining',
+        'enemy_remaining',
+        'route_econ',
+        'blocked_damage',
+        'residual_damage',
+        'damage_before_hit',
+        'enemy_trail_tiles',
+        'contact_tile',
+    )
+
+    def __init__(self):
+        self.collided: bool = False
+        self.hit_turn: int = 1000
+        self.enemy_hit_index: int = -1
+        self.enemy_resume_index: int = -1
+        self.friendly_hit_index: int = -1
+        self.friendly_army_at_intercept: int = 0
+        self.enemy_physical_army_at_intercept: int = 0
+        self.friendly_remaining: int = 0
+        self.enemy_remaining: int = 0
+        self.route_econ: float = 0.0
+        self.blocked_damage: float = 0.0
+        self.residual_damage: float = 0.0
+        self.damage_before_hit: float = 0.0
+        self.enemy_trail_tiles: int = 0
+        self.contact_tile: Tile | None = None
+
+
+class ActionBranchEval(object):
+    """One first-action evaluation against one enemy branch."""
+
+    __slots__ = (
+        'collision',
+        'candidate',
+        'payoff',
+        'recap_turns',
+        'contact_turn',
+        'route_econ',
+        'residual_damage',
+        'total_enemy_damage',
+        'blocked_damage',
+        'friendly_remaining',
+        'enemy_remaining',
+        'base_len',
+    )
+
+    def __init__(
+            self,
+            collision: BranchCollisionResult,
+            candidate: RouteCandidate,
+            payoff: float,
+            recap_turns: int,
+            contact_turn: int,
+            route_econ: float,
+            residual_damage: float,
+            total_enemy_damage: float,
+            blocked_damage: float,
+            friendly_remaining: int,
+            enemy_remaining: int,
+            base_len: int,
+    ):
+        self.collision: BranchCollisionResult = collision
+        self.candidate: RouteCandidate = candidate
+        self.payoff: float = payoff
+        self.recap_turns: int = recap_turns
+        self.contact_turn: int = contact_turn
+        self.route_econ: float = route_econ
+        self.residual_damage: float = residual_damage
+        self.total_enemy_damage: float = total_enemy_damage
+        self.blocked_damage: float = blocked_damage
+        self.friendly_remaining: int = friendly_remaining
+        self.enemy_remaining: int = enemy_remaining
+        self.base_len: int = base_len
+
+
+class FirstAction(object):
+    """A grouped first move/split action scored by the 1-ply minimax."""
+
+    __slots__ = (
+        'source',
+        'first_dest',
+        'move_half',
+        'routes',
+        'heuristic',
+    )
+
+    def __init__(self, source: Tile, first_dest: Tile, move_half: bool, routes: typing.List[RouteCandidate], heuristic: float):
+        self.source: Tile = source
+        self.first_dest: Tile = first_dest
+        self.move_half: bool = move_half
+        self.routes: typing.List[RouteCandidate] = routes
+        self.heuristic: float = heuristic
 
 
 class ArmyInterceptor(object):
@@ -44,8 +318,9 @@ class ArmyInterceptor(object):
         'log_debug',
         'log_eval_debug',
         'use_v2_interception',
-        'v2',
         'view_info',
+        '_collision_memo',
+        '_recap_capacity_memo',
     )
 
     def __init__(
@@ -61,8 +336,9 @@ class ArmyInterceptor(object):
         self.log_debug: bool = useDebugLogging
         self.log_eval_debug: bool = useDebugLogging and DebugHelper.IS_DEBUG_OR_UNIT_TEST_MODE
         self.use_v2_interception: bool = useV2Interception
-        self.v2: ArmyInterceptorV2 = ArmyInterceptorV2(self)
         self.view_info = viewInfo
+        self._collision_memo: typing.Dict[typing.Tuple, BranchCollisionResult] = {}
+        self._recap_capacity_memo: typing.Dict[typing.Tuple, int] = {}
 
     def get_interception_plan(
         self,
@@ -73,587 +349,33 @@ class ArmyInterceptor(object):
         contestableEnemyCities: typing.Iterable[Tile] | None = None,
         excludedSourceTiles: frozenset[Tile] = frozenset(),
     ) -> ArmyInterception | None:
+        """Build the unified concrete-branch interception plan for one threat source."""
         threatValues, ignoredThreats = self._prune_threats_to_valuable_threat_info(threats, turnsLeftInCycle)
-        if opponentTracker is None:
-            opponentTracker = OpponentTracker(self.map)
-            opponentTracker.analyze_turn(threats[0].threatPlayer)
-
         if len(threatValues) == 0:
             return None
 
-        # Tests/test_Defense.py::DefenseTests.test_should_not_move_general_toward_incoming_eight:
-        # A lethal threat was priced with the general's garrison in place. Do not
-        # let an intercept against that stack spend the same army from the general.
-        general = self.map.generals[self.map.player_index]
-        if general is not None and any(
-                threat.threatType == ThreatType.Kill
-                and threat.threatValue > 0
-                and threat.path.tail.tile == general
-                for threat in threats):
-            excludedSourceTiles = excludedSourceTiles.union((general,))
-
         interception = ArmyInterception(threatValues, ignoredThreats)
         interception.excluded_source_tiles = excludedSourceTiles
+        interception.base_threat_army = self._get_threats_army_amount(interception.threats)
         interception.distance_from_threat_to_contestable_en_city = self._get_distance_from_threat_to_contestable_enemy_city(
             interception,
             contestableEnemyCities,
         )
-        if self.log_debug:
-            logbook.info(
-                f'contestable city intercept distance for threat {interception.best_enemy_threat.threat.path.start.tile}->{interception.best_enemy_threat.threat.path.tail.tile}: '
-                f'{interception.distance_from_threat_to_contestable_en_city}')
-
-        interception.common_intercept_chokes = self.get_shared_chokes(interception.threat_values, interception)
-        threatMovable = [t for t in interception.target_tile.movableNoObstacles]
-        if len(interception.common_intercept_chokes) <= len(threatMovable):
-            countMightBeMovable = len(threatMovable) - len(interception.common_intercept_chokes)
-            for mv in threatMovable:
-                if mv in interception.common_intercept_chokes:
-                    countMightBeMovable -= 1
-
-            if countMightBeMovable == 0:
-                # TODO do something with this info...?
-                logbook.warning(f'ALL of the {len(interception.common_intercept_chokes)} common intercept chokes were only one tile adjacent to the threat. Should probably re-evaluate which threats we care about, then...?')
-
-        interception.base_threat_army = self._get_threats_army_amount(threats)
-        # potentialRecaptureArmyInterceptTable = self._get_potential_intercept_table(turnsLeftInCycle, interception.base_threat_army)
-        interception.intercept_options = self._get_intercept_plan_options(interception, turnsLeftInCycle, opponentTracker, otherThreatsBlockingTiles)
-        if len(interception.intercept_options) == 0:
-            logbook.warning(f'No intercept options found, retrying shared chokes but being more lenient filtering out threats')
-            # try again, more friendly
-            altThreatValues = [t for t in threatValues if t.threat.path.get_first_move().dest != t.threat.path.start.tile.delta.fromTile]
-            if len(threatValues) > len(altThreatValues) > 0:
-                newIgnored = [t.threat for t in threatValues if t not in altThreatValues]
-                newIgnored.extend(ignoredThreats)
-                interception = ArmyInterception(altThreatValues, newIgnored)
-                interception.excluded_source_tiles = excludedSourceTiles
-
-                interception.common_intercept_chokes = self.get_shared_chokes(interception.threat_values, interception)
-
-                interception.base_threat_army = self._get_threats_army_amount(interception.threats)
-
-                interception.intercept_options = self._get_intercept_plan_options(interception, turnsLeftInCycle, opponentTracker, otherThreatsBlockingTiles)
-
-        if len(interception.intercept_options) == 0:
-            logbook.warning(f'No intercept options found, retrying non-middlest positive-depth intercept points')
-            interception.intercept_options = self._get_intercept_plan_options(
-                interception,
-                turnsLeftInCycle,
-                opponentTracker,
-                otherThreatsBlockingTiles,
-                includeNonMiddlestPositiveDepthFallback=True)
-
-        if len(interception.intercept_options) == 0:
-            # Tests/test_Defense.py::DefenseTests.test_should_not_split_intercept_army_and_should_retake_cities:
-            # when the threat's projected route diverges from our stack's corridor, the normal
-            # 'moving away from the threat' search-direction prune makes our big stacks unreachable
-            # as intercept sources and the plan returns zero options - the defense gather then owns
-            # the stack and pulls it backward or donates doomed garrisons forward while real
-            # same-turn collisions on the enemy's own path (e.g. 5,7->5,6..5,2 vs a row-2 route)
-            # are never even enumerated. As a last resort, retry with the direction prune relaxed:
-            # it only ADDS candidate paths, and the honest collision evaluation still decides
-            # whether each catch is real - strictly better than handing moves to the gather.
-            logbook.warning(f'No intercept options found, retrying with relaxed intercept search direction for divergent threat routes')
-            interception.intercept_options = self._get_intercept_plan_options(
-                interception,
-                turnsLeftInCycle,
-                opponentTracker,
-                otherThreatsBlockingTiles,
-                includeNonMiddlestPositiveDepthFallback=True,
-                relaxedSearchDirection=True)
-
-        self._reroute_intercept_options_through_enemy_land(interception, turnsLeftInCycle, otherThreatsBlockingTiles)
-
+        interception.intercept_options = self._get_intercept_plan_options(
+            interception,
+            turnsLeftInCycle,
+            opponentTracker,
+            otherThreatsBlockingTiles,
+        )
         return interception
 
-    def _reroute_intercept_options_through_enemy_land(
-        self,
-        interception: ArmyInterception,
-        turnsLeftInCycle: int,
-        otherThreatsBlockingTiles: typing.Dict[Tile, ThreatBlockInfo] | None,
-    ):
-        """Post-process the final intercept options, re-routing their paths through enemy land
-        when the kill has army to spare.
-
-        Tests/test_ArmyInterception.py::ArmyInterceptionTests.test_should_delay_a_move_to_guarantee_intercept:
-        the intercept path search (V1 prioFunc and the V2 wave slot key alike) intentionally
-        maximizes gathered army at equal length, so chase paths route through friendly tiles
-        (15,10->15,9->14,9) instead of grabbing enemy land on the way (15,10->14,10->14,9).
-        This runs at the END of intercept plan building rather than during candidate evaluation
-        so neither engine's selection math is disturbed: the substituted path only replaces the
-        option when the collision sim proves it still 'meets the threat the same' - kill preserved
-        (enemy army at intercept still <= 0) at identical best/worst-case intercept turns - making
-        the detour captures pure profit. The option econValue is updated by the raw path-econ
-        delta so cross-system arbitration credits the extra captures.
-        """
-        for opt in interception.intercept_options.values():
-            if opt.intercepting_army_remaining > -6:
-                # 6 army of slack covers a couple of capture hops (each substitution roughly swaps
-                # a friendly gather of +1..2 for a capture cost of -1..2); marginal kills keep the
-                # army-maximizing path untouched.
-                continue
-            reroutedPath = self._reroute_intercept_path_through_enemy_land(interception, opt.path, otherThreatsBlockingTiles)
-            if reroutedPath is None:
-                continue
-            (
-                reroutedInterceptTile,
-                reroutedBlockedDamage,
-                reroutedEnemyArmyLeft,
-                reroutedEnemyArmyCollided,
-                reroutedBestCase,
-                reroutedWorstCase
-            ) = self._get_value_of_threat_blocked(interception, reroutedPath, interception.best_enemy_threat, turnsLeftInCycle)
-            if (reroutedEnemyArmyLeft <= 0
-                    and reroutedBestCase == opt.best_case_intercept_moves
-                    and reroutedWorstCase == opt.worst_case_intercept_moves):
-                # Tests/test_ArmyInterception.py::ArmyInterceptionTests.test_should_delay_a_move_to_guarantee_intercept:
-                # the rerouted path strictly dominates the original (same kill at the same turns, plus
-                # the detour captures), so it replaces the option outright rather than competing with it -
-                # and the option's econValue must credit the extra captures or the intercept underbids
-                # against expansion/gather plans in cross-system arbitration. Everything else in the value
-                # composition (blocked damage, sparse bonus, -0.06*baseLen, recap-turn structure) is a
-                # function of the threat coverage and path length/timing, which the validation above
-                # guarantees identical, so the honest delta is exactly the difference in raw path capture
-                # econ. Both raw values are computed with identical args so any constant offsets cancel.
-                origRawValueNoRecap = self._get_path_econ_values_for_player(
-                    opt.path,
-                    searchingPlayer=self.map.player_index,
-                    targetPlayer=interception.threats[0].threatPlayer,
-                    turnsLeftInCycle=turnsLeftInCycle,
-                    friendlyRemainingArmy=0 - opt.intercepting_army_remaining)[3]
-                reroutedRawValueNoRecap = self._get_path_econ_values_for_player(
-                    reroutedPath,
-                    searchingPlayer=self.map.player_index,
-                    targetPlayer=interception.threats[0].threatPlayer,
-                    turnsLeftInCycle=turnsLeftInCycle,
-                    friendlyRemainingArmy=0 - reroutedEnemyArmyLeft)[3]
-                opt.econValue += reroutedRawValueNoRecap - origRawValueNoRecap
-                opt.path = reroutedPath
-                opt.intercepting_army_remaining = reroutedEnemyArmyLeft
-                opt.friendly_army_reaching_intercept = reroutedEnemyArmyCollided - reroutedEnemyArmyLeft
-                # the option's tileList/tileSet derive lazily from the path; drop any already-built
-                # caches so they recompute against the rerouted path.
-                opt._tileList = None
-                opt._tileSet = None
-            elif self.log_debug:
-                logbook.info(
-                    f'interceptor enemy-land reroute rejected {str(reroutedPath)} ear {reroutedEnemyArmyLeft} vs {opt.intercepting_army_remaining}'
-                    f' bct {reroutedBestCase} vs {opt.best_case_intercept_moves} wct {reroutedWorstCase} vs {opt.worst_case_intercept_moves}')
-
-    def get_shared_chokes(
-            self,
-            threats: typing.List[ThreatValueInfo],
-            interceptData: ArmyInterception,
-    ) -> typing.Dict[Tile, InterceptPointTileInfo]:
-        commonChokesCounts: typing.Dict[Tile, int] = {}
-        # commonChokesCombinedTurnOffsets: typing.Dict[Tile, int] = {}
-        commonMinDelayTurns = {}
-        commonMaxExtraMoves = {}
-        # Tests/test_ArmyInterception.py::ArmyInterceptionTests.test_should_intercept_enemy_24_instead_of_moving_down_away
-        # (live Nlre3Gi9F t72): per-tile search deadlines must be aggregated separately for tiles a
-        # threat's concrete shortest path actually passes THROUGH (direct) versus tiles merely
-        # adjacent to that path (staging/coverage). The branches of a threat fan are mutually
-        # exclusive - the enemy walks exactly one of them - so a divergent branch that never steps
-        # on a tile must not bottom out that tile's search budget: at t72 the westbound 6,11 econ
-        # branch was adjacent-only to 12,11 and min-over-all-threats collapsed its budget to 2,
-        # making the correct interception point unsearchable even though the three direct branches
-        # all allowed arrival by turn 4. For tiles direct on at least one branch, the budget is
-        # the MAX over direct contributions (coverage of any one real branch justifies searching
-        # the tile; the exact collision sim prices what each candidate actually catches).
-        # Adjacent-only tiles keep the min-over-all aggregation - staging beside a passing branch
-        # is only useful before that branch passes.
-        commonMaxDelayTurnsDirect: typing.Dict[Tile, int] = {}
-
-        isThreatNotMoving = threats[0].threat.path.start.tile.lastMovedTurn < self.map.turn - 1
-        # additionalOffset = 0
-        # if isThreatNotMoving:
-        #     additionalOffset = 2
-
-        # withinOneAdditionalChecks = {}
-        for threatValueInfo in threats:
-            threat = threatValueInfo.threat
-            intChokes = threat.armyAnalysis.interceptChokes
-            intTurnsMat = threat.armyAnalysis.interceptTurns
-            intDistMat = threat.armyAnalysis.interceptDistances
-            directTiles = threat.armyAnalysis.shortestPathWay.tiles
-            # withinOneAdditionalChecks.clear()
-
-            if self.log_debug:
-                logbook.info(f'Processing threat {threat.path.start.tile}->{threat.path.tail.tile}, shortest path tiles: {[str(t) for t in threat.armyAnalysis.shortestPathWay.tiles]}')
-
-            def foreachFunc(tile):
-                interceptMoves = intChokes.raw[tile.tile_index]
-                if interceptMoves is None:
-                    return
-
-                delayTurns = intTurnsMat.raw[tile.tile_index]
-                if delayTurns is None or delayTurns > 800 or delayTurns > threat.turns + 1:
-                    return
-
-                worstCaseExtraMoves = intDistMat.raw[tile.tile_index]
-
-                curCount = commonChokesCounts.get(tile, 0)
-                curExtraMoves = commonMaxExtraMoves.get(tile, 0)
-                curMinDelayTurns = commonMinDelayTurns.get(tile, 1000)
-                commonChokesCounts[tile] = curCount + 1
-                # commonChokesCombinedTurnOffsets[tile] = curVal + interceptMoves + 1
-                commonMaxExtraMoves[tile] = max(worstCaseExtraMoves, curExtraMoves)
-                commonMinDelayTurns[tile] = min(curMinDelayTurns, delayTurns)
-                if tile in directTiles:
-                    curMaxDirect = commonMaxDelayTurnsDirect.get(tile, -1000)
-                    commonMaxDelayTurnsDirect[tile] = max(curMaxDirect, delayTurns)
-
-            self.ensure_threat_army_analysis(threat)
-            SearchUtils.breadth_first_foreach_fast_no_neut_cities(self.map, threat.armyAnalysis.shortestPathWay.tiles, maxDepth=1, foreachFunc=foreachFunc)
-            #     for movable in tile.movable:
-            #         if movable in threat.armyAnalysis.interceptChokes or movable.isObstacle:
-            #             continue
-            #         if threat.armyAnalysis.bMap[movable] >= threat.turns + 1 or threat.armyAnalysis.aMap[movable] > threat.turns + 1:
-            #             continue
-            #         existingMin = withinOneAdditionalChecks.get(movable, 10000)
-            #         if existingMin > interceptMoves:
-            #             withinOneAdditionalChecks[movable] = interceptMoves
-            #
-            # for tile, interceptMoves in withinOneAdditionalChecks.items():
-            #     curCount = commonChokesCounts.get(tile, 0)
-            #     curVal = commonChokesVals.get(tile, 0)
-            #     commonChokesCounts[tile] = curCount + 1
-            #     commonChokesVals[tile] = curVal + interceptMoves + 1
-
-        sharedThreshold = 0
-        validChokeOptCount = 0
-        validThresh = min(len(threats) - 1, 1)
-        skips = {t.tile_index for t in itertools.chain.from_iterable(mv.movable for mv in threats[0].threat.path.start.tile.movable)}
-        
-        if self.log_debug:
-            logbook.info(f'Common chokes found: {[(str(tile), count) for tile, count in commonChokesCounts.items()]}')
-            logbook.info(f'Skip tiles (threat start neighbors): {skips}')
-            logbook.info(f'Valid threshold: {validThresh}')
-        
-        for tile, num in commonChokesCounts.items():
-            if tile.tile_index in skips:
-                # we dont consider the start tile or its immediate neighbors a shared choke from a 'find max shared count' perspective
-                # TODO change if we start intercepting agnostic of the maximal shared chokes..?
-                if self.log_debug:
-                    logbook.info(f'  Skipping tile {str(tile)} (threat start neighbor)')
-                continue
-            if num > validThresh:
-                validChokeOptCount += 1
-            if num > sharedThreshold:
-                sharedThreshold = num
-                
-        if self.log_debug:
-            logbook.info(f'Shared threshold: {sharedThreshold}, valid choke options: {validChokeOptCount}')
-
-        countMaxShared = 0
-        minChokesThresh = validChokeOptCount // 3
-        
-        if self.log_debug:
-            logbook.info(f'Min chokes threshold: {minChokesThresh}')
-            
-        while True:
-            if self.log_debug:
-                logbook.info(f'Testing shared threshold {sharedThreshold}')
-                
-            for tile, num in commonChokesCounts.items():
-                if tile.tile_index in skips:
-                    # we dont consider the start tile or its immediate neighbors a shared choke from a 'find max shared count' perspective
-                    # TODO change if we start intercepting agnostic of the maximal shared chokes..?
-                    continue
-                if num >= sharedThreshold:
-                    countMaxShared += 1
-                    if self.log_debug:
-                        logbook.info(f'  Tile {str(tile)} qualifies with count {num} >= {sharedThreshold}')
-                        
-            if self.log_debug:
-                logbook.info(f'  CountMaxShared: {countMaxShared}, minChokesThresh: {minChokesThresh}')
-                
-            if countMaxShared > minChokesThresh:
-                break
-
-            if sharedThreshold <= 0:
-                break
-
-            logbook.info(f'Not enough shared chokes, {countMaxShared} < minChokesThresh {minChokesThresh}, making less restrictive {sharedThreshold}')
-            sharedThreshold -= 1
-            countMaxShared = 0
-
-        middlestInterceptTiles = self._get_middlest_intercept_tiles_for_threat_values(threats)
-        
-        if self.log_debug:
-            logbook.info(f'Middlest intercept tiles: {[str(tile) for tile in middlestInterceptTiles]}')
-            
-        potentialSharedChokes = set()
-        for tile in middlestInterceptTiles:
-            if tile not in commonMinDelayTurns or tile not in commonMaxExtraMoves:
-                if self.log_debug:
-                    missing = []
-                    if tile not in commonMinDelayTurns:
-                        missing.append('commonMinDelayTurns')
-                    if tile not in commonMaxExtraMoves:
-                        missing.append('commonMaxExtraMoves')
-                    logbook.info(f'  Excluding tile {str(tile)} - missing {missing}')
-                continue
-
-            potentialSharedChokes.add(tile)
-            if self.log_debug:
-                logbook.info(f'  Including tile {str(tile)} in potential shared chokes')
-
-        # Resolve the per-tile search deadline: tiles lying on any threat's concrete shortest
-        # path use the best (max) direct-branch deadline - divergent adjacent-only branches cannot
-        # bottom them out - while purely adjacent tiles keep the worst-case min aggregation.
-        resolvedDelayTurns: typing.Dict[Tile, int] = {}
-        for tile, adjacentMinDelay in commonMinDelayTurns.items():
-            directMaxDelay = commonMaxDelayTurnsDirect.get(tile, None)
-            if directMaxDelay is not None:
-                resolvedDelayTurns[tile] = directMaxDelay
-            else:
-                resolvedDelayTurns[tile] = adjacentMinDelay
-
-        if self.log_debug:
-            # for tile, chokeVal in sorted(commonChokesCombinedTurnOffsets.items()):
-            #     logbook.info(f'chokeVals: {str(tile)} = count {commonChokesCounts[tile]} - chokeVal {chokeVal}')
-
-            logbook.info(f'potentialSharedChokes contains {len(potentialSharedChokes)} tiles')
-            for tile in potentialSharedChokes:
-                dist = resolvedDelayTurns[tile]
-                directNote = 'direct' if tile in commonMaxDelayTurnsDirect else 'adjacent-only'
-                logbook.info(f'potential middlest intercept: {str(tile)} = dist {dist} ({directNote})')
-
-        sharedChokes = self._build_shared_chokes(
-            potentialSharedChokes,
-            commonMaxExtraMoves,
-            resolvedDelayTurns,
-            threats)
-
-        if self.log_debug:
-            logbook.info(f'Final shared chokes ({len(sharedChokes)} tiles):')
-            for tile, info in sharedChokes.items():
-                logbook.info(f'  {str(tile)}: maxDelayTurns={info.max_delay_turns}, maxExtraMoves={info.max_extra_moves_to_capture}')
-
-        indexesToKeepIfBad = 1
-        if len(sharedChokes) == 1 and len(threats) > indexesToKeepIfBad and threats[0].threat.path.start.tile in sharedChokes:
-            logbook.info(f'No shared chokes found against {threats}, falling back to just first threat intercept...')
-            interceptData.ignored_threats.extend([t.threat for t in threats[indexesToKeepIfBad:]])
-            return self.get_shared_chokes(threats[0:indexesToKeepIfBad], interceptData)
-
-        return sharedChokes
-
-    def _build_shared_chokes(
-            self,
-            potentialSharedChokes: typing.Set[Tile],
-            commonMaxExtraMoves: typing.Dict[Tile, int],
-            resolvedDelayTurns: typing.Dict[Tile, int],
-            threats: typing.List[ThreatValueInfo]
-    ) -> typing.Dict[Tile, InterceptPointTileInfo]:
-        sharedChokes = {}
-        genBlockTile = None
-        threatenedGen = None
-        for threatInfo in threats:
-            threat = threatInfo.threat
-            if not threat.path.tail.tile.isGeneral or not self.map.is_tile_friendly(threat.path.tail.tile):
-                continue
-
-            if threat.threatValue < 0:
-                # TODO probably this needs to take into account the true value of the threat path...? PotentialThreat excludes our large blocking tiles, right?
-                continue
-
-            threatenedGen = threat.path.tail.tile
-            # if threat.saveTile is not None:
-            #     genBlockTile = threat.saveTile
-            #     # isGenThreatWithMultiPath = False
-            #     continue
-            # isGenThreatWithMultiPath = True
-            for tile in threat.path.tileList[-2:1]:
-                if tile.isGeneral:
-                    continue
-                # ito = threat.armyAnalysis.interceptChokes[tile]
-                cw = threat.armyAnalysis.chokeWidths[tile]
-                # dists = threat.armyAnalysis.tileDistancesLookup[tile]
-                # dist = threat.armyAnalysis.interceptDistances[tile]
-                if cw == 1:
-                    # isGenThreatWithMultiPath = False
-                    genBlockTile = tile
-                    break
-
-            if genBlockTile is not None:
-                break
-
-            if threat.saveTile is not None:
-                genBlockTile = threat.saveTile
-                break
-
-        blockDist = 1000
-        if threatenedGen:
-            blockDist = 0
-            if genBlockTile:
-                blockDist = self.map.distance_mapper.get_distance_between(threatenedGen, genBlockTile)
-
-        for tile in potentialSharedChokes:
-            maxDelayTurns = resolvedDelayTurns[tile]
-            maxExtraMoves = commonMaxExtraMoves[tile]
-
-            maxChokeWidth = 0
-            maxInterceptTurnOffset = 0
-            for threatInfo in threats:
-                threat = threatInfo.threat
-                isGenThreat = threat.path.tail.tile.isGeneral
-                ito = threat.armyAnalysis.interceptChokes[tile]
-                cw = threat.armyAnalysis.chokeWidths[tile]
-                if cw is not None and (not threatenedGen or isGenThreat):
-                    maxChokeWidth = max(cw, maxChokeWidth)
-                if ito is not None:
-                    maxInterceptTurnOffset = max(ito, maxInterceptTurnOffset)
-
-                # if isGenThreat:
-                #     tileDist = threat.armyAnalysis.aMap.raw[tile.tile_index]
-                #     if tileDist < 2:
-                #         enMoves = threat.armyAnalysis.aMap.raw[threat.path.start.tile.tile_index] - tileDist
-                #         if not self.map.player_has_priority_over_other(self.map.player_index, threat.threatPlayer, self.map.turn + enMoves):
-                #             unsafeGenLateIntercept = True
-
-            # if maxChokeWidth == 1 and not unsafeGenLateIntercept:
-            #     maxDelayTurns += 1
-
-            # if threatenedGen is not None and blockDist < self.map.distance_mapper.get_distance_between(threatenedGen, tile) and tile != threats[0].threat.path.start.tile:
-            #     if self.log_debug:
-            #         logbook.info(f'INCREASED MAX INTERCEPT {tile} DUE PRE CHOKE')
-            #     # maxInterceptTurnOffset += 1
-            #     maxDelayTurns -= 1
-            if self.log_debug:
-                logbook.info(f'common choke {str(tile)} was maxDelayTurns {maxDelayTurns}, maxExtraMoves {maxExtraMoves}, maxChokeWidth {maxChokeWidth}, maxInterceptTurnOffset {maxInterceptTurnOffset}')
-            sharedChokes[tile] = InterceptPointTileInfo(tile, maxDelayTurns, maxExtraMoves, maxChokeWidth, maxInterceptTurnOffset)
-
-        return sharedChokes
-
-    def _get_middlest_intercept_tiles_for_threat_values(
-        self,
-        threat_values: typing.List[ThreatValueInfo]
-    ) -> typing.Set[Tile]:
-        """
-        Returns the set of 'middlest' tiles at each distance from the threat.
-        For each distance in the threat's tileDistancesLookup, computes the
-        centroid (average x,y) of all tiles at that distance, then selects the
-        tile with the closest Manhattan distance to that centroid.
-        This reduces the number of intercept points considered while still
-        covering the threat's possible positions.
-
-        Example:
-            dist 0: [0,0] -> pick 0,0 (threat itself, always include)
-            dist 1: [0,1, 1,0] -> avg(0.5, 0.5) -> pick closest tile
-            dist 2: [0,2, 2,0, 1,1] -> avg(1, 1) -> pick tile closest to (1,1)
-            dist 3: [0,3, 1,2, 2,1, 3,0] -> avg(1.5, 1.5) -> pick closest tile
-            dist 6: [3,3] -> pick 3,3 (target, always include if single)
-        """
-        middlest_tiles: typing.Set[Tile] = set()
-
-        tile_distances_lookup: typing.Dict[int, typing.Set[Tile]] = {}
-        for threatValueInfo in threat_values:
-            threat = threatValueInfo.threat
-            if threat.armyAnalysis is None:
-                continue
-            for dist, tiles in threat.armyAnalysis.tileDistancesLookup.items():
-                if not tiles:
-                    continue
-                distTiles = tile_distances_lookup.setdefault(dist, set())
-                for tile in tiles:
-                    distTiles.add(tile)
-
-        for dist, tiles in tile_distances_lookup.items():
-            if not tiles:
-                continue
-
-            if self.log_debug:
-                logbook.info(f'Distance {dist}: tiles {[str(t) for t in tiles]}')
-
-            if len(tiles) == 1:
-                # Always include single tiles (threat start, target, etc.)
-                middlest_tiles.update(tiles)
-                if self.log_debug:
-                    logbook.info(f'  Single tile at distance {dist}: {[str(t) for t in tiles]}')
-            else:
-                # Compute average position (centroid) of all tiles at this distance
-                avg_x = sum(t.x for t in tiles) / len(tiles)
-                avg_y = sum(t.y for t in tiles) / len(tiles)
-
-                # Find tile closest to centroid by Manhattan distance
-                best_tile: Tile = None
-                best_dist = 10000
-                for tile in tiles:
-                    tile_dist = abs(tile.x - avg_x) + abs(tile.y - avg_y)
-                    if tile_dist < best_dist:
-                        best_dist = tile_dist
-                        best_tile = tile
-
-                if self.log_debug:
-                    logbook.info(f'  Multiple tiles at distance {dist}: centroid ({avg_x:.1f},{avg_y:.1f}), selected {str(best_tile)} (dist {best_dist})')
-                middlest_tiles.add(best_tile)
-
-        return middlest_tiles
-
-    def _get_middlest_intercept_tiles_by_distance(
-        self,
-        interception: ArmyInterception
-    ) -> typing.Set[Tile]:
-        return self._get_middlest_intercept_tiles_for_threat_values(interception.threat_values)
-
-    def _get_threats_army_amount(self, threats: typing.List[ThreatObj]) -> int:
-        maxAmount = 0
-        for threat in threats:
-            curAmount = 0
-            curTurn = self.map.turn + 1
-            curOffset = 1
-            for tile in threat.path.tileList:
-                if self.map.is_tile_on_team_with(tile, threat.threatPlayer):
-                    curAmount += tile.army - curOffset
-                else:
-                    if tile.army < threat.threatValue // 5:
-                        curAmount -= tile.army + curOffset
-
-                if curTurn % 50 == 0:
-                    curOffset += 1
-
-                curTurn += 1
-
-            if curAmount > maxAmount:
-                maxAmount = curAmount
-
-        return maxAmount
-
-    def _get_potential_intercept_table(self, turnsLeftInCycle: int, baseThreatArmy: int) -> typing.List[float]:
-        """
-        Returns a turn-offset lookup table of how much army we would want to intercept with at any given turn for a max recapture.
-        We never need MORE army than this, but gathering 1 extra turn to move one up the intercept table is good ish.
-        """
-
-        potentialRecaptureArmyInterceptTable = [
-            baseThreatArmy + 1.8 * i for i in range(turnsLeftInCycle)
-        ]
-
-        if turnsLeftInCycle < 15:
-            for i in range(10):
-                potentialRecaptureArmyInterceptTable.append(baseThreatArmy + 3 * i)
-
-        if self.log_debug:
-            for i, val in enumerate(potentialRecaptureArmyInterceptTable):
-                logbook.info(f'intercept value turn {self.map.turn + i} = {val}')
-
-        return potentialRecaptureArmyInterceptTable
-
     def _prune_threats_to_valuable_threat_info(self, threats: typing.List[ThreatObj], turnsLeftInCycle: int) -> typing.Tuple[typing.List[ThreatValueInfo], typing.List[ThreatObj]]:
-        """
-        Returns threatsToConsider, threatsIgnored
-
-        @param threats:
-        @param turnsLeftInCycle:
-        @return:
-        """
+        """Returns threatsToConsider, threatsIgnored using the legacy value pruning."""
         if len(threats) == 0:
-            raise AssertionError(f'Threat list was empty.')
+            raise AssertionError('Threat list was empty.')
 
         outThreats = []
         ignoredThreats: typing.List[ThreatObj] = []
-
         threatTile = threats[0].path.start.tile
         countCity = 0
         countGen = 0
@@ -663,57 +385,33 @@ class ArmyInterceptor(object):
                 ignoredThreats.append(threat)
                 continue
             if threat.path.start.tile.lastMovedTurn < self.map.turn - 2:
-                # Tests/test_Defense.py::DefenseTests.test_should_immediately_set_up_interception_instead_of_gathering_backwards
-                # (live repro Human.exe-1v1-2026-11-15_02-20-32---8lCA7C85i turn 421): mirrors the
-                # BotDefense.build_intercept_plans stationary-kill exemption - a VISIBLE
-                # enemy stack carrying a real net-kill threat is an inbound column that has simply
-                # not started marching yet (or whose lastMovedTurn was lost to resume serialization).
-                # Pruning it here drops the whole interception plan and setup plays a turn late.
-                # Tests/test_CityContestation.py::CityContestationTests.test_should_retake_lost_city_instead_of_idling
-                # (live repro Human.exe-1v1-2026-11-17_05-23-54---qIK4nU3c1 turn 494): city tiles are not
-                # excluded either - a stack sitting on a city it just captured is still an inbound column,
-                # and pruning the 13,17 gen-kill threat here dropped the 13,19->13,18->13,17 retake intercept.
-                # The exemption is restricted to threats tailing on the GENERAL: parked stacks with only
-                # city-target kills generated intercept options that hijacked committed split outbounds
-                # (test_should_split_army_to_recapture_city_and_still_block_threat).
                 if not (threat.path.start.tile.visible
                         and threat.threatType == ThreatType.Kill
                         and threat.threatValue > 0
                         and threat.path.tail.tile.isGeneral):
                     ignoredThreats.append(threat)
                     continue
-            # Why was this here?
-            # if threat.turns > 30:
-            #     logbook.info(f'skipping long threat len {threat.turns} from {str(threat.path.start.tile)} to {str(threat.path.tail.tile)}')
-            #     continue
-
             if threat.path.tail.tile.isGeneral:
                 countGen += 1
                 if countGen > 2:
-                    logbook.info(f'bypassing {countGen}+ general threat {threat.path}')
                     ignoredThreats.append(threat)
                     continue
             elif threat.path.tail.tile.isCity:
                 countCity += 1
                 if countCity > 2:
-                    logbook.info(f'bypassing {countCity}+ city threat {threat.path}')
                     ignoredThreats.append(threat)
                     continue
             else:
                 countExpansion += 1
                 if countExpansion > 3:
-                    logbook.info(f'bypassing {countExpansion}+ expansion threat {threat.path}')
                     ignoredThreats.append(threat)
                     continue
-
-            self.ensure_threat_army_analysis(threat)
             if threat.path.start.tile != threatTile:
                 raise AssertionError(f'Can only get an interception plan for threats from one tile at a time. {str(threat.path.start.tile)} vs {str(threatTile)}')
             outThreats.append(threat)
 
         if len(outThreats) == 0:
             return [], ignoredThreats
-
         threatValues = self._determine_threat_values(outThreats, turnsLeftInCycle)
         maxLen = 0
         avgLen = 0
@@ -726,101 +424,56 @@ class ArmyInterceptor(object):
             maxLen = max(threat.turns_used_by_enemy, maxLen)
             avgLen += threat.turns_used_by_enemy
             avgEconPerTurn += threat.econ_value_per_turn
-
             if maxEconPerTurn < threat.econ_value_per_turn:
                 maxThreat = threat
                 maxEconPerTurn = threat.econ_value_per_turn
-
             heurVal = threat.econ_value_per_turn - (threat.econ_value_per_turn / (threat.turns_used_by_enemy + 1))
             if heurVal > maxBalancedThreatHeur:
                 maxBalancedThreat = threat
                 maxBalancedThreatHeur = heurVal
-
         avgLen = avgLen / len(threatValues)
         avgEconPerTurn = avgEconPerTurn / len(threatValues)
-
         lenCutoffIfNotCompliant = max(maxLen // 4 + 1, int(0.5 + 2.0 * avgLen / 3))
         lenCutoffIfNotCompliant = min(turnsLeftInCycle - 2, lenCutoffIfNotCompliant)
-
-        # econVtCutoff = avgEconPerTurn * 0.8
         econVtCutoff = min(2.0, maxEconPerTurn * 0.85)
         finalThreats = []
         for threat in threatValues:
             if not threat.threat.path.tail.tile.isGeneral and not threat.threat.path.tail.tile.isCity and threat.turns_used_by_enemy < lenCutoffIfNotCompliant:
-                logbook.info(f'bypassing threat due to turns {threat.turns_used_by_enemy} vs cutoff {lenCutoffIfNotCompliant:.3f} based on average length {avgLen:.3f}. Cut {threat}')
                 ignoredThreats.append(threat.threat)
                 continue
-
             if not threat.threat.path.tail.tile.isGeneral and not threat.threat.path.tail.tile.isCity and threat.econ_value_per_turn <= econVtCutoff:
-                logbook.info(f'bypassing threat due to econVt {threat.econ_value_per_turn:.3f} vs cutoff {econVtCutoff:.3f}. Cut {threat}')
                 ignoredThreats.append(threat.threat)
                 continue
-
-            logbook.info(f'Kept threat with {threat.econ_value_per_turn:.3f}vt vs cutoff {econVtCutoff:.3f}vt: (threat {threat})')
             finalThreats.append(threat)
-
         if len(finalThreats) == 0 and maxBalancedThreat is not None:
-            logbook.info(f'Kept MAX threat (due to pruning all...?) with {maxBalancedThreat.econ_value_per_turn:.3f}vt (heur {maxBalancedThreatHeur:.3f}, threat {maxBalancedThreat})')
             finalThreats.append(maxBalancedThreat)
-            ignoredThreats.remove(maxBalancedThreat.threat)
-
+            if maxBalancedThreat.threat in ignoredThreats:
+                ignoredThreats.remove(maxBalancedThreat.threat)
         return finalThreats, ignoredThreats
 
-    def _is_intercept_from_threatened_friendly_city(self, interception: ArmyInterception, path: Path) -> bool:
-        startTile = path.start.tile
-        if not startTile.isCity:
-            return False
-        if not self.map.is_tile_friendly(startTile):
-            return False
-
-        for threat in interception.threats:
-            if threat.path.tail.tile == startTile and threat.threatValue > threat.turns // 2:
-                return True
-
-        return False
-
-    def ensure_threat_army_analysis(self, threat: ThreatObj) -> bool:
-        """returns True if the army analysis was built"""
-        if threat.path.value == 0:
-            threat.path.calculate_value(threat.threatPlayer, self.map.team_ids_by_player_index)
-        if threat.armyAnalysis is None:
-            threat.armyAnalysis = ArmyAnalyzer.build_from_path(self.map, threat.path, bypassRetraverse=threat.threatType == ThreatType.Econ, maxDist=max(int(6 + threat.turns / 2), self.map.get_distance_between(threat.path.start.tile, threat.path.tail.tile)))
-            return True
-        return False
-
     def _determine_threat_values(self, threats: typing.List[ThreatObj], turnsLeftInCycle: int) -> typing.List[ThreatValueInfo]:
-        maxValPerTurn = -100000
-
-        maxThreatInfo = None
-        maxThreatKills = False
-
+        """Compute threat economic values without building ArmyAnalyzer objects."""
         threatValues: typing.List[ThreatValueInfo] = []
-
         for threat in threats:
             enPlayer = threat.threatPlayer
             frPlayer = self.map.player_index
-            valWithRecaptures, turnsWithRecap, recapTurns, rawNoRecaptures = self._get_path_econ_values_for_player(threat.path, enPlayer, frPlayer, turnsLeftInCycle)
+            valWithRecaptures, turnsWithRecap, recapTurns, rawNoRecaptures = self._get_path_econ_values_for_player(
+                threat.path,
+                enPlayer,
+                frPlayer,
+                turnsLeftInCycle,
+            )
             threatLen = turnsWithRecap - recapTurns
-
             isKillThreat = threat.threatType == ThreatType.Kill and threat.threatValue > 0
-
             if threat.path.tail.tile.isGeneral and not isKillThreat:
-                # for THIS calculation, we undo this value. We'd rather assume they'll dodge our general unless they have a legit kill threat.
                 valWithRecaptures -= GENERAL_CAP_VALUE
-            threatInfo = ThreatValueInfo(threat, rawNoRecaptures, threatLen, threat.path.get_positive_subsegment(enPlayer, self.map.team_ids_by_player_index).tileSet)
-            valPerTurn = threatInfo.econ_value_per_turn
-            if valPerTurn == maxValPerTurn and threat.path.length > maxThreatInfo.threat.path.length:
-                # the fuck is this code for?
-                maxValPerTurn -= 0.0000001
-
-            if (maxThreatKills == isKillThreat and valPerTurn > maxValPerTurn) or (maxThreatKills is False and isKillThreat):
-                maxValPerTurn = valPerTurn
-                maxThreatInfo = threatInfo
-                maxThreatKills = isKillThreat
-
+            threatInfo = ThreatValueInfo(
+                threat,
+                rawNoRecaptures,
+                threatLen,
+                threat.path.get_positive_subsegment(enPlayer, self.map.team_ids_by_player_index).tileSet,
+            )
             threatValues.append(threatInfo)
-
-        logbook.info(f'_determine_threat_values max was val {maxThreatInfo.econ_value:.2f} v/t {maxThreatInfo.econ_value_per_turn:.2f} - {str(maxThreatInfo)}')
         return threatValues
 
     def _get_path_econ_values_for_player(
@@ -832,11 +485,7 @@ class ArmyInterceptor(object):
             friendlyRemainingArmy: int | None = None,
             includeRecaptureEffectiveStartDist: int = -1
     ) -> typing.Tuple[float, int, int, float]:
-        """
-        Returns (valWithRecaptures, turnsUsedWithRecaps, recaps, rawValNoRecaptures).
-        turnsUsed is always the path length unless includeRecaptureEffectiveStartDist >= 0.
-        value includes the recaptured tile value for the turns used here.
-        """
+        """Returns (valWithRecaptures, turnsUsedWithRecaps, recaps, rawValNoRecaptures)."""
         val = 0
         cityCaps = 0
         genCaps = 0
@@ -850,11 +499,8 @@ class ArmyInterceptor(object):
             if armyLeft <= 0 and curTurn > self.map.turn:
                 curTurn += 1
                 break
-
             if not self.map.is_tile_on_team_with(tile, searchingPlayer):
                 armyLeft -= tile.army
-
-                # no bonuses if the path is negative by this point.
                 if armyLeft > 0:
                     isTarget = self.map.is_tile_on_team_with(tile, targetPlayer)
                     if tile.isGeneral:
@@ -862,11 +508,8 @@ class ArmyInterceptor(object):
                         if isTarget:
                             val += GENERAL_CAP_VALUE
                     if tile.isCity:
-                        # cityCaps += 1
                         cityHoldTurns += cycleEnd - curTurn
                         if isTarget:
-                            # cityCaps += 1
-                            # get a bonus point for the target losing city, too. Double the reward.
                             val += OWNED_CITY_CAP_VALUE_BONUS
                             cityHoldTurns += cycleEnd - curTurn
                     if isTarget:
@@ -877,38 +520,24 @@ class ArmyInterceptor(object):
                         val += NEUTRAL_CAP_VALUE
             else:
                 armyLeft += tile.army
-
                 if pathNode.move_half:
-                    # we still intend to use the rest of the split army to capture the rest of the round, so DONT exclude it from the recaptures.
-                    # armyLeft = armyLeft - armyLeft // 2
-                    # however DO penalize our turn count, as we use one extra turn to do this.
                     curTurn += 1
-
             armyLeft -= 1
-
             curTurn += 1
-
             if (curTurn & 1) == 0:
                 val += cityCaps
-
             pathNode = pathNode.next
-
             if curTurn > cycleEnd:
                 break
-
-        # account for we considered the first tile in the list a move, when it is just the start tile
         curTurn -= 1
         if friendlyRemainingArmy is not None:
             armyLeft = friendlyRemainingArmy
-
         rawValNoRecaptures = val
         valWithRecaptures = val
         recaps = 0
-
         if cycleEnd > curTurn and armyLeft > 0:
             left = cycleEnd - curTurn
             valWithRecaptures += cityHoldTurns // 2
-
             if includeRecaptureEffectiveStartDist >= 0:
                 left -= includeRecaptureEffectiveStartDist
                 curTurn += includeRecaptureEffectiveStartDist
@@ -920,8 +549,7 @@ class ArmyInterceptor(object):
                     armyLimitedRecaps)
                 recaps = min(armyLimitedRecaps, contiguousRecapCap)
                 curTurn += recaps
-                valWithRecaptures += recaps * RECAPTURE_VALUE  # have to keep this same as the factor in expansion algo, or we pick expansion over intercept...
-
+                valWithRecaptures += recaps * RECAPTURE_VALUE
         turnsUsedWithRecaps = curTurn - self.map.turn
         return valWithRecaptures, turnsUsedWithRecaps, recaps, rawValNoRecaptures
 
@@ -930,1109 +558,1609 @@ class ArmyInterceptor(object):
             interception: ArmyInterception,
             contestableEnemyCities: typing.Iterable[Tile] | None,
     ) -> int:
+        """Distance from the best threat source to the nearest contestable enemy city."""
         if contestableEnemyCities is None:
             return -1
-
         closestDist = 100000
         threatTile = interception.best_enemy_threat.threat.path.start.tile
         for city in contestableEnemyCities:
-            if city is None:
-                continue
-            if not city.isCity:
+            if city is None or not city.isCity:
                 continue
             if not self.map.is_tile_on_team_with(city, interception.best_enemy_threat.threat.threatPlayer):
                 continue
-
             dist = self.map.distance_mapper.get_distance_between(threatTile, city)
             if dist is None or dist < 0:
                 continue
-            if dist < closestDist:
-                closestDist = dist
-
+            closestDist = min(closestDist, dist)
         if closestDist == 100000:
             return -1
         return closestDist
 
-    def _build_average_enemy_position_by_turn(
-        self,
-        interception: ArmyInterception,
-        maxDepth: int,
-    ) -> list[tuple[float, float] | None]:
-        """Build average enemy positions from each threat's shortest-path layer."""
-        averageEnemyPositionByTurn: list[tuple[float, float] | None] = [
-            None
-        ] * max(interception.kill_enemy_threat.threat.path.length + 1, maxDepth)
-        for i in range(0, interception.kill_enemy_threat.threat.path.length):
-            numThreatsAtThisDist = 0
-            allThreatsX = 0
-            allThreatsY = 0
-            for threat in interception.threat_values:
-                mult = 1
-                if threat.threat.threatType == ThreatType.Kill and threat.threat.path.tail.tile.isGeneral:
-                    mult = 3
-                distances = threat.threat.armyAnalysis.tileDistancesLookup.get(i, None)
-                if not distances:
-                    continue
-
-                numThreatsAtThisDist += mult
-                xSum = 0
-                ySum = 0
-                numTilesAtThisDist = 0
-                for t in distances:
-                    xSum += t.x
-                    ySum += t.y
-                    numTilesAtThisDist += 1
-
-                xAvg = xSum / numTilesAtThisDist
-                yAvg = ySum / numTilesAtThisDist
-                allThreatsX += xAvg * mult
-                allThreatsY += yAvg * mult
-
-            if numThreatsAtThisDist == 0:
-                continue
-
-            avgAllThreatsX = allThreatsX / numThreatsAtThisDist
-            avgAllThreatsY = allThreatsY / numThreatsAtThisDist
-            averageEnemyPositionByTurn[i] = avgAllThreatsX, avgAllThreatsY
-            if DebugHelper.IS_DEBUG_OR_UNIT_TEST_MODE:
-                logbook.info(f'avgPos dist {i} = {avgAllThreatsX:.1f},{avgAllThreatsY:.1f}')
-        return averageEnemyPositionByTurn
-
-    def _get_intercept_plan_options(
-            self,
-            interception: ArmyInterception,
-            turnsLeftInCycle: int,
-            opponentTracker: OpponentTracker,
-            otherThreatsBlockingTiles: typing.Dict[Tile, ThreatBlockInfo] | None = None,
-            includeNonMiddlestPositiveDepthFallback: bool = False,
-            relaxedSearchDirection: bool = False
-    ) -> typing.Dict[int, InterceptionOptionInfo]:
-        """turnsToIntercept -> econValueOfIntercept, interceptPath.
-        relaxedSearchDirection disables the 'moving away from the threat start' prune inside
-        _get_intercept_paths so stacks positioned away from the enemy's approach direction are
-        still enumerated as sources; used only as a last-resort retry when no options exist."""
-
-        if self.use_v2_interception:
-            return self.v2.get_intercept_plan_options(
-                interception,
-                turnsLeftInCycle,
-                opponentTracker,
-                otherThreatsBlockingTiles)
-
-        if len(interception.common_intercept_chokes) == 0:
-            return {}
-
-        furthestBackCommonIntercept = max(interception.common_intercept_chokes.keys(), key=lambda t: interception.threats[0].armyAnalysis.bMap[t])
-        interception.furthest_common_intercept_distances = self.map.distance_mapper.get_tile_dist_matrix(furthestBackCommonIntercept)
-        threatDistFromCommon = interception.furthest_common_intercept_distances.raw[interception.target_tile.tile_index]
-        maxDepth = self._get_max_interception_search_depth(interception.threats)
-
-        # Tests/test_BotBehavior.py test_should_not_play_requiredDelay_interception_move_without_the_delay_part:
-        # When multiple divergent threats share an interception (eg a kill threat toward our general plus an econ
-        # threat heading the opposite direction), the single furthest-back common intercept choke used to bound the
-        # army-pull search region gets hijacked by the most distant threat's chokes. Every tile near the OTHER
-        # threats' intercept points then falls outside the allowed region and all expansions get silently pruned
-        # (eg the 37-army 2,2 launch tile next to our general returned 0 paths). Instead, build the allowed search
-        # region as the union of each common intercept choke's funnel: tiles within that choke's own
-        # distance-to-threat + 1 of the choke. With a single threat this matches the old behavior, since the
-        # furthest-back choke's funnel covers the nearer chokes' funnels along the same path.
-        # Implemented as a single multi-source offset BFS: each choke's radius is bMap[choke] + 1 (bMap is the
-        # BFS distance map from target_tile, which is the army analysis B tile). Seeding choke c at
-        # offset maxRadius - radius_c and accepting tiles popped at dist <= maxRadius is equivalent to
-        # "exists choke c with dist(c, tile) <= radius_c", without scanning the full map once per choke.
-        bMapRaw = interception.threats[0].armyAnalysis.bMap.raw
-        allowedSearchRegion = bytearray(len(interception.furthest_common_intercept_distances.raw))
-        bfsDist = [-1] * len(allowedSearchRegion)
-        maxRadius = 0
-        seeds = []
-        for chokeTile in interception.common_intercept_chokes.keys():
-            chokeFunnelRadius = bMapRaw[chokeTile.tile_index] + 1
-            seeds.append((chokeTile, chokeFunnelRadius))
-            if chokeFunnelRadius > maxRadius:
-                maxRadius = chokeFunnelRadius
-
-        frontier = deque()
-        # sort descending by radius so seeds enter the BFS in ascending offset order, keeping the deque monotonic
-        for chokeTile, chokeFunnelRadius in sorted(seeds, key=lambda s: -s[1]):
-            offset = maxRadius - chokeFunnelRadius
-            if bfsDist[chokeTile.tile_index] == -1:
-                bfsDist[chokeTile.tile_index] = offset
-                allowedSearchRegion[chokeTile.tile_index] = 1
-                frontier.append((chokeTile, offset))
-
-        while frontier:
-            curTile, dist = frontier.popleft()
-            if dist >= maxRadius:
-                continue
-            newDist = dist + 1
-            for n in curTile.movable:
-                if bfsDist[n.tile_index] != -1:
-                    continue
-                bfsDist[n.tile_index] = newDist
-                allowedSearchRegion[n.tile_index] = 1
-                if n.isObstacle:
-                    continue
-                frontier.append((n, newDist))
-
-        averageEnemyPositionByTurn = self._build_average_enemy_position_by_turn(
-            interception,
-            maxDepth)
-
-        if DebugHelper.IS_DEBUG_OR_UNIT_TEST_MODE:
-            logbook.info(f'filtering out poor intercept points and setting search depths by intercept tile')
-        self.filter_interception_best_points(interception, maxDepth, positionsByTurn=averageEnemyPositionByTurn)
-
-        # Get the "middlest" tiles at each distance - only consider intercept points at these tiles
-        # This reduces the search space while still covering all distances the threat can reach
-        middlest_tiles = self._get_middlest_intercept_tiles_by_distance(interception)
-        interception.middlest_intercept_tiles = middlest_tiles
-        if self.log_debug:
-            logbook.info(f'Final middlest tiles selected for intercept ({len(middlest_tiles)}): {", ".join(str(t) for t in sorted(middlest_tiles, key=lambda mt: (mt.y, mt.x)))}')
-        if self.view_info is not None:
-            for tile in middlest_tiles:
-                self.view_info.add_targeted_tile(tile, TargetStyle.ORANGE)
-
-        bestInterceptTable: typing.Dict[int, InterceptionOptionInfo] = {}
-
-        if DebugHelper.IS_DEBUG_OR_UNIT_TEST_MODE:
-            logbook.info(f'getting intercept paths at maxDepth {maxDepth}, threatDistFromCommon {threatDistFromCommon}')
-
-        tile: Tile
-        interceptInfo: InterceptPointTileInfo
-        for tile, interceptInfo in interception.common_intercept_chokes.items():
-            if tile.isCity and tile.isNeutral:
-                continue
-
-            # Only intercept at the "middlest" tiles for each distance
-            # This ensures we check all distances but only the most representative tile(s) at each
-            isNonMiddlestPositiveDepthFallback = includeNonMiddlestPositiveDepthFallback and tile not in middlest_tiles and interceptInfo.max_search_dist > 0
-            if tile not in middlest_tiles and not isNonMiddlestPositiveDepthFallback:
-                if self.log_debug:
-                    logbook.info(f'Skipping tile {str(tile)} - not a middlest tile for its distance')
-                continue
-
-            turnsToIntercept = interceptInfo.max_delay_turns
-            depth = interceptInfo.max_search_dist
-            if isNonMiddlestPositiveDepthFallback:
-                depth += 1
-            if depth <= 0:
-                if self.log_debug:
-                    logbook.info(f'\r\n\r\nSkipping tile {str(tile)} with depth (max_search_dist) {depth}')
-                continue
-
-            if self.log_debug:
-                logbook.info(f'\r\n\r\nChecking tile {str(tile)} with depth {depth}  -  threatDistFromCommon {threatDistFromCommon} / min(maxDepth={maxDepth}, turnsToIntercept={turnsToIntercept})')
-
-            interceptPaths = self._get_intercept_paths(
-                tile,
-                interception,
-                maxDepth=depth,
-                turnsLeftInCycle=turnsLeftInCycle,
-                threatDistFromCommon=threatDistFromCommon,
-                searchingPlayer=self.map.player_index,
-                positionsByTurn=averageEnemyPositionByTurn,
-                allowedSearchRegion=allowedSearchRegion,
-                otherThreatsBlockingTiles=otherThreatsBlockingTiles,
-                relaxedSearchDirection=relaxedSearchDirection,
-            )
-
-            for dist, path in interceptPaths.items():
-                if not self._evaluate_intercept_path_into_table(
-                    interception,
-                    interceptInfo,
-                    path,
-                    turnsLeftInCycle,
-                    opponentTracker,
-                    otherThreatsBlockingTiles,
-                    averageEnemyPositionByTurn,
-                    bestInterceptTable):
-                    break
-
-        if self.log_debug:
-            for i in range(interception.threats[0].armyAnalysis.shortestPathWay.distance + 1):
-                vals = bestInterceptTable.get(i, None)
-                if vals:
-                    logbook.info(f'best turns {i} = {str(vals)}')
+    def _get_threats_army_amount(self, threats: typing.List[ThreatObj]) -> int:
+        """Legacy maximum projected threat army used for compatibility fields."""
+        maxAmount = 0
+        for threat in threats:
+            curAmount = 0
+            curTurn = self.map.turn + 1
+            curOffset = 1
+            for tile in threat.path.tileList:
+                if self.map.is_tile_on_team_with(tile, threat.threatPlayer):
+                    curAmount += tile.army - curOffset
                 else:
-                    logbook.info(f'best turns {i} = NONE')
-
-        return bestInterceptTable
-
-    def _reroute_intercept_path_through_enemy_land(
-        self,
-        interception: ArmyInterception,
-        path: Path,
-        otherThreatsBlockingTiles: dict[Tile, ThreatBlockInfo] | None,
-    ) -> Path | None:
-        """Build a COPY of the intercept path with friendly interior hops substituted by enemy-land detours at equal length.
-
-        Tests/test_ArmyInterception.py::ArmyInterceptionTests.test_should_delay_a_move_to_guarantee_intercept:
-        the intercept path search (V1 prioFunc and the V2 wave slot key alike) intentionally
-        maximizes gathered army, so at equal path length/timing it routes e.g.
-        15,10->15,9->14,9 through our own tile instead of 15,10->14,10->14,9 through two enemy
-        tiles. When the intercept kill has army to spare, grabbing the enemy tiles is strictly
-        better - same endpoints, same hop count, same interception timing, extra captures.
-        This pass rewrites any friendly interior hop B (between predecessor A and successor C)
-        to an enemy-owned tile B' that is movable-adjacent to both A and C, so path length and
-        interception timing are unchanged by construction. Split paths (move_half) are left
-        alone because their army math changes nonlinearly, and blocking-reserved or negative
-        tiles are never substituted in.
-
-        Returns a new Path (the input path is never mutated - search result paths can share
-        structure with other candidates), or None when no substitution applies.
-        """
-        nodes = list(path)
-        if len(nodes) < 3:
-            return None
-        for node in nodes:
-            if node.move_half:
-                return None
-
-        pathTiles = set(path.tileSet)
-        substitutions: dict[int, Tile] = {}
-        effTiles: list[Tile] = [n.tile for n in nodes]
-        for i in range(1, len(nodes) - 1):
-            if i - 1 in substitutions:
-                # adjacency of two consecutively substituted hops is not guaranteed; keep the scan
-                # conservative and skip neighbors of already-substituted hops.
-                continue
-            curTile = effTiles[i]
-            if not self.map.is_tile_on_team_with(curTile, self.map.player_index):
-                # already a capture hop, nothing to gain by substituting
-                continue
-            prevTile = effTiles[i - 1]
-            nextTile = effTiles[i + 1]
-            bestAlt: Tile | None = None
-            for altTile in prevTile.movable:
-                # note: positive_threat_subsegment_negative_tile_indexes is deliberately NOT
-                # excluded here - the enemy-trail tiles this substitution exists to grab (e.g.
-                # the enemy's vacated 14,10 origin in the live 1DYwJ6vgp t339 case) are exactly
-                # the tiles a reversing threat could re-traverse, so they are always in that set.
-                # The collision-sim validation in _reroute_intercept_options_through_enemy_land
-                # is what actually keeps this safe: any real collision-dynamics change the
-                # detour causes fails the same-kill/same-turn check and the original path stays.
-                if (
-                    altTile is curTile
-                    or altTile in pathTiles
-                    or nextTile not in altTile.movable
-                    or altTile.isObstacle
-                    or (altTile.isCity and altTile.isNeutral)
-                    or altTile.player < 0
-                    or self.map.is_tile_on_team_with(altTile, self.map.player_index)
-                    or (otherThreatsBlockingTiles is not None and altTile in otherThreatsBlockingTiles)
-                ):
-                    continue
-                if bestAlt is None or altTile.army < bestAlt.army:
-                    bestAlt = altTile
-            if bestAlt is not None:
-                pathTiles.add(bestAlt)
-                substitutions[i] = bestAlt
-                effTiles[i] = bestAlt
-
-        if not substitutions:
-            return None
-
-        newPath = Path(path.value)
-        for i, node in enumerate(nodes):
-            tile = substitutions.get(i, node.tile)
-            if i == 0:
-                newPath.add_next(tile)
-            else:
-                # move_half lives on the source node of each hop, so the flag for the move into
-                # node i is nodes[i-1].move_half (matches Path.clone / add_next semantics).
-                newPath.add_next(tile, move_half=nodes[i - 1].move_half)
-        newPath._requiredDelay = path._requiredDelay
-        newPath._econ_value = path._econ_value
-        if self.log_debug:
-            logbook.info(f're-routed intercept path through enemy land ({len(substitutions)} hops): {str(newPath)}')
-        return newPath
-
-    def _evaluate_intercept_path_into_table(
-        self,
-        interception: ArmyInterception,
-        interceptInfo: InterceptPointTileInfo,
-        path: Path,
-        turnsLeftInCycle: int,
-        opponentTracker: OpponentTracker,
-        otherThreatsBlockingTiles: dict[Tile, ThreatBlockInfo] | None,
-        averageEnemyPositionByTurn: list[tuple[float, float] | None],
-        bestInterceptTable: dict[int, InterceptionOptionInfo],
-    ) -> bool:
-        """Evaluate one candidate path and update the best option table."""
-        if path.start.tile in interception.excluded_source_tiles:
-            return True
-        debugBadCutoff = max(1, interception.base_threat_army // 10)
-        interceptPointDist = interception.threats[0].armyAnalysis.bMap[path.tail.tile]
-        """The distance from the threat to the intercept point"""
-
-        if self._is_intercept_from_threatened_friendly_city(interception, path):
-            if self.log_debug:
-                logbook.info(f'bypassed city-source intercept plan {str(path)}')
-            return True
-
-        addlTurnsToReachThreatWorstCase = interceptPointDist
-        """The number of additional turns beyond the path length that will need to be travelled to recoup our current tile-differential...? to reach the threat tile."""
-        if not interception.target_tile.isCity:
-            # interceptRemaining = max(0, interceptPointDist - path.length)
-            # where the opponents army will ideally have moved to while we are moving to this position
-            # addlTurnsToReachThreatWorstCase = max(0, interceptRemaining - interceptRemaining // 2)
-            addlTurnsToReachThreatWorstCase = max(0, interceptPointDist - path.length)
-            # addlTurnsToReachThreatWorstCase = max(0, interceptRemaining // 2)
-
-        # effectiveDist = path.length + addlTurnsToReachThreatWorstCase + interceptWorstCaseDistance
-        effectiveDist = path.length + addlTurnsToReachThreatWorstCase + interceptInfo.max_extra_moves_to_capture
-        """The effective distance that we need to travel before recapture starts"""
-
-        # interceptArmy = interception.base_threat_army
-        # if interception.target_tile in path.tileSet:
-        #     interceptArmy -= interception.target_tile.army - 1
-
-        shouldDelay, shouldSplit = self._should_delay_or_split(
-            interceptInfo.tile,
-            path,
-            interception.threat_values,
-            turnsLeftInCycle)
-        splittingForSafetyOnSingleIntercept = shouldSplit
-        """This will be true when we split just against this intercept (and thus intend to use both halves of this split army for the intercept recapture, still."""
-
-        if DEBUG_BYPASS_BAD_INTERCEPTIONS and path.start.tile.army <= debugBadCutoff and not shouldDelay and not shouldSplit:
-            logbook.error(f'bypassed bad intercept plan {str(path)}')
-            return True
-
-        if shouldDelay and self.log_debug:
-            logbook.info(f'DETERMINED SHOULD DELAY FOR {interceptInfo.tile} {path}')
-
-        (
-            enInterceptPointTile,
-            blockedDamage,
-            enemyArmyLeftAfterIntercept,
-            enemyArmyCollidedWithAtIntercept,
-            bestCaseInterceptMoves,
-            worstCaseInterceptMoves
-        ) = self._get_value_of_threat_blocked(interception, path, interception.best_enemy_threat, turnsLeftInCycle)
-
-        if bestCaseInterceptMoves == 1000:
-            logbook.info(f'Early terminating bad intercept point {interceptInfo.tile} due to bestCaseInterceptMoves {bestCaseInterceptMoves}')
-            return False
-
-        if otherThreatsBlockingTiles is not None:
-            invalid = False
-            frTeam = self.map.players[self.map.player_index].team
-            pathNode = path.start
-            army = 0
-            split = False
-            while pathNode is not None:
-                t = pathNode.tile
-                if self.map.is_tile_on_team(t, frTeam):
-                    army += t.army - 1
-                else:
-                    army -= t.army + 1
-                tileHold = otherThreatsBlockingTiles.get(t, None)
-                if tileHold is not None and pathNode.next is not None and pathNode.next.tile in tileHold.blocked_destinations:
-                    if tileHold.amount_needed_to_block > army // 2:
-                        invalid = True
-                        logbook.error(f'bypassed unsplittable intercept plan {str(path)} due to blocker {tileHold} and split army {army}')
-                        break
-                    # Tests/test_Defense.py::DefenseTests.test_should_split_certified_intercept_to_hold_other_enemy_branch
-                    # and Tests/test_Defense.py::DefenseTests.test_should_not_split_intercept_army_and_should_retake_cities
-                    # (turn 423, replay 8lCA7C85i, enemy splits at 7,8): the tileHold exists to hold the OTHER
-                    # enemy branch, so the correct split gate is whether the covered threats survive this
-                    # interception - i.e. they come from a different enemy stack than the one being
-                    # intercepted - or the intercepted stack itself is projected to survive
-                    # (enemyArmyLeftAfterIntercept > 0 leaves its threats live). The old
-                    # enemyArmyLeftAfterIntercept-only gate (added for
-                    # test_should_intercept_instead_of_eating_damage_on_late_attacks_after_defensive_gather_timing_increment)
-                    # meant a clean-kill intercept (ear<=0) always moved the whole stack off the coverage
-                    # tile, abandoning the parked branch's garrison.
-                    coversUnresolvedThreat = enemyArmyLeftAfterIntercept > 0 or any(
-                        covered.path.start.tile != interception.threats[0].path.start.tile
-                        for covered in tileHold.threats)
-                    if coversUnresolvedThreat:
-                        if self.log_debug:
-                            logbook.info(f'forcing {pathNode.tile} move half due to blocked destinations in {path}')
-                        pathNode.move_half = True
-                        split = True
-                        splitNow = True
-                        army = army // 2
-                pathNode = pathNode.next
-            if invalid:
-                return True
-
-            if split:
-                # recalculate
-                (
-                    enInterceptPointTile,
-                    blockedDamage,
-                    enemyArmyLeftAfterIntercept,
-                    enemyArmyCollidedWithAtIntercept,
-                    bestCaseInterceptMoves,
-                    worstCaseInterceptMoves
-                ) = self._get_value_of_threat_blocked(interception, path, interception.best_enemy_threat, turnsLeftInCycle)
-
-        fullAddlTurnsToGuaranteedIntercept = addlTurnsToReachThreatWorstCase
-        if splittingForSafetyOnSingleIntercept:
-            fullAddlTurnsToGuaranteedIntercept += 1
-
-        # TODO this is returning extra moves, see test_should_full_intercept_all_options
-        rawValueWithRecap, turnsUsedWithRecap, recapTurnsUsed, rawValueNoRecap = self._get_path_econ_values_for_player(
-            path,
-            searchingPlayer=self.map.player_index,
-            targetPlayer=interception.threats[0].threatPlayer,
-            turnsLeftInCycle=turnsLeftInCycle,
-            friendlyRemainingArmy=0-enemyArmyLeftAfterIntercept,
-            includeRecaptureEffectiveStartDist=fullAddlTurnsToGuaranteedIntercept)  #+ (1 if shouldDelay else 0)
-        newValue = rawValueNoRecap
-
-        # INTENTIONALLY DO THIS AFTER THE VALUE CALCULATION AND OTHER SPLIT CALCULATION ABOVE, BECAUSE WE DONT ACTUALLY INTEND TO RECAPTURE WITH ONLY THE SPLIT PART OF THE PATH, WE WILL PULL THE FULL ARMY STILL IF BETTER. THE SPLIT IS JUST TO GUARANTEE OUR SAFETY, SO ADD ONE EXTRA WASTED MOVE INSTEAD.
-        if shouldSplit:
-            path.start.move_half = True
-
-        # TODO use best/worst case intercept moves instead...? WHy do i calc those if we're not using them???
-        turnsUsedWithRecap += interceptInfo.max_extra_moves_to_capture
-
-        newValue += blockedDamage
-
-        baseLen = turnsUsedWithRecap - recapTurnsUsed
-        sparseBonus = 0.0
-        sparseLenCutoff = len(averageEnemyPositionByTurn) / 2
-        if addlTurnsToReachThreatWorstCase == 0 and worstCaseInterceptMoves < 5 and baseLen < sparseLenCutoff:
-            sparseBonus = interception.sparse_recapture_bonus
-            logbook.info(f'INCLUDING SPARSE BONUS OF {sparseBonus:.2f} DUE TO addlTurnsToReachThreatWorstCase {addlTurnsToReachThreatWorstCase}, worstCaseInterceptMoves {worstCaseInterceptMoves}, baseLen {baseLen} < sparseLenCutoff {sparseLenCutoff}')
-            newValue += sparseBonus
-
-        if self.log_debug:
-            logbook.info(f'baseLen:{baseLen}, recapTurns:{recapTurnsUsed}, interceptPointDist:{interceptPointDist}, addlTurnsToReachThreatWorstCase:{fullAddlTurnsToGuaranteedIntercept}, effectiveDist:{effectiveDist}, turnsUsedWithRecap:{turnsUsedWithRecap}, blockedAmount:{blockedDamage}, sparseBonus:{sparseBonus}, maxExtraMoves:{interceptInfo.max_extra_moves_to_capture}, worstCaseInterceptMoves:{worstCaseInterceptMoves}')
-            logbook.info(
-                f'DIAG_INTERCEPT_VAL path {path}, start {path.start.tile}, tail {path.tail.tile}, '
-                f'startIsGeneral {path.start.tile.isGeneral}, startArmy {path.start.tile.army}, pathLen {path.length}, '
-                f'rawValueWithRecap {rawValueWithRecap:.2f}, rawValueNoRecap {rawValueNoRecap:.2f}, blockedDamage {blockedDamage:.2f}, '
-                f'newValueBeforeRecap {newValue:.2f}, turnsUsedWithRecap {turnsUsedWithRecap}, recapTurnsUsed {recapTurnsUsed}, '
-                f'baseLen {baseLen}, bestCaseInterceptMoves {bestCaseInterceptMoves}, worstCaseInterceptMoves {worstCaseInterceptMoves}, '
-                f'enemyArmyLeftAfterIntercept {enemyArmyLeftAfterIntercept}, enemyArmyCollidedWithAtIntercept {enemyArmyCollidedWithAtIntercept}, '
-                f'shouldDelay {shouldDelay}, shouldSplit {shouldSplit}, fullAddlTurnsToGuaranteedIntercept {fullAddlTurnsToGuaranteedIntercept}')
-
-        # for curDist in range(path.length + addlTurnsToReachThreatWorstCase, turnsUsed + 1):
-        # baseLen = worstCaseInterceptMoves  # TODO this?
-
-        for curDist in range(baseLen, turnsUsedWithRecap + 1):
-            recapTurns = curDist - baseLen
-            # thisValue = max(rawValue, newValue - recaptureTurns * RECAPTURE_VALUE)
-            thisValue = newValue + recapTurns * RECAPTURE_VALUE
-            cityContestBonus = 0
-
-            if interception.distance_from_threat_to_contestable_en_city >= 0 and recapTurns >= interception.distance_from_threat_to_contestable_en_city:
-                armyReachingContestableCity = max(
-                    0,
-                    (enemyArmyCollidedWithAtIntercept - enemyArmyLeftAfterIntercept) - 2 * interception.distance_from_threat_to_contestable_en_city,
-                )
-                if armyReachingContestableCity > 0:
-                    cityContestBonus = opponentTracker.estimate_city_contest_econ_value(asPlayer=self.map.player_index, enPlayer=interception.threats[0].threatPlayer, armyReachingContestableCity=armyReachingContestableCity)
-
-                    thisValue += cityContestBonus
-
-            if self.log_debug and cityContestBonus > 0:
-                logbook.info(
-                    f'city contest recap begins path {path} at curDist {curDist}, recapTurns {recapTurns}, '
-                    f'threatToCityDist {interception.distance_from_threat_to_contestable_en_city}, '
-                    f'armyAtIntercept {enemyArmyCollidedWithAtIntercept - enemyArmyLeftAfterIntercept}, '
-                    f'cityContestBonus {cityContestBonus}, valueAfterBonus {thisValue:.2f}')
-
-            # forces knapsack to prefer the shorter intercepts even when a longer intercept blocks the same amount of damage. Prevents running parallel to a threat for no real reason.
-            thisValue -= 0.06 * baseLen
-
-            existing = bestInterceptTable.get(curDist, None)
-            opt = InterceptionOptionInfo(
-                path,
-                thisValue,
-                curDist,
-                damageBlocked=blockedDamage,
-                interceptingArmyRemaining=enemyArmyLeftAfterIntercept,
-                bestCaseInterceptMoves=bestCaseInterceptMoves,
-                worstCaseInterceptMoves=worstCaseInterceptMoves,
-                recaptureTurns=recapTurns,
-                requiredDelay=1 if shouldDelay else 0,
-                friendlyArmyReachingIntercept=enemyArmyCollidedWithAtIntercept - enemyArmyLeftAfterIntercept)
-
-            opt.intercept = interception
-            if self.log_debug and DebugHelper.IS_DEBUG_OR_UNIT_TEST_MODE and path.start.tile.coords in [(2, 10), (2, 11), (4, 11)] and path.tail.tile.coords in [(5, 8), (5, 9)]:
-                logbook.warning(f'DIAG_INTERCEPT_OPTION start {path.start.tile} tail {path.tail.tile} curDist {curDist}, opt.length {opt.length}, opt.turns {opt.turns}, path.length {path.length}, baseLen {baseLen}, turnsUsed {turnsUsedWithRecap}, recapTurns {recapTurns}, recapTurnsUsed {recapTurnsUsed}, rawValue {rawValueWithRecap:.2f}, rawValueNoRecap {rawValueNoRecap:.2f}, newValue {newValue:.2f}, thisValue {thisValue:.2f}, blockedDamage {blockedDamage:.2f}, enemyArmyLeftAfterIntercept {enemyArmyLeftAfterIntercept}, enemyArmyCollidedWithAtIntercept {enemyArmyCollidedWithAtIntercept}, friendlyArmyReachingIntercept {opt.friendly_army_reaching_intercept}, bestCaseInterceptMoves {bestCaseInterceptMoves}, worstCaseInterceptMoves {worstCaseInterceptMoves}, maxExtraMoves {interceptInfo.max_extra_moves_to_capture}, fullAddlTurnsToGuaranteedIntercept {fullAddlTurnsToGuaranteedIntercept}, interceptPointDist {interceptPointDist}, effectiveDist {effectiveDist}')
-
-            if existing is None:
-                if self.log_debug:
-                    logbook.info(f'setting bestInterceptTable[dist {curDist}]:\n  new  {str(opt)}')
-                    logbook.info(
-                        f'DIAG_INTERCEPT_CHOICE dist {curDist} action set-empty, thisValue {thisValue:.2f}, '
-                        f'recapTurns {recapTurns}, pathStart {path.start.tile}, pathTail {path.tail.tile}, '
-                        f'damageBlocked {blockedDamage:.2f}, rawValueNoRecap {rawValueNoRecap:.2f}, baseLen {baseLen}')
-                bestInterceptTable[curDist] = opt
-                continue
-
-            if self._should_replace_best_intercept_option(interception, existing, opt):
-                if self.log_debug:
-                    logbook.info(f'replacing bestInterceptTable[dist {curDist}]:\n  prev {str(existing)}\n  new  {str(opt)}')
-                    logbook.info(
-                        f'DIAG_INTERCEPT_CHOICE dist {curDist} action replace, thisValue {thisValue:.2f}, '
-                        f'existingValue {existing.econValue:.2f}, recapTurns {recapTurns}, '
-                        f'newStart {path.start.tile}, newTail {path.tail.tile}, existingStart {existing.path.start.tile}, existingTail {existing.path.tail.tile}, '
-                        f'newDamageBlocked {blockedDamage:.2f}, existingDamageBlocked {existing.damage_blocked:.2f}, '
-                        f'newRawValueNoRecap {rawValueNoRecap:.2f}, existingRecaptureTurns {existing.recapture_turns}, '
-                        f'newWorstCase {worstCaseInterceptMoves}, existingWorstCase {existing.worst_case_intercept_moves}, baseLen {baseLen}')
-                bestInterceptTable[curDist] = opt
-            elif self.log_debug:
-                logbook.info(
-                    f'DIAG_INTERCEPT_CHOICE dist {curDist} action keep-existing, thisValue {thisValue:.2f}, '
-                    f'existingValue {existing.econValue:.2f}, recapTurns {recapTurns}, '
-                    f'newStart {path.start.tile}, newTail {path.tail.tile}, existingStart {existing.path.start.tile}, existingTail {existing.path.tail.tile}, '
-                    f'newDamageBlocked {blockedDamage:.2f}, existingDamageBlocked {existing.damage_blocked:.2f}, '
-                    f'newRawValueNoRecap {rawValueNoRecap:.2f}, existingRecaptureTurns {existing.recapture_turns}, baseLen {baseLen}')
-        return True
-
-    def _should_replace_best_intercept_option(
-            self,
-            interception: ArmyInterception,
-            existing: InterceptionOptionInfo,
-            candidate: InterceptionOptionInfo,
-    ) -> bool:
-        if candidate.econValue < existing.econValue:
-            return False
-
-        if candidate.econValue > existing.econValue:
-            return True
-
-        if candidate.worst_case_intercept_moves < existing.worst_case_intercept_moves:
-            return True
-
-        if candidate.worst_case_intercept_moves > existing.worst_case_intercept_moves:
-            return False
-
-        targetMap = self.map.distance_mapper.get_tile_dist_matrix(interception.target_tile)
-        candidateDist = targetMap.raw[candidate.path.tail.tile.tile_index]
-        existingDist = targetMap.raw[existing.path.tail.tile.tile_index]
-
-        # UnitTests.test_ArmyInterceptionUnit.ArmyInterceptionUnitTests.test_should_prefer_intercept_option_closer_to_enemy_threat_position_when_other_values_tie:
-        # When actual intercept paths are equivalent by value and timing, prefer the path whose intercept tile is closer to the enemy threat position instead of relying on traversal order.
-        return candidateDist < existingDist
-
-    def filter_interception_best_points(
-            self,
-            interception,
-            maxDepth,
-            positionsByTurn: typing.List[typing.Tuple[float, float]]
-    ):
-        # TODO sort by earliest intercept + chokeWidth?
-        # goodInterceptPoints: typing.Dict[Tile, InterceptPointTileInfo] = {}
-        for tile, interceptInfo in interception.common_intercept_chokes.items():
-            if tile.isCity and tile.isNeutral:
-                continue
-            # # TODO where does this 3 come from...? I think this lets the intercept chase, slightly...?
-            # # THE 3 is necessary to chase 1 tile behind. I'm not sure why, though...
-            # arbitraryOffset = 3
-            # # TODO for final tile in the path, if tile is recapturable (city, normal tile) then increase maxDepth to turnsLeftInCycle
-            turnsToIntercept = interceptInfo.max_delay_turns
-
-            depth = min(maxDepth, turnsToIntercept)
-            interceptInfo.max_search_dist = depth
-
-        # return
-        targetMap = self.map.distance_mapper.get_tile_dist_matrix(interception.target_tile)
-        toBypassFullSearch = []
-        for tile, interceptInfo in sorted(interception.common_intercept_chokes.items(), key=lambda kvp: targetMap.raw[kvp[0].tile_index]):
-            if tile.isCity and tile.isNeutral:
-                continue
-
-            depth = interceptInfo.max_search_dist
-            currentDist = targetMap.raw[tile.tile_index]
-            euclidIntDist = 5
-            if currentDist < len(positionsByTurn) and positionsByTurn[currentDist] is not None:
-                (x, y) = positionsByTurn[currentDist]
-                euclidIntDist = self.map.euclidDist(x, y, tile.x, tile.y)
-            reduced = False
-            for adj in tile.movable:
-                adjIntInfo = interception.common_intercept_chokes.get(adj, None)
-                if adjIntInfo is None:
-                    continue
-                altDist = targetMap.raw[adj.tile_index]
-                euclidAdjIntDist = 5
-                if altDist < len(positionsByTurn) and positionsByTurn[altDist] is not None:
-                    (altX, altY) = positionsByTurn[altDist]
-                    euclidAdjIntDist = self.map.euclidDist(altX, altY, adj.x, adj.y)
-
-                # TODO there is no way this is right but it already makes more tests pass than did before...?
-                # if adjIntInfo.max_search_dist - euclidAdjIntDist > depth - euclidIntDist:
-                offs = 0
-                if altDist < currentDist:
-                    # dont eliminate later intercepts based on better points closer to the tile that may not be reachable
-                    # continue
-                    offs = 1
-
-                if euclidAdjIntDist + offs < euclidIntDist:
-                    # then we would ALWAYS intercept at the other adjacent, and can skip this one.
-                    if self.log_debug:
-                        logbook.info(f'\r\n    {str(tile)} Reducing depth to {2 - interceptInfo.max_choke_width} orig depth {depth} + euclidIntDist {euclidIntDist:.2f} due to adjacent {adj} depth {adjIntInfo.max_search_dist} + euclidAdjIntDist {euclidAdjIntDist:.2f}')
-                    toBypassFullSearch.append(interceptInfo)
-                    reduced = True
-                    break
-            if self.log_debug and not reduced:
-                logbook.info(f'\r\n    {str(tile)} KEPT depth {depth} + euclidIntDist {euclidIntDist:.2f}')
-
-        for intInfo in toBypassFullSearch:
-            # intInfo.max_search_dist = min(intInfo.max_search_dist, 1)
-            intInfo.max_search_dist = min(intInfo.max_search_dist, 2 - intInfo.max_choke_width)
-
-        # Tests/test_ArmyInterception.py::test_should_delay_a_move_to_guarantee_intercept
-        # (live 1DYwJ6vgp t337): the enemy's immediate commit tiles
-        # (tileDistancesLookup[1]) are exactly the intercept points a covering
-        # stack one further step out needs options for - _should_delay_or_split
-        # can only flag a delay/split on a source whose candidates exist, and
-        # none exist when these chokes are unsearchable. Their
-        # max_delay_turns collapses to <= 0 whenever ANY threat in the fan
-        # can't be intercepted there (the min over threats in
-        # commonMinDelayTurns - at t337 the westbound threat bottomed 15,10 out
-        # even though it is the key commit tile for the general-dive threat).
-        # Floor the search depth of enemy-next chokes at 1 so stacks adjacent
-        # to them produce candidates; deeper coverage still uses the computed
-        # delay turns.
-        enemyNextTiles: typing.Set[Tile] = set()
-        for threat in interception.threats:
-            if threat.armyAnalysis is None:
-                continue
-            tilesAtDist = threat.armyAnalysis.tileDistancesLookup.get(1, None)
-            if tilesAtDist:
-                enemyNextTiles.update(tilesAtDist)
-        for tile in enemyNextTiles:
-            intInfo = interception.common_intercept_chokes.get(tile, None)
-            if intInfo is not None and intInfo.max_search_dist < 1:
-                intInfo.max_search_dist = 1
+                    if tile.army < threat.threatValue // 5:
+                        curAmount -= tile.army + curOffset
+                if curTurn % 50 == 0:
+                    curOffset += 1
+                curTurn += 1
+            maxAmount = max(maxAmount, curAmount)
+        return maxAmount
 
     def _get_max_interception_search_depth(self, threats: typing.List[ThreatObj]) -> int:
-        """
-        Econ-only intercept searches are capped at 2/3rds of the longest threat path plus one, using the maximum length of all threat paths for this tile rather than whichever threat has the best value. General and city target threats still require full-depth checks, so their length is a floor on the capped econ search distance.
-        """
+        """Legacy depth heuristic retained for compatibility unit tests."""
         maxThreatLen = 0
         minLen = 0
         for threat in threats:
             maxThreatLen = max(threat.turns, maxThreatLen)
             if threat.path.tail.tile.isGeneral or threat.path.tail.tile.isCity:
                 minLen = max(minLen, threat.turns)
-
         lengthToCheck = int(maxThreatLen * 2 / 3) + 1
         return max(lengthToCheck, minLen)
 
-    def _get_intercept_paths(
+    def ensure_threat_army_analysis(self, threat: ThreatObj) -> bool:
+        """Build the legacy ArmyAnalyzer for callers that still require it."""
+        if threat.path.value == 0:
+            threat.path.calculate_value(threat.threatPlayer, self.map.team_ids_by_player_index)
+        if threat.armyAnalysis is None:
+            threat.armyAnalysis = ArmyAnalyzer.build_from_path(
+                self.map,
+                threat.path,
+                bypassRetraverse=threat.threatType == ThreatType.Econ,
+                maxDist=max(int(6 + threat.turns / 2), self.map.get_distance_between(threat.path.start.tile, threat.path.tail.tile)),
+            )
+            return True
+        return False
+
+    def _is_intercept_from_threatened_friendly_city(self, interception: ArmyInterception, path: Path) -> bool:
+        """Whether the path starts on a friendly city targeted by a strong threat."""
+        startTile = path.start.tile
+        if not startTile.isCity or not self.map.is_tile_friendly(startTile):
+            return False
+        for threat in interception.threats:
+            if threat.path.tail.tile == startTile and threat.threatValue > threat.turns // 2:
+                return True
+        return False
+
+    def _route_tile_value(self, tile: Tile, targetPlayer: int) -> float:
+        """Economic capture value of arriving on a tile during a friendly route."""
+        if tile.isObstacle or (tile.isCity and tile.isNeutral):
+            return 0.0
+        if self.map.is_tile_friendly(tile):
+            return 0.0
+        if self.map.is_tile_on_team_with(tile, targetPlayer):
+            val = TARGET_CAP_VALUE
+            if tile.isCity:
+                val += OWNED_CITY_CAP_VALUE_BONUS
+            if tile.isGeneral:
+                val += GENERAL_CAP_VALUE
+            return val
+        if tile.player >= 0:
+            return OTHER_PARTY_CAP_VALUE
+        return NEUTRAL_CAP_VALUE
+
+    def _enemy_capture_value(self, tile: Tile, enemyPlayer: int, isKillGeneral: bool) -> float:
+        """Damage value when the enemy branch captures a tile."""
+        if self.map.is_tile_friendly(tile):
+            val = TARGET_CAP_VALUE
+            if tile.isCity:
+                val += OWNED_CITY_CAP_VALUE_BONUS
+            if tile.isGeneral and isKillGeneral:
+                val += GENERAL_CAP_VALUE
+            return val
+        if tile.player < 0:
+            return NEUTRAL_CAP_VALUE
+        if self.map.is_tile_on_team_with(tile, enemyPlayer):
+            return 0.0
+        return OTHER_PARTY_CAP_VALUE
+
+    def _path_nodes(self, path: Path) -> typing.List[PathMove]:
+        """Return the linked PathMove nodes for a Path."""
+        nodes: typing.List[PathMove] = []
+        node = path.start
+        while node is not None:
+            nodes.append(node)
+            node = node.next
+        return nodes
+
+    def _simulate_enemy_branch(
             self,
-            interceptAtTile: Tile,
-            interception: ArmyInterception,
-            maxDepth: int,
+            threat: ThreatObj,
+            threatInfo: ThreatValueInfo,
             turnsLeftInCycle: int,
-            threatDistFromCommon: int,
-            searchingPlayer: int,
-            positionsByTurn: typing.List[typing.Tuple[float, float]],
-            allowedSearchRegion: bytearray,
-            otherThreatsBlockingTiles: typing.Dict[Tile, ThreatBlockInfo] | None = None,
-            relaxedSearchDirection: bool = False
-    ) -> typing.Dict[int, Path]:
-        # negs = set()
-        # if not self.map.is_tile_friendly(tile):
-        #     negs.add(tile)
-
-        startArmy = 0
-        if self.map.is_tile_on_team_with(interceptAtTile, searchingPlayer):
-            startArmy = 0 - interceptAtTile.army
-
-        threatTile = interception.threats[0].path.start.tile
-
-        def valueFunc(curTile: Tile, prioObj):
-            if curTile in interception.excluded_source_tiles:
-                return None
-            (
-                dist,
-                euclidIntDist,
-                negTileCapPoints,
-                negArmy,
-                fromTile
-            ) = prioObj
-            # in_bounding_box = (6 <= curTile.x <= 7) and (5 <= curTile.y <= 7)
-            # if in_bounding_box and self.log_debug:
-            #     logbook.info(f'POPPED {curTile} with dist={dist}, euclidIntDist={euclidIntDist}, negTileCapPoints={negTileCapPoints}, negArmy={negArmy}, fromTile={fromTile}')
-
-            if curTile.player != searchingPlayer:
-                return None
-
-            if curTile.army <= 1:
-                return None
-
-            if negArmy > 0:
-                return None
-
-            recapVal = 0 - (negTileCapPoints + negArmy)
-
-            a = self.map
-
-            return (
-                recapVal,
-                0 - negTileCapPoints,
-                0 - negArmy
-            )
-
-        threatDistMap = self.map.distance_mapper.get_tile_dist_matrix(threatTile)
-        numPositions = len(positionsByTurn)
-
-        def prioFunc(nextTile: Tile, prioObj):
-
-            dist: int
-            toEuclidLast: float
-            negTileCapPoints: float
-            negArmy: int
-            toTile: Tile
-
-            (
-                dist,
-                toEuclidLast,
-                negTileCapPoints,
-                negArmy,
-                toTile
-            ) = prioObj
-
-            dist += 1
-            fromEuclidCur = 100
-
-            # UnitTests/test_ArmyInterceptionUnit/ArmyInterceptionUnitTests/test_should_correctly_value_intercept_from_general - logging to understand why path selection doesn't pick tile closest to enemy threat average position
-            # in_bounding_box = (6 <= nextTile.x <= 7) and (5 <= nextTile.y <= 7)
-
-            # Tests/test_BotBehavior.py test_should_not_play_requiredDelay_interception_move_without_the_delay_part:
-            # this used to check distance from the single furthest-back common intercept choke, which gets hijacked
-            # by divergent econ threats and silently pruned all expansions near the kill threat's intercept area.
-            # allowedSearchRegion is the union of all common intercept chokes' funnels instead.
-            if not allowedSearchRegion[nextTile.tile_index]:
-                if self.log_debug:
-                    logbook.info(f'skipping {nextTile}->{toTile} because {nextTile} is outside the allowed intercept search region')
-                return None
-
-            if nextTile.isCity and nextTile.isNeutral:
-                # if in_bounding_box and self.log_debug:
-                #     logbook.info(f'BOUNDING BOX: {nextTile} skipped due to neutral city')
-                # if in_bounding_box and self.log_debug:
-                #     logbook.info(f'BOUNDING BOX EVAL: {nextTile}->{toTile} SKIP neutral city')
-                return None
-
-            if self.map.is_tile_on_team_with(nextTile, searchingPlayer):
-                negArmy -= nextTile.army
+    ) -> EnemyBranch:
+        """Forward-simulate one threat path with concrete generals.io move/regen physics."""
+        tiles = threat.path.tileList
+        nodes = self._path_nodes(threat.path)
+        enemyPlayer = threat.threatPlayer
+        n = len(tiles)
+        enemyArmy: typing.List[int] = [max(0, tiles[0].army)]
+        stepGain = [0.0] * n
+        stepDefense = [-1] * n
+        stepRegen = [0] * n
+        stepHostile = [False] * n
+        damageAt = [0.0] * n
+        cumDamage = [0.0] * n
+        army = enemyArmy[0]
+        alive = army > 1
+        cum = 0.0
+        isKillGeneral = tiles[-1].isGeneral and self.map.is_tile_friendly(tiles[-1]) and threat.threatType == ThreatType.Kill and threat.threatValue > 0
+        isKillCity = tiles[-1].isCity and not tiles[-1].isGeneral and self.map.is_tile_friendly(tiles[-1]) and threat.threatType == ThreatType.Kill and threat.threatValue > 0
+        for i in range(1, n):
+            dest = tiles[i]
+            curTurn = self.map.turn + i
+            moveHalf = nodes[i - 1].move_half if i - 1 < len(nodes) else False
+            if not alive or army <= 1:
+                enemyArmy.append(0)
+                continue
+            sent = army // 2 if moveHalf else army - 1
+            if sent <= 0:
+                alive = False
+                enemyArmy.append(0)
+                continue
+            sameTeam = dest.player >= 0 and self.map.is_tile_on_team_with(dest, enemyPlayer)
+            captured = False
+            if sameTeam:
+                newArmy = sent + dest.army
+                stepGain[i] = float(dest.army)
+                stepDefense[i] = -1
+                stepHostile[i] = False
             else:
-                negArmy += nextTile.army
-                negTileCapPoints += 1
-                if not nextTile.isNeutral:
-                    negTileCapPoints += 1
-
-            negArmy += 1
-
-            approxPosX: float = -1.0
-            approxPosY: float = -1.0
-
-            # newDist =
-            nextTileDistToThreat: int = threatDistMap.raw[nextTile.tile_index]
-            toTileDistToThreat: int = threatDistMap.raw[toTile.tile_index]
-            nextDistTuple = positionsByTurn[nextTileDistToThreat - 1] if 0 < nextTileDistToThreat <= numPositions else None
-            toDistTuple = positionsByTurn[toTileDistToThreat] if 0 <= toTileDistToThreat < numPositions else None
-            if nextDistTuple:
-                approxPosX, approxPosY = nextDistTuple
-                fromEuclidCur = self.map.euclidDist(approxPosX, approxPosY, nextTile.x, nextTile.y)
-                # if in_bounding_box and self.log_debug:
-                #     logbook.info(
-                #         f'EVAL FOR: {nextTile}->{toTile} Euclid {nextTile}<->{approxPosX:.2f},{approxPosY:.2f}={fromEuclidCur:.3f}')
-
-                if toDistTuple:
-                    lastApproxPosX, lastApproxPosY = toDistTuple
-                    isApproxMtn = self.map.grid[round(approxPosY)][round(approxPosX)].isObstacle
-                    # TODO this can exclude the sqrt part of euclid...
-
-                    if toTile is not None and not isApproxMtn:
-                        # euclidIntDistRecalcFromLast = self.map.euclidDist(lastApproxPosX, lastApproxPosY, nextTile.x, nextTile.y)
-                        # TODO needs to switch to negative tiles, and only be supplied when in actual danger and need to intercept with OTHER tiles than the negative tiles, EG last second defense
-                        # threatBlock = otherThreatsBlockingTiles.get(nextTile, None)
-                        # if threatBlock and threatBlock.amount_needed_to_block > nextTile.army:
-                        # if threatBlock and toTile in threatBlock.blocked_destinations:
-                        #     return None
-                        # if toTile in threatBlock.blocked_destinations:
-                        if toTileDistToThreat is None:
-                            # if not DebugHelper.IS_DEBUGGING:
-                            #     return None
-                            raise AssertionError(f'{repr(interceptAtTile)}->{repr(toTile)}: {toTileDistToThreat}')
-                        if nextTileDistToThreat is None:
-                            # if not DebugHelper.IS_DEBUGGING:
-                            #     return None
-                            raise AssertionError(f'{repr(interceptAtTile)}->{repr(nextTile)}: {nextTileDistToThreat}')
-
-                        # TODO THIS IS NO LONGER VALID ALONE BECAUSE WE PRUNE POOR ADJACENCIES, SO WE NO LONGER CHECK EVERYTHING CLOSER, THERE ARE CASES WHERE WE PLAN PARALLELS NEXT TO THINGS. SEE test_should_continue_to_intercept_army
-                        if toTileDistToThreat > nextTileDistToThreat and not relaxedSearchDirection:
-                            # return None
-                            toEuclid = self.map.euclidDist(approxPosX, approxPosY, toTile.x, toTile.y)
-                            toLastEuclid = self.map.euclidDist(lastApproxPosX, lastApproxPosY, toTile.x, toTile.y)
-                            # if toEuclid > euclidIntDistRecalcFromLast + 0.8 and toEuclid >= 1:  # this fails when trying to intercept threats that could go either way around a mountain.
-                            if fromEuclidCur < toLastEuclid + 0.5: # and toEuclid >= 1
-                                # we're moving away from the intercept... we were closer last move.
-                                # if in_bounding_box and self.log_debug:
-                                #     logbook.info(f'BOUNDING BOX SKIP: {nextTile}->{toTile} toTileDistToThreat={toTileDistToThreat} nextTileDistToThreat={nextTileDistToThreat} fromEuclidCur={fromEuclidCur:.3f} toLastEuclid={toLastEuclid:.3f} toEuclid={toEuclid:.3f} approxPos=({approxPosX:.2f},{approxPosY:.2f}) lastApproxPos=({lastApproxPosX:.2f},{lastApproxPosY:.2f})')
-                                if self.log_debug:
-                                    logbook.info(f'skipping {nextTile}->{toTile} because fromEuclidCur {fromEuclidCur:.3f} < toLastEuclid {toLastEuclid:.3f} + 0.5  :  (toEuclid {toEuclid:.3f}, toEuclidLast {toEuclidLast:.3f}) (approxX {approxPosX:.2f}, approxY {approxPosY:.2f}), (lastApproxX {lastApproxPosX:.2f}, lastApproxY {lastApproxPosY:.2f})')
-                                return None
-                            else:
-                                # if in_bounding_box and self.log_debug:
-                                #     logbook.info(f'BOUNDING BOX ALLOW: {nextTile}->{toTile} toTileDistToThreat={toTileDistToThreat} nextTileDistToThreat={nextTileDistToThreat} fromEuclidCur={fromEuclidCur:.3f} toLastEuclid={toLastEuclid:.3f} toEuclid={toEuclid:.3f} approxPos=({approxPosX:.2f},{approxPosY:.2f}) lastApproxPos=({lastApproxPosX:.2f},{lastApproxPosY:.2f})')
-                                if self.log_debug:
-                                    logbook.info(f'ALLOWING {nextTile}->{toTile} because fromEuclidCur {fromEuclidCur:.3f} > toLastEuclid {toLastEuclid:.3f} + 0.5  :  (toEuclid {toEuclid:.3f}, toEuclidLast {toEuclidLast:.3f}) (approxX {approxPosX:.2f}, approxY {approxPosY:.2f}), (lastApproxX {lastApproxPosX:.2f}, lastApproxY {lastApproxPosY:.2f})')
-
-                #
-                # prevDistTuple = positionsByTurn.get(dist - 1, None)
-                # if prevDistTuple:
-                #     prevApproxPosX, prevApproxPosY = prevDistTuple
-                #     prevEuclidIntDist = self.map.euclidDistExp(prevApproxPosX, prevApproxPosY, nextTile.x, nextTile.y)
-                #     if prevEuclidIntDist < euclidIntDistRecalcFromLast:  # prevEuclidIntDist + 0.33
-                #         # we're moving away from the intercept... we were closer last move.
-                #         return None
-            else:
-                if toTileDistToThreat > nextTileDistToThreat and not relaxedSearchDirection:
-                    # we're moving away from the intercept... we were closer last move.
-                    # if in_bounding_box and self.log_debug:
-                    #     logbook.info(f'BOUNDING BOX SKIP (no pos): {nextTile}->{toTile} toTileDistToThreat={toTileDistToThreat} > nextTileDistToThreat={nextTileDistToThreat}')
-                    if self.log_debug:
-                        logbook.info(
-                            f'(no pos) skipping {nextTile}->{toTile} because toTileDistToThreat {toTileDistToThreat} > nextTileDistToThreat {nextTileDistToThreat}')
-                    return None
+                defense = dest.army
+                stepDefense[i] = defense
+                stepGain[i] = 0.0
+                stepHostile[i] = True
+                if sent > defense:
+                    newArmy = sent - defense
+                    captured = True
                 else:
-                    # if in_bounding_box and self.log_debug:
-                    #     logbook.info(f'BOUNDING BOX EVAL (no pos, toTileDistToThreat <= nextTileDistToThreat): {nextTile}->{toTile} toTileDistToThreat={toTileDistToThreat} nextTileDistToThreat={nextTileDistToThreat}')
-                    pass
-                # happens when we intercept further than the threat length eg defending a city (?)
-                pass
-                #euclidIntDistRecalcFromLast = 100
-                # raise Exception(f'This shouldnt be possible {nextTile}  <-  {toTile}  dist {dist}')
-
-            # if in_bounding_box and self.log_debug:
-            #     threatPosAtDist = f'({approxPosX:.2f},{approxPosY:.2f})' if nextDistTuple else 'None'
-            #     logbook.info(f'BOUNDING BOX EVAL: {nextTile}->{toTile} RETURN prio=(dist={dist}, fromEuclidCur={fromEuclidCur:.3f}, negTileCapPoints={negTileCapPoints}, negArmy={negArmy}) threatPosAtDist{nextTileDistToThreat}={threatPosAtDist}')
-
-            return (
-                dist,
-                fromEuclidCur,
-                negTileCapPoints,
-                negArmy,
-                nextTile
-            )
-
-        # TODO can we just combine searches into one big search...? this is already per tile per distance...
-        startDist = threatDistMap.raw[interceptAtTile.tile_index]
-        startEuclid = startDist
-        rawPos = positionsByTurn[startDist] if startDist < numPositions else None
-        if rawPos is not None:
-            (startPosX, startPosY) = rawPos
-            startEuclid = self.map.euclidDist(startPosX, startPosY, interceptAtTile.x, interceptAtTile.y)
-        startTiles = {interceptAtTile: ((0, startEuclid, 0, startArmy, interceptAtTile), 0)}
-        results = SearchUtils.breadth_first_dynamic_max_per_tile_per_distance(
-            self.map,
-            startTiles=startTiles,
-            valueFunc=valueFunc,
-            maxDepth=maxDepth,
-            noNeutralCities=True,
-            priorityFunc=prioFunc,
-            negativeTiles=interception.positive_threat_subsegment_negative_tile_indexes,
-            logResultValues=self.log_debug
+                    newArmy = 0
+                    alive = False
+            ownsDest = sameTeam or captured
+            regen = 0
+            if ownsDest:
+                if curTurn % 50 == 0:
+                    regen += 1
+                if curTurn % 2 == 0 and (dest.isCity or dest.isGeneral):
+                    regen += 1
+            newArmy += regen
+            stepRegen[i] = regen
+            if captured:
+                damageAt[i] = self._enemy_capture_value(dest, enemyPlayer, isKillGeneral)
+            cum += damageAt[i]
+            cumDamage[i] = cum
+            army = newArmy
+            enemyArmy.append(army)
+            if army <= 0:
+                alive = False
+        if isKillGeneral and enemyArmy[-1] <= 0 and threat.threatValue <= 0:
+            isKillGeneral = False
+        damageLimit = turnsLeftInCycle
+        if isKillGeneral or isKillCity:
+            damageLimit = max(damageLimit, n - 1)
+        damageLimit = max(0, min(n - 1, damageLimit))
+        totalDamage = cumDamage[damageLimit] if n > 0 else 0.0
+        effectiveTurns = min(n - 1, max(1, threat.turns))
+        return EnemyBranch(
+            threat=threat,
+            threat_value_info=threatInfo,
+            enemy_player=enemyPlayer,
+            tiles=tiles,
+            nodes=nodes,
+            enemy_army=enemyArmy,
+            step_gain=stepGain,
+            step_defense=stepDefense,
+            step_regen=stepRegen,
+            step_hostile=stepHostile,
+            damage_at_step=damageAt,
+            cum_damage=cumDamage,
+            total_damage=totalDamage,
+            effective_turns=effectiveTurns,
+            damage_limit=damageLimit,
+            is_kill_general=isKillGeneral,
+            is_kill_city=isKillCity,
         )
 
-        paths = results.get(interceptAtTile, [])
-
-        byDist = {}
-        if self.log_debug:
-            logbook.info(f'@{str(interceptAtTile)} depth{maxDepth} returned {len(paths)} paths.')
-        for path in paths:
-            # path.tail.tile is actually start tile since we're about to reverse the path.
-            if path.tail.tile in interception.positive_threat_subsegment_negative_tile_indexes:
-                allInSet = True
-                for threat in interception.threats:
-                    if path.tail.tile not in threat.path.tileSet:
-                        allInSet = False
-                        break
-                if allInSet:
-                    logbook.info(
-                        f'  skipping path len {path.length} starting at positive_threat_subsegment_negative_tile_indexes tile {path.tail.tile} because every single threat path included this start tile')
+    def _build_enemy_branches(
+            self,
+            threatValues: typing.List[ThreatValueInfo],
+            turnsLeftInCycle: int,
+    ) -> typing.List[EnemyBranch]:
+        """Build the credible enemy branch fan for one threat source."""
+        candidates: typing.List[EnemyBranch] = []
+        seenPaths: typing.Dict[typing.Tuple[int, ...], EnemyBranch] = {}
+        for threatInfo in threatValues:
+            threat = threatInfo.threat
+            pathTiles = threat.path.tileList
+            if len(pathTiles) <= 1:
+                continue
+            source = pathTiles[0]
+            if source.lastMovedTurn < self.map.turn - 2:
+                visibleLethalGeneral = (
+                    source.visible
+                    and threat.threatType == ThreatType.Kill
+                    and threat.threatValue > 0
+                    and threat.path.tail.tile.isGeneral
+                )
+                if not visibleLethalGeneral:
                     continue
-
-                armyFact = (interception.base_threat_army * (path.length + 1)) // (path.length + 2)
-                if path.tail.tile.army < armyFact:
-                    logbook.info(f'  skipping path len {path.length} starting at positive_threat_subsegment_negative_tile_indexes tile {path.tail.tile} due to army {path.tail.tile.army} < {armyFact:.2f} ((base_threat_army {interception.base_threat_army} * (path.length {path.length} + 1)) // (path.length {path.length} + 2))')
+            branch = self._simulate_enemy_branch(threat, threatInfo, turnsLeftInCycle)
+            key = tuple(tile.tile_index for tile in branch.tiles)
+            existing = seenPaths.get(key)
+            if existing is None or (branch.total_damage, branch.effective_turns) > (existing.total_damage, existing.effective_turns):
+                seenPaths[key] = branch
+        branches = list(seenPaths.values())
+        killBranches = [b for b in branches if b.is_kill_general or b.is_kill_city]
+        econBranches = [b for b in branches if not (b.is_kill_general or b.is_kill_city)]
+        keptEcon: typing.List[EnemyBranch] = []
+        if econBranches:
+            bestVt = max(b.threat_value_info.econ_value_per_turn for b in econBranches)
+            viable = [
+                b for b in econBranches
+                if b.threat_value_info.econ_value_per_turn >= bestVt * 0.50 and b.total_damage > 0
+            ]
+            if not viable:
+                viable = [max(econBranches, key=lambda b: (b.threat_value_info.econ_value_per_turn, b.total_damage))]
+            firstSteps: typing.Set[int] = set()
+            for branch in sorted(viable, key=lambda b: (-b.threat_value_info.econ_value_per_turn, b.tiles[1].tile_index if len(b.tiles) > 1 else -1)):
+                if len(keptEcon) >= 8:
+                    break
+                firstIndex = branch.tiles[1].tile_index if len(branch.tiles) > 1 else -1
+                if firstIndex in firstSteps and len(keptEcon) >= 4:
                     continue
+                firstSteps.add(firstIndex)
+                keptEcon.append(branch)
+        alternateFlanks = self._build_alternate_kill_flanks(
+            killBranches, set(seenPaths.keys()), turnsLeftInCycle)
+        out = killBranches + alternateFlanks + keptEcon
+        if len(out) == 0 and len(branches) > 0:
+            out = [max(branches, key=lambda b: (b.threat_value_info.econ_value_per_turn, b.total_damage))]
+        return out
+
+    def _find_alternate_flank_path(
+            self,
+            branch: EnemyBranch,
+            avoidIndices: typing.Set[int],
+            maxMoves: int,
+            baseTileIds: typing.Set[int],
+    ) -> typing.List[Tile] | None:
+        """Bounded BFS for an enemy path to the branch endpoint avoiding tiles."""
+        start = branch.tiles[0]
+        goal = branch.tiles[-1]
+        startIndex = start.tile_index
+        goalIndex = goal.tile_index
+        if startIndex in avoidIndices or goalIndex in avoidIndices:
+            return None
+        parent: typing.Dict[int, int] = {}
+        visited: typing.Set[int] = {startIndex}
+        frontier: typing.List[Tile] = [start]
+        for _step in range(maxMoves):
+            nextFrontier: typing.List[Tile] = []
+            for cur in frontier:
+                for nxt in cur.movableNoObstacles:
+                    if nxt.isCity and nxt.isNeutral:
+                        continue
+                    nxtIndex = nxt.tile_index
+                    if nxtIndex in avoidIndices or nxtIndex in visited:
+                        continue
+                    if (nxt.army > 3
+                            and nxtIndex not in baseTileIds
+                            and self.map.is_tile_enemy(nxt)):
+                        # A flank detour must never absorb a large sibling
+                        # enemy stack — the unweighted BFS walked over the
+                        # 131-army stack on t588 and minted an ear=131 phantom.
+                        continue
+                    visited.add(nxtIndex)
+                    parent[nxtIndex] = cur.tile_index
+                    if nxtIndex == goalIndex:
+                        flankTiles = [nxt]
+                        while flankTiles[-1].tile_index != startIndex:
+                            flankTiles.append(self.map.tiles_by_index[parent[flankTiles[-1].tile_index]])
+                        flankTiles.reverse()
+                        return flankTiles
+                    nextFrontier.append(nxt)
+            frontier = nextFrontier
+            if not frontier:
+                break
+        return None
+
+    def _build_alternate_kill_flanks(
+            self,
+            killBranches: typing.List[EnemyBranch],
+            existingKeys: typing.Set[typing.Tuple[int, ...]],
+            turnsLeftInCycle: int,
+    ) -> typing.List[EnemyBranch]:
+        """Synthesize the opposite-flank shortest kill path per lethal branch.
+
+        DangerAnalyzer emits a single shortest path per kill threat, so
+        intercepting one flank of the 2D shortest-path rectangle falsely
+        certifies safety while the enemy walks the other flank (t297/t289).
+        """
+        alternates: typing.List[EnemyBranch] = []
+        for base in killBranches:
+            if base.threat is None or len(base.tiles) < 3 or not base.is_kill_general:
+                # General kills only: synthetic 2-flank city branches broke
+                # city defense (defend_city_from_inbound, defend_city_and_then_die).
+                continue
+            baseMoves = len(base.tiles) - 1
+            baseTileIds = {t.tile_index for t in base.tiles}
+            avoidSets: typing.List[typing.Set[int]] = [{base.tiles[1].tile_index}]
+            if len(base.tiles) >= 4:
+                avoidSets.append({t.tile_index for t in base.tiles[1:-1]})
+            flankTiles: typing.List[Tile] | None = None
+            for avoid in avoidSets:
+                flankTiles = self._find_alternate_flank_path(base, avoid, baseMoves, baseTileIds)
+                if flankTiles is not None:
+                    break
+            if flankTiles is None:
+                continue
+            key = tuple(t.tile_index for t in flankTiles)
+            if key in existingKeys:
+                continue
+            altPath = Path()
+            for i, flankTile in enumerate(flankTiles):
+                if i == 0:
+                    altPath.add_start(flankTile)
                 else:
-                    logbook.info(f'  Hmmm, allowing {path.length} starting at positive_threat_subsegment_negative_tile_indexes tile {path.tail.tile} due to army {path.tail.tile.army} > {armyFact:.2f} ((base_threat_army {interception.base_threat_army} * (path.length {path.length} + 1)) // (path.length {path.length} + 2))')
+                    altPath.add_next(flankTile)
+            baseThreat = base.threat
+            altThreat = ThreatObj(
+                max(1, len(flankTiles) - 2),
+                baseThreat.threatValue,
+                altPath,
+                baseThreat.threatType,
+                baseThreat.saveTile,
+                baseThreat.armyAnalysis,
+            )
+            altBranch = self._simulate_enemy_branch(
+                altThreat, base.threat_value_info, turnsLeftInCycle)
+            if tuple(t.tile_index for t in altBranch.tiles) == tuple(t.tile_index for t in base.tiles):
+                continue
+            if not altBranch.enemy_army or altBranch.enemy_army[-1] <= 0:
+                continue
+            baseArr = base.enemy_army[-1] if base.enemy_army else 0
+            if altBranch.enemy_army[-1] > baseArr + 5:
+                # An alternate flank cannot arrive stronger than the threat it mirrors.
+                continue
+            if not (altBranch.is_kill_general or altBranch.is_kill_city):
+                continue
+            existingKeys.add(key)
+            alternates.append(altBranch)
+        return alternates
 
-            revPath = path.get_reversed()
-            if self.log_debug:
-                logbook.info(f'  path len {revPath.length} -- {str(revPath)}')
-            byDist[revPath.length] = revPath
+    def _branch_search_depth(self, branches: typing.List[EnemyBranch], turnsLeftInCycle: int) -> int:
+        """Compute the backward-search depth from econ and lethal branch lengths."""
+        econLens = [len(b.tiles) - 1 for b in branches if not (b.is_kill_general or b.is_kill_city)]
+        killLens = [len(b.tiles) - 1 for b in branches if b.is_kill_general or b.is_kill_city]
+        maxDepth = 1
+        if econLens:
+            # Cap econ depth at 10: deeper backward-BFS layers have the
+            # largest frontier yet their routes almost never survive the
+            # per-group routeCap / action caps (t708: depth-14 BFS built 724
+            # routes to evaluate <=64). Kill branches keep their own cap.
+            maxDepth = max(maxDepth, min(turnsLeftInCycle, max(econLens), 10))
+        if killLens:
+            maxDepth = max(maxDepth, min(22, max(killLens)))
+        return max(1, maxDepth)
 
-        return byDist
+    def _is_allowed_backward_tile(self, tile: Tile) -> bool:
+        """Backward expansion may traverse pathable non-neutral-city tiles."""
+        if tile.isObstacle:
+            return False
+        if tile.isCity and tile.isNeutral:
+            return False
+        return True
 
-    def _get_value_of_threat_blocked(self, interception: ArmyInterception, interceptPath: Path, best_enemy_threat_info: ThreatValueInfo, turnsLeftInCycle: int) -> typing.Tuple[Tile, float, int, int, int, int]:
-        """
-        Returns enInterceptPointTile, econValueBlocked, enemyArmyRemainingAtIntercept, enemyArmyIntercepted, bestCaseInterceptTurns, worstCaseInterceptTurns (if any).
+    def _is_threatened_friendly_source(self, tile: Tile, interception: ArmyInterception) -> bool:
+        """Whether a friendly source city is directly threatened enough to pin."""
+        if not tile.isCity or not self.map.is_tile_friendly(tile):
+            return False
+        for threat in interception.threats:
+            if threat.path.tail.tile == tile and threat.threatValue > threat.turns // 2:
+                return True
+        return False
 
-        enInterceptPointTile: the tile at which the intercept happens (not necessarily the last tile the enemy army captures, if not full blocked).
-        econValueBlocked: the econ value of the opponents attack that is blocked before round end. If enemy can still complete captures to round end despite the block, this will be 0.
-        enemyArmyRemainingAtIntercept: The amount of enemy army left at intercept. Negative if we have recapture army left over.
-        enemyArmyIntercepted: The amount of enemy army that gets collided with at the intercept point.
-        bestCaseInterceptTurns: the earliest the intercept could happen if they walk into us.
-        worstCaseInterceptTurns: the latest the intercept could happen if they go on the expected intercept courses but choose the most adversarial route.
-        """
-        best_enemy_threat = best_enemy_threat_info.threat
-        blockable = best_enemy_threat_info.econ_value
+    def _add_reverse_suffix(self, bucket: typing.List[ReverseSuffix], suffix: ReverseSuffix) -> None:
+        """Keep a 3-slot Pareto frontier per (tile, depth): army-best,
+        econ-best, and earliest-deadline."""
+        bucket.append(suffix)
+        armyBest = min(bucket, key=lambda s: s.army_rank_key)
+        econBest = min(bucket, key=lambda s: s.econ_rank_key)
+        deadlineBest = min(bucket, key=lambda s: s.deadline_rank_key)
+        kept: typing.List[ReverseSuffix] = []
+        for best in (armyBest, econBest, deadlineBest):
+            if all(best is not other for other in kept):
+                kept.append(best)
+        bucket[:] = kept
 
-        # TODO we dont need to recalculate this for the enemy threat every time...
-        collisionResult = self._get_result_of_executing_paths_to_intercept_point(interception, best_enemy_threat, interceptPath, turnsLeftInCycle)
-        turnsLeft = collisionResult.turns_left
-        armyAccumulatedByInterceptPath = collisionResult.friendly_army_at_intercept
-        bestCaseInterceptTurn = collisionResult.best_case_intercept_turn
-        worstCaseInterceptTurn = collisionResult.worst_case_intercept_turn
-        enInterceptPointPathNode = collisionResult.enemy_intercept_point_node
-        enPhysicalArmyAtTile = collisionResult.enemy_physical_army_at_intercept
-        if self.log_debug:
-            logbook.info(f'_get_result_of_executing_paths_to_intercept_point {interceptPath}:' +
-                        f'\nturnsLeft: {turnsLeft}' +
-                        f'\narmyAccumulatedByInterceptPath: {armyAccumulatedByInterceptPath}' +
-                        f'\nbestCaseInterceptTurn: {bestCaseInterceptTurn}' +
-                        f'\nworstCaseInterceptTurn: {worstCaseInterceptTurn}' +
-                        f'\nenInterceptPointPathNode: {enInterceptPointPathNode}' +
-                        f'\nenPhysicalArmyAtTile: {enPhysicalArmyAtTile}'
+    def _build_backward_routes(
+            self,
+            interception: ArmyInterception,
+            branches: typing.List[EnemyBranch],
+            maxDepth: int,
+            turnsLeftInCycle: int,
+            otherThreatsBlockingTiles: typing.Dict[Tile, ThreatBlockInfo] | None,
+    ) -> typing.List[RouteCandidate]:
+        """Direct backward time-expanded search from concrete (tile, deadline) seeds."""
+        seedDeadlines: typing.Dict[int, int] = {}
+
+        def addSeed(tile: Tile, deadline: int) -> None:
+            if tile is None or tile.isObstacle:
+                return
+            deadline = max(1, min(maxDepth, deadline))
+            old = seedDeadlines.get(tile.tile_index, -1)
+            if deadline > old:
+                seedDeadlines[tile.tile_index] = deadline
+
+        def isOwnGeneral(tile: Tile) -> bool:
+            # Only OUR general is never an upstream intercept contact for
+            # len >= 3 threats — a teammate's general is a legitimate target
+            # (defending the ally's kill branch is real work in 2v2).
+            return tile.isGeneral and tile.player == self.map.player_index
+
+        for branch in branches:
+            branchLen = len(branch.tiles) - 1
+            if branchLen <= 0:
+                continue
+            lethal = branch.is_kill_general or branch.is_kill_city
+            contactLimit = branchLen if lethal else min(branchLen, turnsLeftInCycle)
+            contactLimit = min(contactLimit, maxDepth)
+            # Our own general is never an upstream intercept contact: stepping
+            # onto it is gather-defense reinforcement, not a block (t148). The
+            # sole exception is an already-adjacent kill-general threat
+            # (len == 2) where reinforcing the general IS the defense.
+            allowGeneralSeed = branch.is_kill_general and len(branch.tiles) == 2
+            for t in range(1, contactLimit + 1):
+                enemyTile = branch.tiles[t]
+                if allowGeneralSeed or not isOwnGeneral(enemyTile):
+                    addSeed(enemyTile, t)
+                addSeed(branch.tiles[t - 1], t)
+                # For t >= 3 the depth-t contact wave already visits every
+                # neighbor of enemyTile at depth t - 1, so staging seeds are
+                # only needed for the first two contact turns.
+                if t <= 2:
+                    for neighbor in enemyTile.movable:
+                        if not self._is_allowed_backward_tile(neighbor):
+                            continue
+                        if not allowGeneralSeed and isOwnGeneral(neighbor):
+                            continue
+                        addSeed(neighbor, max(1, t - 1))
+                if t <= 8 and not lethal and turnsLeftInCycle >= t + 3:
+                    addSeed(enemyTile, min(maxDepth, turnsLeftInCycle - 2, t + 4))
+
+        if len(seedDeadlines) == 0:
+            return []
+
+        layers: typing.List[typing.Dict[int, typing.List[ReverseSuffix]]] = [dict() for _ in range(maxDepth + 1)]
+        for tileIndex, deadline in seedDeadlines.items():
+            tile = self.map.tiles_by_index[tileIndex]
+            suffix = ReverseSuffix(
+                tile=tile,
+                next=None,
+                depth=0,
+                visited_mask=1 << tileIndex,
+                delta_army=0.0,
+                route_econ=0.0,
+                required=1,
+                required_free=0,
+                cap_points=0.0,
+                deadline=deadline,
+                contact_tile=tile,
+                move_half=False,
+            )
+            layers[0].setdefault(tileIndex, []).append(suffix)
+
+        targetPlayer = interception.best_enemy_threat.threat.threatPlayer
+        routeTileValues: typing.Dict[int, float] = {}
+
+        def routeTileValue(tile: Tile) -> float:
+            """Memoized _route_tile_value for the fixed enemy target player."""
+            cached = routeTileValues.get(tile.tile_index)
+            if cached is None:
+                cached = self._route_tile_value(tile, targetPlayer)
+                routeTileValues[tile.tile_index] = cached
+            return cached
+
+        # Multi-source BFS distance (in moves) from every friendly army>=2 tile.
+        # A backward suffix that cannot reach any friendly source before its
+        # contact deadline can never emit a route, so its expansion is pruned.
+        tileCount = len(self.map.tiles_by_index)
+        unreachable = 1 << 30
+        allowedTiles = [False] * tileCount
+        friendlyDistList = [unreachable] * tileCount
+        friendlyTileFlags = [False] * tileCount
+        ownTileFlags = [False] * tileCount
+        distQueue: typing.Deque[int] = deque()
+        for tile in self.map.get_all_tiles():
+            tileIndex = tile.tile_index
+            # Route sources must be tiles WE own: is_tile_friendly is team-wide
+            # and would let a 2v2 teammate's army emit an illegal move (the
+            # select_move "tile we didn't own" crash). Team-friendly stays for
+            # transit/garrison metrics only.
+            if tile.player == self.map.player_index:
+                ownTileFlags[tileIndex] = True
+            if self._is_allowed_backward_tile(tile):
+                allowedTiles[tileIndex] = True
+                if self.map.is_tile_friendly(tile):
+                    friendlyTileFlags[tileIndex] = True
+                if ownTileFlags[tileIndex] and tile.army >= 2:
+                    friendlyDistList[tileIndex] = 0
+                    distQueue.append(tileIndex)
+        distHead = 0
+        while distHead < len(distQueue):
+            curIndex = distQueue[distHead]
+            distHead += 1
+            curDistTile = self.map.tiles_by_index[curIndex]
+            for nxt in curDistTile.movable:
+                if not self._is_allowed_backward_tile(nxt):
+                    continue
+                nxtIndex = nxt.tile_index
+                if friendlyDistList[nxtIndex] != unreachable:
+                    continue
+                friendlyDistList[nxtIndex] = friendlyDistList[curIndex] + 1
+                distQueue.append(nxtIndex)
+
+        # No backing up: an intercept route may never retreat from the threat
+        # it is stopping. Forward move pred -> cur is rejected when it walks
+        # strictly away from the threat source without approaching any branch's
+        # second tile, or when it walks further down a branch's own path (in
+        # front of the enemy) instead of cutting across or gathering from behind.
+        threatSource = branches[0].tiles[0]
+        threatSourceDist = self.map.distance_mapper.get_tile_dist_matrix(threatSource).raw
+        branchNextDistMaps: typing.List[typing.List[int]] = []
+        seenBranchNext: typing.Set[int] = set()
+        for branch in branches:
+            if len(branch.tiles) > 1 and branch.tiles[1].tile_index not in seenBranchNext:
+                seenBranchNext.add(branch.tiles[1].tile_index)
+                branchNextDistMaps.append(
+                    self.map.distance_mapper.get_tile_dist_matrix(branch.tiles[1]).raw
+                )
+        branchStepMaps: typing.List[typing.Dict[int, int]] = []
+        for branch in branches:
+            stepMap: typing.Dict[int, int] = {}
+            for stepIdx, stepTile in enumerate(branch.tiles):
+                if stepIdx >= 1 and stepTile.tile_index not in stepMap:
+                    stepMap[stepTile.tile_index] = stepIdx
+            branchStepMaps.append(stepMap)
+
+        addReverseSuffix = self._add_reverse_suffix
+        for depth in range(0, maxDepth):
+            for suffixList in layers[depth].values():
+                for suffix in suffixList:
+                    if depth + 1 > suffix.deadline:
+                        # Suffixes deeper than their contact deadline can never emit a route.
+                        continue
+                    cur = suffix.tile
+                    curIndex = cur.tile_index
+                    curIsFriendly = friendlyTileFlags[curIndex]
+                    remainingToSource = suffix.deadline - depth - 1
+                    # All route metrics depend only on the suffix and its current
+                    # tile, not on the predecessor, so compute them once per suffix.
+                    needOnCur = suffix.required + 1
+                    if curIsFriendly:
+                        requiredSent = max(1, needOnCur - cur.army)
+                        adjust = float(cur.army)
+                    elif depth == 0:
+                        # The depth-0 tile IS the contact seed: any arriving
+                        # stack engages the enemy there and the exact combat
+                        # outcome is resolved by the collision sim, so the
+                        # defender's garrison must not be charged into
+                        # required/delta_army (it would rank direct trades
+                        # like 103-vs-133 dead last and evict them).
+                        requiredSent = 1
+                        adjust = 0.0
+                    else:
+                        requiredSent = max(1, cur.army + needOnCur)
+                        adjust = -float(cur.army)
+                    # required_free tracks the army needed to reach the contact when only
+                    # the contact's own garrison is waived (a trade still has to arrive).
+                    needOnCurFree = suffix.required_free + 1
+                    if curIsFriendly:
+                        requiredSentFree = needOnCurFree - cur.army
+                    elif depth == 0:
+                        requiredSentFree = needOnCurFree
+                    else:
+                        requiredSentFree = cur.army + needOnCurFree
+                    requiredSentFree = max(1, requiredSentFree)
+                    newDelta = suffix.delta_army - 1.0 + adjust
+                    newEcon = suffix.route_econ + routeTileValue(cur)
+                    baseMask = suffix.visited_mask
+                    contactTile = suffix.contact_tile
+                    deadline = suffix.deadline
+                    newArmyRank = (requiredSent, requiredSentFree, -newDelta, -newEcon)
+                    newEconRank = (-(newEcon + 0.05 * newDelta), requiredSent, -newDelta)
+                    newDeadlineRank = (deadline, requiredSent, -newDelta, -newEcon)
+                    nextLayer = layers[depth + 1]
+                    for pred in cur.movable:
+                        predIndex = pred.tile_index
+                        if not allowedTiles[predIndex]:
+                            continue
+                        predBit = 1 << predIndex
+                        if baseMask & predBit:
+                            continue
+                        if friendlyDistList[predIndex] > remainingToSource:
+                            continue
+                        # Forward move pred -> cur must not back away from the threat.
+                        if threatSourceDist[curIndex] > threatSourceDist[predIndex]:
+                            approachesBranchNext = False
+                            for nextDist in branchNextDistMaps:
+                                if nextDist[curIndex] < nextDist[predIndex]:
+                                    approachesBranchNext = True
+                                    break
+                            if not approachesBranchNext:
+                                continue
+                        retreatsDownBranch = False
+                        for stepMap in branchStepMaps:
+                            curStep = stepMap.get(curIndex)
+                            predStep = stepMap.get(predIndex)
+                            if (curStep is not None and predStep is not None
+                                    and curStep > predStep):
+                                retreatsDownBranch = True
+                                break
+                        if retreatsDownBranch:
+                            continue
+                        # Skip construction when the frontier slots already hold
+                        # suffixes that beat this candidate on every slot it
+                        # could occupy (army-best, econ-best, deadline-best).
+                        existingBucket = nextLayer.get(predIndex)
+                        if existingBucket:
+                            slotArmy = min(existingBucket, key=lambda s: s.army_rank_key)
+                            slotEcon = min(existingBucket, key=lambda s: s.econ_rank_key)
+                            slotDeadline = min(existingBucket, key=lambda s: s.deadline_rank_key)
+                            if not (
+                                newArmyRank < slotArmy.army_rank_key
+                                or newEconRank < slotEcon.econ_rank_key
+                                or newDeadlineRank < slotDeadline.deadline_rank_key
+                            ):
+                                continue
+                        newSuffix = ReverseSuffix(
+                            tile=pred,
+                            next=suffix,
+                            depth=depth + 1,
+                            visited_mask=baseMask | predBit,
+                            delta_army=newDelta,
+                            route_econ=newEcon,
+                            required=requiredSent,
+                            required_free=requiredSentFree,
+                            cap_points=newEcon,
+                            deadline=deadline,
+                            contact_tile=contactTile,
+                            move_half=False,
+                        )
+                        if existingBucket is None:
+                            nextLayer[predIndex] = [newSuffix]
+                        else:
+                            addReverseSuffix(existingBucket, newSuffix)
+
+        excluded = interception.excluded_source_tiles
+        lethalBranches = [b for b in branches if b.is_kill_general]
+        maxEnemyArmy = max((b.enemy_army[0] for b in branches if b.enemy_army), default=1)
+
+        # Phase A: cheap feasibility filters and heuristic ranking without
+        # materializing tile chains (lethal branches can produce 20k+ suffixes).
+        pending: typing.List[typing.Tuple[float, int, ReverseSuffix, bool]] = []
+        for depth in range(1, maxDepth + 1):
+            for suffixList in layers[depth].values():
+                for suffix in suffixList:
+                    src = suffix.tile
+                    if not ownTileFlags[src.tile_index] or src.army < 2:
+                        continue
+                    if src in excluded:
+                        continue
+                    if self._is_threatened_friendly_source(src, interception):
+                        continue
+                    if depth > suffix.deadline:
+                        continue
+                    contactEnemy = not friendlyTileFlags[suffix.contact_tile.tile_index]
+                    feasible = (src.army - 1 >= suffix.required) or (
+                        contactEnemy and depth <= 2 and src.army - 1 >= suffix.required_free
+                    )
+                    if not feasible:
+                        continue
+                    firstHalf = False
+                    if otherThreatsBlockingTiles:
+                        blockInfo = otherThreatsBlockingTiles.get(src)
+                        if (blockInfo is not None and blockInfo.amount_needed_to_block > 0
+                                and suffix.next is not None
+                                and suffix.next.tile in blockInfo.blocked_destinations):
+                            remainingHalf = src.army - (src.army // 2)
+                            if remainingHalf >= blockInfo.amount_needed_to_block and src.army // 2 >= suffix.required:
+                                firstHalf = True
+                            else:
+                                continue
+                    sentFromSrc = (src.army // 2) if firstHalf else (src.army - 1)
+                    arrivingArmy = sentFromSrc + suffix.delta_army
+                    heuristic = (
+                        suffix.route_econ
+                        + 0.15 * min(max(0.0, arrivingArmy), float(maxEnemyArmy))
+                        + 0.02 * max(0.0, arrivingArmy - maxEnemyArmy)
+                        - 0.15 * depth
+                    )
+                    pending.append((heuristic, depth, suffix, firstHalf))
+
+        # Phase B: keep each source's strongest continuations so no source is
+        # starved while bounding route materialization and downstream evals.
+        pending.sort(key=lambda item: -item[0])
+        maxPerSource = 10
+        perSourceCount: typing.Dict[int, int] = {}
+        selected: typing.List[typing.Tuple[float, int, ReverseSuffix, bool]] = []
+        for item in pending:
+            srcIndex = item[2].tile.tile_index
+            count = perSourceCount.get(srcIndex, 0)
+            if count >= maxPerSource:
+                continue
+            perSourceCount[srcIndex] = count + 1
+            selected.append(item)
+
+        # Phase C: materialize chains and apply the expensive general-safety sim.
+        routes: typing.List[RouteCandidate] = []
+        for _heuristic, depth, suffix, firstHalf in selected:
+            src = suffix.tile
+            tiles: typing.List[Tile] = []
+            node: ReverseSuffix | None = suffix
+            while node is not None:
+                tiles.append(node.tile)
+                node = node.next
+            # suffix chain is source -> ... -> contact already.
+            if len(tiles) != depth + 1:
+                continue
+            if otherThreatsBlockingTiles:
+                # Interior hops vacate their tile: a route may not step from a
+                # blocking tile onto one of its blocked destinations.
+                abandonsBlock = False
+                for k in range(1, len(tiles) - 1):
+                    holdInfo = otherThreatsBlockingTiles.get(tiles[k])
+                    if (holdInfo is not None and holdInfo.amount_needed_to_block > 0
+                            and tiles[k + 1] in holdInfo.blocked_destinations):
+                        abandonsBlock = True
+                        break
+                if abandonsBlock:
+                    continue
+            halfFlags = [False] * depth
+            if depth > 0 and firstHalf:
+                halfFlags[0] = True
+            if src.isGeneral and lethalBranches:
+                probePath = self._build_path_from_tiles(tiles, halfFlags, 0)
+                if not self._is_general_source_intercept_safe(
+                        interception,
+                        probePath,
+                        turnsLeftInCycle,
+                        0,
+                        lethalBranches,
+                ):
+                    continue
+            routes.append(RouteCandidate(
+                source=src,
+                tiles=tiles,
+                move_half_flags=halfFlags,
+                depth=depth,
+                contact_tile=suffix.contact_tile,
+                deadline=suffix.deadline,
+                route_econ=suffix.route_econ,
+                delta_army=suffix.delta_army,
+                required=suffix.required,
+                first_move_half=firstHalf,
+            ))
+        # Guaranteed direct 1-step trades: frontier competition can evict the
+        # suffix for an adjacent stack attacking the enemy origin or first
+        # step, so offer the [src, target] route explicitly.
+        directTargets: typing.Dict[int, Tile] = {threatSource.tile_index: threatSource}
+        for branch in branches:
+            if len(branch.tiles) > 1:
+                directTargets[branch.tiles[1].tile_index] = branch.tiles[1]
+        existingPairs = {
+            (r.tiles[0].tile_index, r.tiles[1].tile_index)
+            for r in routes if len(r.tiles) == 2
+        }
+        for target in directTargets.values():
+            if not self._is_allowed_backward_tile(target):
+                continue
+            for src in target.movable:
+                if not ownTileFlags[src.tile_index] or src.army < 2:
+                    continue
+                if src in excluded or self._is_threatened_friendly_source(src, interception):
+                    continue
+                pair = (src.tile_index, target.tile_index)
+                if pair in existingPairs:
+                    continue
+                firstHalf = False
+                if otherThreatsBlockingTiles:
+                    blockInfo = otherThreatsBlockingTiles.get(src)
+                    if (blockInfo is not None and blockInfo.amount_needed_to_block > 0
+                            and target in blockInfo.blocked_destinations):
+                        remainingHalf = src.army - (src.army // 2)
+                        if remainingHalf >= blockInfo.amount_needed_to_block and src.army // 2 >= 1:
+                            firstHalf = True
+                        else:
+                            continue
+                halfFlags = [firstHalf]
+                if src.isGeneral and lethalBranches:
+                    probePath = self._build_path_from_tiles([src, target], halfFlags, 0)
+                    if not self._is_general_source_intercept_safe(
+                            interception,
+                            probePath,
+                            turnsLeftInCycle,
+                            0,
+                            lethalBranches,
+                    ):
+                        continue
+                deltaArmy = -1.0 + (float(target.army) if friendlyTileFlags[target.tile_index] else 0.0)
+                routes.append(RouteCandidate(
+                    source=src,
+                    tiles=[src, target],
+                    move_half_flags=halfFlags,
+                    depth=1,
+                    contact_tile=target,
+                    deadline=1,
+                    route_econ=routeTileValue(target),
+                    delta_army=deltaArmy,
+                    required=1,
+                    first_move_half=firstHalf,
+                ))
+                existingPairs.add(pair)
+        routes.sort(key=lambda r: (r.depth, -r.route_econ, r.source.tile_index, r.contact_tile.tile_index))
+        return routes
+
+    def _build_path_from_tiles(self, tiles: typing.List[Tile], moveHalfFlags: typing.List[bool], requiredDelay: int = 0) -> Path:
+        """Build a Path object from concrete tiles and per-edge half flags."""
+        path = Path()
+        if len(tiles) == 0:
+            raise ValueError('Cannot build an interception path with no tiles')
+        path.add_start(tiles[0])
+        for i in range(1, len(tiles)):
+            half = moveHalfFlags[i - 1] if i - 1 < len(moveHalfFlags) else False
+            path.add_next(tiles[i], half)
+        path._requiredDelay = requiredDelay
+        return path
+
+    def _build_first_actions(self, routes: typing.List[RouteCandidate], branches: typing.List[EnemyBranch]) -> typing.List[FirstAction]:
+        """Group routes into first actions and add split variants for multi-branch cases."""
+        maxEnemyArmy = max((b.enemy_army[0] for b in branches if b.enemy_army), default=1)
+
+        def routeHeuristic(route: RouteCandidate, half: bool) -> float:
+            sentFromSrc = (route.source.army // 2) if half else (route.source.army - 1)
+            arrivingArmy = sentFromSrc + route.delta_army
+            return (
+                route.route_econ
+                + 0.15 * min(max(0.0, arrivingArmy), float(maxEnemyArmy))
+                + 0.02 * max(0.0, arrivingArmy - maxEnemyArmy)
+                - 0.15 * route.depth
             )
 
-        enInterceptPointTile = enInterceptPointPathNode.tile
+        grouped: typing.Dict[typing.Tuple[int, int, bool], typing.List[RouteCandidate]] = {}
+        for route in routes:
+            if len(route.tiles) < 2:
+                continue
+            key = (route.source.tile_index, route.tiles[1].tile_index, route.first_move_half)
+            grouped.setdefault(key, []).append(route)
+        branchTileSets = [{t.tile_index for t in b.tiles[1:]} for b in branches]
+        # Fixed cap: alternate kill flanks must not inflate per-group routes —
+        # that doubled collision sims on t708 (88ms) for zero decision gain.
+        # 4 routes/group keeps every branch reservation plus one heuristic
+        # fill while holding t708 under the 40ms in-suite budget (42ms at 5).
+        routeCap = 4
+        for key, routeList in grouped.items():
+            if len(routeList) > routeCap:
+                # Keep the strongest representatives — best heuristic, earliest
+                # deadline, richest econ — then fill to the cap by heuristic so
+                # deep routes survive without exploding collision sims (t708).
+                # The first few enemy branches each reserve their best covering
+                # route so one branch cannot evict every continuation aimed at
+                # another.
+                chosen: typing.List[RouteCandidate] = []
+                chosenIds: typing.Set[int] = set()
+                for branchTiles in branchTileSets[:3]:
+                    bestForBranch: RouteCandidate | None = None
+                    for route in routeList:
+                        if id(route) in chosenIds:
+                            continue
+                        coversBranch = (
+                            route.contact_tile is not None
+                            and route.contact_tile.tile_index in branchTiles
+                        ) or any(
+                            n.tile_index in branchTiles
+                            for n in route.tiles[-1].movableNoObstacles
+                        )
+                        if not coversBranch:
+                            continue
+                        if bestForBranch is None or routeHeuristic(route, route.first_move_half) > routeHeuristic(bestForBranch, bestForBranch.first_move_half):
+                            bestForBranch = route
+                    if bestForBranch is not None:
+                        chosenIds.add(id(bestForBranch))
+                        chosen.append(bestForBranch)
+                picks = [
+                    max(routeList, key=lambda r: routeHeuristic(r, r.first_move_half)),
+                    min(routeList, key=lambda r: (r.deadline, -routeHeuristic(r, r.first_move_half))),
+                    max(routeList, key=lambda r: (r.route_econ, routeHeuristic(r, r.first_move_half))),
+                ]
+                for route in picks:
+                    if id(route) not in chosenIds:
+                        chosenIds.add(id(route))
+                        chosen.append(route)
+                for route in sorted(
+                        routeList,
+                        key=lambda r: -routeHeuristic(r, r.first_move_half)):
+                    if len(chosen) >= routeCap:
+                        break
+                    if id(route) not in chosenIds:
+                        chosenIds.add(id(route))
+                        chosen.append(route)
+                grouped[key] = chosen
+        actions: typing.List[FirstAction] = []
+        for (srcIndex, destIndex, half), routeList in grouped.items():
+            src = routeList[0].source
+            dest = routeList[0].tiles[1]
+            heuristic = max(routeHeuristic(r, half) for r in routeList)
+            actions.append(FirstAction(src, dest, half, routeList, heuristic))
+        if len(branches) >= 2:
+            sourcesWithRoutes = {r.source for r in routes}
+            threatSource = branches[0].tiles[0] if branches else None
+            seenHalfKeys: typing.Set[typing.Tuple[int, int]] = set()
+            for (srcIndex, destIndex, half), routeList in list(grouped.items()):
+                if half or routeList[0].source.army < 4:
+                    continue
+                halfKey = (srcIndex, destIndex)
+                if (srcIndex, destIndex, True) in grouped or halfKey in seenHalfKeys:
+                    continue
+                seenHalfKeys.add(halfKey)
+                src = routeList[0].source
+                dest = routeList[0].tiles[1]
+                heuristic = max(routeHeuristic(r, True) for r in routeList)
+                actions.append(FirstAction(src, dest, True, routeList, heuristic))
+            if threatSource is not None:
+                for src in self.map.get_all_tiles():
+                    # FirstAction sources must be tiles WE own — a 2v2
+                    # teammate's army cannot be ordered to move.
+                    if src.player != self.map.player_index or src.army < 4 or src in sourcesWithRoutes:
+                        continue
+                    dist = self.map.distance_mapper.get_distance_between(src, threatSource)
+                    if dist is None or dist > 2:
+                        continue
+                    neighbors = [n for n in src.movableNoObstacles if not (n.isCity and n.isNeutral)][:4]
+                    for dest in neighbors:
+                        halfKey = (src.tile_index, dest.tile_index)
+                        if (src.tile_index, dest.tile_index, True) in grouped or halfKey in seenHalfKeys:
+                            continue
+                        seenHalfKeys.add(halfKey)
+                        actions.append(FirstAction(src, dest, True, [], 0.0))
+        actions.sort(key=lambda a: -a.heuristic)
+        # Guarantee the best action per strong source before filling by heuristic.
+        strongSourceMin = max(4, maxEnemyArmy // 3)
+        guaranteed: typing.List[FirstAction] = []
+        guaranteedIds: typing.Set[int] = set()
+        seenSources: typing.Set[int] = set()
+        for action in actions:
+            srcIndex = action.source.tile_index
+            if action.source.army < strongSourceMin or srcIndex in seenSources:
+                continue
+            seenSources.add(srcIndex)
+            guaranteed.append(action)
+            guaranteedIds.add(id(action))
+        rest = [a for a in actions if id(a) not in guaranteedIds]
+        # 16 actions: the tail of the heuristic ordering is the weakest
+        # first-steps anyway; t708's in-suite budget needs the ~20% eval cut.
+        return (guaranteed + rest)[:16]
 
-        enArmy = int(best_enemy_threat.path.value)
-        """The army moving backwards from the tail tile... This probably doesnt work right..."""
-        interceptDistFromTarget = best_enemy_threat.armyAnalysis.bMap[interceptPath.tail.tile]
-        # if best_enemy_threat.path.tail.tile.isGeneral and not self.map.player_has_priority_over_other(best_enemy_threat.path.tail.tile.player, best_enemy_threat.threatPlayer, self.map.turn + best_enemy_threat.path.length - 1):
-        #     # this feels like a hack... we shouldnt need this......
-        #     interceptDistFromTarget += 1
-
-        # This assumes the intercept is moving towards the threat, pretty sure
-        enLen = best_enemy_threat.path.length
-
-        # skip backwards until the threat is capturing tiles (eg for threats that send a 20 army through our 40 to our general, or whatever)
-        enemyTailNode = best_enemy_threat.path.tail
-        while enemyTailNode is not None and enArmy < 0 and enLen > interceptDistFromTarget:
-            enemyTileArmy = enemyTailNode.tile.army
-            # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_capture_en_tiles_and_or_all_in_enemy_gen_position:
-            # threat.path.value already includes owned city/general production, so the
-            # backward walk must undo production-effective army rather than visible army.
-            if (enemyTailNode.tile.isCity or enemyTailNode.tile.isGeneral) and enemyTailNode.tile.player != -1 and enLen > 0:
-                enemyTileArmy += ((self.map.turn + enLen - 1) // 2) - (self.map.turn // 2)
-            if self.map.is_tile_on_team_with(enemyTailNode.tile, best_enemy_threat.threatPlayer):
-                enArmy -= enemyTileArmy
-            else:
-                enArmy += enemyTileArmy
-
-            # we're going backwards, so we add 1...?
-            enArmy += 1
-            enemyTailNode = enemyTailNode.prev
-            enLen -= 1
-
-        if enemyTailNode != best_enemy_threat.path.tail:
-            if self.log_debug:
-                logbook.info(f'backed enemy threat from {best_enemy_threat.path.tail.tile} to {enemyTailNode.tile} because it wasn\'t capturing past that point')
-
-        enArmyAtFinalCaptureBeforeBlockCalculation = enArmy
-        enArmy -= armyAccumulatedByInterceptPath
-        # everything before this point that we already .prev'd was stuff they couldn't have econ'd anyway.
-        econValueBlocked = 0
-
-        lenLeft = enLen
-        # while node is not None and enArmy < 0 and enLen > interceptDistFromTarget and turnsLeft > 0:
-        # work backwards to find all the tiles they DONT capture
-        # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_capture_en_tiles_and_or_all_in_enemy_gen_position:
-        # walking backward visits post-round-end tail captures first, so round-end credit
-        # must be gated by the forward path index instead of counting down from the tail.
-        while enemyTailNode is not None:
-            # if node.tile == enInterceptPointTile:
-            #     break
-            mainEconDamageComplete = enLen > turnsLeftInCycle
-
-            if enArmy > 0:
-                break
-            if enLen <= interceptDistFromTarget:
-                break
-
-            enemyTileArmy = enemyTailNode.tile.army
-            if (enemyTailNode.tile.isCity or enemyTailNode.tile.isGeneral) and enemyTailNode.tile.player != -1 and enLen > 0:
-                enemyTileArmy += ((self.map.turn + enLen - 1) // 2) - (self.map.turn // 2)
-            if self.map.is_tile_on_team_with(enemyTailNode.tile, best_enemy_threat.threatPlayer):
-                enArmy -= enemyTileArmy
-            else:
-                enArmy += enemyTileArmy
-                if self.map.is_tile_friendly(enemyTailNode.tile):
-                    if enemyTailNode.tile.isGeneral and enArmy < 0:
-                        econValueBlocked += GENERAL_CAP_VALUE
-                    elif enemyTailNode.tile.isCity:
-                        if not mainEconDamageComplete:
-                            cappedTurnsToRoundEnd = turnsLeftInCycle - enLen
-                            # reward the amount of the number of turns they'd hold the city till round end. Because they're capping OUR city, we lose 0.5 econ per turn and they gain 0.5 econ per turn so its 1 per turn. Really 2 per cityBonusTurn but idk if we care to get that granular.
-                            econValueBlocked += cappedTurnsToRoundEnd
-                            # base offset reward for preventing city capture
-                        if enArmy < 0:
-                            econValueBlocked += OWNED_CITY_CAP_VALUE_BONUS
-                    if not mainEconDamageComplete:
-                        econValueBlocked += TARGET_CAP_VALUE
-                elif enemyTailNode.tile.player >= 0:
-                    if not mainEconDamageComplete:
-                        econValueBlocked += NEUTRAL_CAP_VALUE
-                else:
-                    # give worse reward for blocking attacks into other enemy territory, I guess?
-                    if not mainEconDamageComplete:
-                        econValueBlocked += OTHER_PARTY_CAP_VALUE
-            if self.log_debug:
-                logbook.info(f'    node {enemyTailNode.tile}  enArmy {enArmy}  econValueBlocked {econValueBlocked}  enLen {enLen}')
-
-            enArmy += 1
-            enemyTailNode = enemyTailNode.prev
-            enLen -= 1
-
-        # leftoverEnArmy = enArmy
-        # leftoverEnLen = enLen
-        # leftoverNode = node
-        #
-        # while leftoverNode is not None:
-        #     leftoverEnArmy += 1
-        #     leftoverNode = leftoverNode.prev
-        #     leftoverEnLen -= 1
-
-        # enemyArmyCollidedWithAtIntercept = enArmy + armyAccumulatedByInterceptPath
-        # enemyArmyLeftAtInterceptPointBeforeRemainingCapture = enArmy
-        enemyArmyLeftAtInterceptPointBeforeRemainingCapture = enPhysicalArmyAtTile - armyAccumulatedByInterceptPath
-        enemyArmyCollidedWithAtIntercept = enPhysicalArmyAtTile
-        if enemyTailNode.tile == enInterceptPointTile:
-            # determine intercept remainder. This means we stopped the army AT the intercept, effectively means this is a capture, no enemy army remaining.
-            if self.log_debug:
-                logbook.info(f'broke at tile being the one the army was at when our intercept path ended...? {enemyTailNode.tile}')
-            # if enemyArmyLeftAtInterceptPointBeforeRemainingCapture >= 0 and self.map.is_tile_friendly(enemyTailNode.tile) and not mainEconDamageComplete:
-            #     # Necessary for test_should_recognize_blocking_enemy_capture_properly__12_13__11_13 test
-            #     econValueBlocked += TARGET_CAP_VALUE
-            # TODO figure out if we need to take one more step / delay and chase and factor that in to the values and turns.
-
-            #
-            # while turnsUsed < worstCaseInterceptTurn:
-            #     logbook.info(f'assuming worst case intercept moves')
-            #     turnsUsed += 1
-
-
+    def _enemy_arrive(self, army: int, branch: EnemyBranch, index: int, defenseOverride: int | None = None) -> int:
+        """Advance an enemy army from branch.tiles[index-1] onto branch.tiles[index]."""
+        if index <= 0 or index >= len(branch.tiles):
+            return army
+        if army <= 1:
+            return 0
+        sent = army - 1
+        if branch.step_hostile[index]:
+            defense = defenseOverride if defenseOverride is not None else branch.step_defense[index]
+            if sent <= defense:
+                return 0
+            newArmy = sent - defense
         else:
-            # then either we didn't fully block at the intercept, or something else weird happened.
-            if enemyArmyLeftAtInterceptPointBeforeRemainingCapture <= 0:
-                if self.log_debug:
-                    logbook.error(f'wtf broke somewhere other than the expected intercept spot? node.tile {enemyTailNode.tile} vs enInterceptPointTile {enInterceptPointTile}. enemyArmyLeftAtInterceptPointBeforeRemainingCapture {enemyArmyLeftAtInterceptPointBeforeRemainingCapture}')
+            newArmy = sent + int(branch.step_gain[index])
+        return newArmy + branch.step_regen[index]
 
-        if self.log_debug and DebugHelper.IS_DEBUG_OR_UNIT_TEST_MODE:
-            logbook.info(f'intercept remainder details for {interceptPath}: physicalEnemyAtIntercept {enPhysicalArmyAtTile}, friendlyAtIntercept {armyAccumulatedByInterceptPath}, physicalEnemyLeft {enPhysicalArmyAtTile - armyAccumulatedByInterceptPath}, backwardDamageWalkEnemyLeft {enArmy}, collidedEnemyArmy {enemyArmyCollidedWithAtIntercept}, enInterceptPointTile {enInterceptPointTile}, enemyTailNode {enemyTailNode.tile if enemyTailNode is not None else None}')
-            logbook.info(f'blocked {econValueBlocked} econ dmg, ({armyAccumulatedByInterceptPath} army), at interceptDist {interceptDistFromTarget}, enemy army left at intercept {enemyArmyLeftAtInterceptPointBeforeRemainingCapture}. bestCaseInterceptTurn {bestCaseInterceptTurn}, worstCaseInterceptTurn {worstCaseInterceptTurn}: path {str(interceptPath)}')
+    def _friendly_arrive(
+            self,
+            army: int,
+            dest: Tile,
+            moveHalf: bool,
+            turn: int,
+            departedTrail: typing.Dict[int, int] | None = None,
+    ) -> int:
+        """Advance a friendly moving army onto a destination tile."""
+        if army <= 1:
+            return 0
+        sent = army // 2 if moveHalf else army - 1
+        if sent <= 0:
+            return 0
+        garrison = dest.army if departedTrail is None else departedTrail.get(dest.tile_index, dest.army)
+        if self.map.is_tile_friendly(dest):
+            newArmy = sent + garrison
+        else:
+            if sent <= garrison:
+                return 0
+            newArmy = sent - garrison
+        nowFriendly = self.map.is_tile_friendly(dest) or newArmy > 0
+        if nowFriendly:
+            regen = 0
+            if turn % 50 == 0:
+                regen += 1
+            if turn % 2 == 0 and (dest.isCity or dest.isGeneral):
+                regen += 1
+            newArmy += regen
+        return newArmy
 
-        return enInterceptPointTile, econValueBlocked, enemyArmyLeftAtInterceptPointBeforeRemainingCapture, enemyArmyCollidedWithAtIntercept, bestCaseInterceptTurn, worstCaseInterceptTurn
+    def _simulate_enemy_residual_damage(
+            self,
+            branch: EnemyBranch,
+            startIndex: int,
+            startArmy: int,
+            vacatedFriendlyArmy: typing.Dict[int, int] | None = None,
+    ) -> float:
+        """Damage dealt by a weakened enemy continuing strictly after startIndex."""
+        if startArmy <= 0 or startIndex < 0 or startIndex >= len(branch.tiles) - 1:
+            return 0.0
+        army = startArmy
+        damage = 0.0
+        for i in range(startIndex + 1, len(branch.tiles)):
+            if i > branch.damage_limit:
+                break
+            defenseOverride = None
+            if vacatedFriendlyArmy is not None:
+                tile = branch.tiles[i]
+                if tile.tile_index in vacatedFriendlyArmy and self.map.is_tile_friendly(tile):
+                    defenseOverride = vacatedFriendlyArmy[tile.tile_index]
+            army = self._enemy_arrive(army, branch, i, defenseOverride)
+            if army <= 0:
+                break
+            damage += branch.damage_at_step[i]
+        return damage
 
-    emptySet = []
+    def _resolve_attack(self, attackerSent: int, defenderArmy: int) -> typing.Tuple[int, int]:
+        """Return (attacker_left, defender_left) for a single simultaneous attack."""
+        if attackerSent > defenderArmy:
+            return attackerSent - defenderArmy, 0
+        return 0, max(0, defenderArmy - attackerSent)
+
+    def _simulate_collision_on_branch(
+            self,
+            friendly_tiles: typing.List[Tile],
+            move_half_flags: typing.List[bool],
+            delay: int,
+            branch: EnemyBranch,
+            turns_left_in_cycle: int,
+            friendly_start_army: int | None = None,
+    ) -> BranchCollisionResult:
+        """Exact collision physics mirroring Sim/MoveResolver move ordering."""
+        result = BranchCollisionResult()
+        if len(friendly_tiles) == 0 or len(branch.tiles) == 0:
+            return result
+        memoKey = (
+            tuple(t.tile_index for t in friendly_tiles),
+            tuple(bool(h) for h in move_half_flags),
+            int(delay),
+            branch,
+            int(turns_left_in_cycle),
+            friendly_start_army,
+        )
+        cached = self._collision_memo.get(memoKey)
+        if cached is not None:
+            return cached
+        fTiles = list(friendly_tiles)
+        fPos = fTiles[0]
+        fIdx = 0
+        fArmy = friendly_start_army if friendly_start_army is not None else fPos.army
+        ePos = branch.tiles[0]
+        eIdx = 0
+        eArmy = branch.enemy_army[0] if branch.enemy_army else 0
+        # Bound the sim by the routes themselves, never turns_left_in_cycle:
+        # once both stacks are parked the remaining steps only regen, and
+        # ~37 empty idle steps per sim were 57% of t708's intercept cost.
+        maxSteps = min(90, max(len(fTiles) + max(0, delay) + 1, len(branch.tiles) + 1))
+        econGained = 0.0
+        residualDamage = 0.0
+        enemyPlayer = branch.enemy_player
+        friendlyPlayer = self.map.player_index
+        teamIds = self.map.team_ids_by_player_index
+        frTeam = teamIds[friendlyPlayer]
+        enTeam = teamIds[enemyPlayer]
+        departedSync = [0]
+        departedTrail: typing.Dict[int, int] = {}
+        departedTrailPlayer: typing.Dict[int, int] = {}
+        # Actual friendly garrisons left behind on tiles our stack vacates
+        # (reserve for splits, 1 for full moves); the residual enemy must
+        # fight these instead of the stale map garrison (ghost-garrison fix).
+        vacatedFriendlyArmy: typing.Dict[int, int] = {}
+
+        def noteVacated(tile: Tile, army: int) -> None:
+            if army > 0 and self.map.is_tile_friendly(tile):
+                vacatedFriendlyArmy[tile.tile_index] = army
+
+        def syncTrail() -> None:
+            while departedSync[0] < eIdx:
+                departedIndex = branch.tiles[departedSync[0]].tile_index
+                departedTrail[departedIndex] = 1
+                departedTrailPlayer[departedIndex] = enemyPlayer
+                departedSync[0] += 1
+
+        def noteRouteArrival(tile: Tile) -> None:
+            nonlocal econGained
+            econGained += self._route_tile_value(tile, enemyPlayer)
+
+        def arrivalRegen(tile: Tile, turn: int) -> int:
+            regen = 0
+            if turn % 50 == 0:
+                regen += 1
+            if turn % 2 == 0 and (tile.isCity or tile.isGeneral):
+                regen += 1
+            return regen
+
+        def fightTile(sent: int, dstArmy: int, dstPlayer: int, moverPlayer: int) -> typing.Tuple[int, int, int, bool, bool]:
+            """Resolve one move onto a tile.
+
+            Returns (dstArmy, dstPlayer, moverOnTile, took, captured): same-team
+            destinations reinforce, captures flip ownership, and a bounce leaves
+            the defender weakened while the mover keeps its source reserve.
+            """
+            if dstPlayer >= 0 and teamIds[dstPlayer] == teamIds[moverPlayer]:
+                return dstArmy + sent, dstPlayer, dstArmy + sent, True, False
+            remaining = dstArmy - sent
+            if remaining < 0:
+                return -remaining, moverPlayer, -remaining, True, True
+            return remaining, dstPlayer, 0, False, False
+
+        def markCollision(step: int, fIndex: int, eIndex: int, contact: Tile, fArmyAt: int, eArmyAt: int) -> None:
+            if result.collided:
+                return
+            result.collided = True
+            result.hit_turn = step
+            result.friendly_hit_index = fIndex
+            result.enemy_hit_index = eIndex
+            result.friendly_army_at_intercept = fArmyAt
+            result.enemy_physical_army_at_intercept = eArmyAt
+            result.contact_tile = contact
+
+        def enemyAdvance(index: int) -> bool:
+            """Enemy moves ePos -> branch.tiles[index]; True when it captures."""
+            nonlocal ePos, eIdx, eArmy
+            if eArmy <= 1 or index <= eIdx or index >= len(branch.tiles):
+                return False
+            dst = branch.tiles[index]
+            eSent = eArmy - 1
+            departedIndex = dst.tile_index
+            dstArmy = vacatedFriendlyArmy.get(
+                departedIndex,
+                departedTrail.get(departedIndex, dst.army),
+            )
+            dstPlayer = departedTrailPlayer.get(departedIndex, dst.player)
+            dArmy, dPlayer, eOn, took, captured = fightTile(eSent, dstArmy, dstPlayer, enemyPlayer)
+            if took:
+                eArmy = eOn + branch.step_regen[index]
+                ePos, eIdx = dst, index
+                syncTrail()
+                return captured
+            eArmy = 1
+            return False
+
+        def friendlyAdvance(dst: Tile, dstIdx: int, half: bool, turn: int) -> None:
+            """Friendly moves fPos -> dst with sequential combat rules."""
+            nonlocal fPos, fIdx, fArmy
+            sent = fArmy // 2 if half else fArmy - 1
+            if sent <= 0:
+                return
+            reserve = fArmy - sent
+            departedIndex = dst.tile_index
+            dstArmy = departedTrail.get(departedIndex, dst.army)
+            dstPlayer = departedTrailPlayer.get(departedIndex, dst.player)
+            if dstPlayer >= 0 and teamIds[dstPlayer] == frTeam:
+                # A friendly tile we previously vacated defends with the
+                # reserve actually left there, not the stale map garrison.
+                dstArmy = vacatedFriendlyArmy.get(departedIndex, dstArmy)
+                fArmy = sent + dstArmy + arrivalRegen(dst, turn)
+                noteVacated(fPos, reserve)
+                fPos, fIdx = dst, dstIdx
+                noteRouteArrival(dst)
+                return
+            dArmy, dPlayer, fOn, took, captured = fightTile(sent, dstArmy, dstPlayer, friendlyPlayer)
+            if took:
+                fArmy = fOn + arrivalRegen(dst, turn)
+                noteVacated(fPos, reserve)
+                fPos, fIdx = dst, dstIdx
+                noteRouteArrival(dst)
+            else:
+                fArmy = reserve
+
+        # Never auto-lunge onto our own general for len >= 3 threats:
+        # stepping onto it is gather-defense reinforcement, not a block, and
+        # it fabricated a fake intercept on t194 (16,18 -> 16,17). An
+        # already-adjacent kill-general threat (len == 2) may still reinforce.
+        def canLunge(target: Tile) -> bool:
+            return not (
+                target.isGeneral
+                and target.player == self.map.player_index
+                and len(branch.tiles) >= 3
+            )
+
+        for step in range(1, maxSteps + 1):
+            if eArmy <= 0 or fArmy <= 0:
+                break
+            simTurn = self.map.turn + step
+            # This step's moves: the friendly stack takes one route step (or a
+            # concrete one-step lunge once its route is finished); the enemy takes
+            # its next branch step while it still has an army that can move.
+            fMoving = False
+            fHalf = False
+            fNext = fPos
+            fNextIdx = fIdx
+            if step > delay and fArmy > 1:
+                if fIdx + 1 < len(fTiles):
+                    fNextIdx = fIdx + 1
+                    fNext = fTiles[fNextIdx]
+                    fMoving = True
+                    flagIndex = fNextIdx - 1
+                    fHalf = move_half_flags[flagIndex] if flagIndex < len(move_half_flags) else False
+                elif eIdx < len(branch.tiles) - 1 and eArmy > 1 and not fPos.isGeneral:
+                    lunge: Tile | None = None
+                    if (not self.map.has_slippery
+                            and canLunge(branch.tiles[eIdx])
+                            and branch.tiles[eIdx] in fPos.movable):
+                        lunge = branch.tiles[eIdx]
+                    elif (canLunge(branch.tiles[eIdx + 1])
+                            and branch.tiles[eIdx + 1] in fPos.movable):
+                        lunge = branch.tiles[eIdx + 1]
+                    if lunge is not None:
+                        fNext = lunge
+                        fMoving = True
+            eMoving = eIdx < len(branch.tiles) - 1 and eArmy > 1
+            eNextIdx = eIdx + 1 if eMoving else eIdx
+            eNext = branch.tiles[eNextIdx] if eMoving else ePos
+            if (step > delay
+                    and fIdx + 1 >= len(fTiles)
+                    and not fMoving
+                    and not eMoving):
+                # True quiescence: friendly route is finished with no lunge
+                # available (the lunge needs a live advancing enemy, which is
+                # frozen whenever eMoving is False), the enemy can never move
+                # again, and delay has expired. Remaining steps only regen.
+                break
+            headOn = fMoving and eMoving and fNext is ePos and eNext is fPos
+            sameDest = fMoving and eMoving and fNext is eNext and not headOn
+            flank = fMoving and fNext is ePos and not headOn
+            rearEnd = eMoving and eNext is fPos and not headOn
+            # MoveResolver ordering: on non-slippery maps a move whose source is
+            # attacked must wait (attacker first); on slippery maps a move onto a
+            # vacated source must wait (vacater first); otherwise sort order.
+            prioTurn = self.map.turn + step - 1
+            fPrio = self.map.player_has_priority_over_other(friendlyPlayer, enemyPlayer, prioTurn)
+            ePrio = self.map.player_has_priority_over_other(enemyPlayer, friendlyPlayer, prioTurn)
+            fKey = (
+                not (fNext.player >= 0 and teamIds[fNext.player] == frTeam),
+                fNext.isGeneral,
+                -fArmy,
+                not fPrio,
+            )
+            eKey = (
+                not (eNext.player >= 0 and teamIds[eNext.player] == enTeam),
+                eNext.isGeneral,
+                -eArmy,
+                not ePrio,
+            )
+            if not self.map.has_slippery:
+                if flank:
+                    fFirst = True
+                elif rearEnd:
+                    fFirst = False
+                else:
+                    fFirst = fKey < eKey
+            else:
+                fDep = fMoving and fNext is ePos and eNext is not fPos and not eNext.isGeneral
+                eDep = eMoving and eNext is fPos and fNext is not ePos and not fNext.isGeneral
+                if fDep != eDep:
+                    fFirst = eDep
+                else:
+                    fFirst = fKey < eKey
+
+            if headOn:
+                if fFirst:
+                    # Friendly strikes ePos before the enemy can leave.
+                    fSent = fArmy // 2 if fHalf else fArmy - 1
+                    fReserve = fArmy - fSent
+                    markCollision(step, fIdx, eIdx, ePos, fSent, eArmy)
+                    dArmy, dPlayer, fOn, fTook, fCaptured = fightTile(fSent, eArmy, enemyPlayer, friendlyPlayer)
+                    if fTook:
+                        eArmy = 0
+                        fArmy = fOn + arrivalRegen(ePos, simTurn)
+                        noteVacated(fPos, fReserve)
+                        fPos, fIdx = ePos, fNextIdx
+                        noteRouteArrival(ePos)
+                        result.friendly_remaining = fArmy
+                        result.enemy_remaining = 0
+                        result.enemy_resume_index = -1
+                    else:
+                        fArmy = fReserve
+                        # The attacking stack died; the reserve back at fPos is
+                        # not on the enemy trail and earns no recapture credit.
+                        result.friendly_remaining = 0
+                        ePosArmy = dArmy
+                        if eMoving and ePosArmy > 1:
+                            # The weakened enemy still executes its move onto fPos.
+                            eSent2 = ePosArmy - 1
+                            d2, d2Player, eOnF, eTook2, eCap2 = fightTile(eSent2, fReserve, friendlyPlayer, enemyPlayer)
+                            if eTook2:
+                                fArmy = 0
+                                result.friendly_remaining = 0
+                                eArmy = eOnF + branch.step_regen[eNextIdx]
+                                ePos, eIdx = fPos, eNextIdx
+                                result.enemy_remaining = eArmy
+                                result.enemy_resume_index = eNextIdx
+                                if eCap2 and eNextIdx <= branch.damage_limit:
+                                    residualDamage += branch.damage_at_step[eNextIdx]
+                            else:
+                                fArmy = d2
+                                result.friendly_remaining = fArmy
+                                # Failed enemy attack: only the immobile 1-army
+                                # garrison remains, which can never advance.
+                                eArmy = 0
+                                result.enemy_remaining = 0
+                                result.enemy_resume_index = -1
+                        else:
+                            eArmy = ePosArmy
+                            # A leftover single army is parked forever.
+                            result.enemy_remaining = eArmy if eArmy > 1 else 0
+                            result.enemy_resume_index = eIdx if eArmy > 1 else -1
+                else:
+                    # Enemy strikes fPos first; a surviving stack counters ePos.
+                    eSent = eArmy - 1
+                    markCollision(step, fIdx, eIdx, fPos, fArmy, eArmy)
+                    dArmy, dPlayer, eOnF, eTook, eCap = fightTile(eSent, fArmy, friendlyPlayer, enemyPlayer)
+                    if eTook:
+                        fArmy = 0
+                        result.friendly_remaining = 0
+                        eArmy = eOnF + branch.step_regen[eNextIdx]
+                        ePos, eIdx = fPos, eNextIdx
+                        result.enemy_remaining = eArmy
+                        result.enemy_resume_index = eNextIdx
+                        if eCap and eNextIdx <= branch.damage_limit:
+                            residualDamage += branch.damage_at_step[eNextIdx]
+                    else:
+                        fSrcArmy = dArmy
+                        eArmy = 1
+                        result.enemy_remaining = eArmy
+                        result.enemy_resume_index = eIdx
+                        fSent2 = fSrcArmy // 2 if fHalf else fSrcArmy - 1
+                        if fSent2 > 0:
+                            # Counterattack onto the 1-army reserve the enemy left.
+                            fReserve2 = fSrcArmy - fSent2
+                            d3, d3Player, fOnE, fTook3, fCap3 = fightTile(fSent2, 1, enemyPlayer, friendlyPlayer)
+                            if fTook3:
+                                eArmy = 0
+                                result.enemy_remaining = 0
+                                result.enemy_resume_index = -1
+                                fArmy = fOnE + arrivalRegen(ePos, simTurn)
+                                noteVacated(fPos, fReserve2)
+                                fPos, fIdx = ePos, fNextIdx
+                                noteRouteArrival(ePos)
+                                result.friendly_remaining = fArmy
+                            else:
+                                eArmy = 0
+                                fArmy = fReserve2
+                                result.friendly_remaining = fArmy
+                                result.enemy_remaining = 0
+                                result.enemy_resume_index = -1
+                        else:
+                            fArmy = fSrcArmy
+                            result.friendly_remaining = fArmy
+            elif sameDest:
+                # Both moves contest the same destination; sort order resolves them.
+                D = fNext
+                fSent = fArmy // 2 if fHalf else fArmy - 1
+                eSent = eArmy - 1
+                fReserve = fArmy - fSent
+                dArmy = D.army
+                dPlayer = D.player
+                fOnD = 0
+                eOnD = 0
+                fTook = False
+                eTook = False
+                fCapD = False
+                eCapD = False
+                if fFirst:
+                    dArmy, dPlayer, fOnD, fTook, fCapD = fightTile(fSent, dArmy, dPlayer, friendlyPlayer)
+                    dArmy, dPlayer, eOnD, eTook, eCapD = fightTile(eSent, dArmy, dPlayer, enemyPlayer)
+                else:
+                    dArmy, dPlayer, eOnD, eTook, eCapD = fightTile(eSent, dArmy, dPlayer, enemyPlayer)
+                    dArmy, dPlayer, fOnD, fTook, fCapD = fightTile(fSent, dArmy, dPlayer, friendlyPlayer)
+                fAt = fSent + (D.army if (D.player >= 0 and teamIds[D.player] == frTeam) else 0)
+                markCollision(step, fNextIdx, eIdx, D, fAt, eArmy)
+                if fTook:
+                    if dPlayer >= 0 and teamIds[dPlayer] == frTeam:
+                        fArmy = dArmy + arrivalRegen(D, simTurn)
+                        noteVacated(fPos, fReserve)
+                        fPos, fIdx = D, fNextIdx
+                        noteRouteArrival(D)
+                    else:
+                        fArmy = 0
+                else:
+                    fArmy = fReserve
+                # A lost same-destination attack leaves only the reserve at
+                # fPos, which is not on the enemy trail.
+                result.friendly_remaining = fArmy if fTook else 0
+                if eTook:
+                    if dPlayer >= 0 and teamIds[dPlayer] == enTeam:
+                        ePos, eIdx = D, eNextIdx
+                        eArmy = dArmy + branch.step_regen[eNextIdx]
+                        result.enemy_resume_index = eNextIdx
+                    else:
+                        eArmy = 0
+                        result.enemy_resume_index = -1
+                else:
+                    eArmy = 0
+                    result.enemy_resume_index = -1
+                result.enemy_remaining = eArmy
+                if eTook and eCapD and eNextIdx <= branch.damage_limit:
+                    residualDamage += branch.damage_at_step[eNextIdx]
+            elif flank:
+                if fFirst or not eMoving:
+                    # Friendly strikes ePos before the enemy can leave (or the
+                    # enemy is parked at the branch end and cannot leave at all).
+                    fSent = fArmy // 2 if fHalf else fArmy - 1
+                    fReserve = fArmy - fSent
+                    markCollision(step, fNextIdx, eIdx, ePos, fSent, eArmy)
+                    dArmy, dPlayer, fOn, fTook, fCaptured = fightTile(fSent, eArmy, enemyPlayer, friendlyPlayer)
+                    if fTook:
+                        eArmy = 0
+                        fArmy = fOn + arrivalRegen(ePos, simTurn)
+                        noteVacated(fPos, fReserve)
+                        fPos, fIdx = ePos, fNextIdx
+                        noteRouteArrival(ePos)
+                        result.friendly_remaining = fArmy
+                        result.enemy_remaining = 0
+                        result.enemy_resume_index = -1
+                    else:
+                        fArmy = fReserve
+                        # The attacking stack died; the reserve back at fPos is
+                        # not on the enemy trail and earns no recapture credit.
+                        result.friendly_remaining = 0
+                        ePosArmy = dArmy
+                        if eMoving and ePosArmy > 1:
+                            eArmy = ePosArmy
+                            if enemyAdvance(eNextIdx) and eNextIdx <= branch.damage_limit:
+                                residualDamage += branch.damage_at_step[eNextIdx]
+                            result.enemy_remaining = eArmy
+                            result.enemy_resume_index = eIdx
+                        else:
+                            eArmy = ePosArmy
+                            result.enemy_remaining = eArmy
+                            result.enemy_resume_index = eIdx
+                else:
+                    # Slippery: the enemy slips away first and the friendly stack
+                    # hits only the 1-army reserve — a trail capture, not a collision.
+                    ePosBefore = ePos
+                    enemyAdvance(eNextIdx)
+                    fSent = fArmy // 2 if fHalf else fArmy - 1
+                    fReserve = fArmy - fSent
+                    dArmy, dPlayer, fOn, fTook, fCaptured = fightTile(fSent, 1, enemyPlayer, friendlyPlayer)
+                    if fTook:
+                        fArmy = fOn + arrivalRegen(ePosBefore, simTurn)
+                        noteVacated(fPos, fReserve)
+                        fPos, fIdx = ePosBefore, fNextIdx
+                        noteRouteArrival(ePosBefore)
+                    else:
+                        fArmy = fReserve
+            elif rearEnd:
+                if not fMoving:
+                    # Parked stack: the enemy attacks it where it sits.
+                    eSent = eArmy - 1
+                    markCollision(step, fIdx, eIdx, fPos, fArmy, eArmy)
+                    dArmy, dPlayer, eOnF, eTook, eCap = fightTile(eSent, fArmy, friendlyPlayer, enemyPlayer)
+                    if eTook:
+                        fArmy = 0
+                        result.friendly_remaining = 0
+                        eArmy = eOnF + branch.step_regen[eNextIdx]
+                        ePos, eIdx = fPos, eNextIdx
+                        result.enemy_remaining = eArmy
+                        result.enemy_resume_index = eNextIdx
+                        if eCap and eNextIdx <= branch.damage_limit:
+                            residualDamage += branch.damage_at_step[eNextIdx]
+                    else:
+                        fArmy = dArmy
+                        result.friendly_remaining = fArmy
+                        eArmy = 0
+                        result.enemy_remaining = 0
+                        result.enemy_resume_index = -1
+                elif fFirst:
+                    # Slippery: the friendly stack vacates first and the enemy
+                    # hits only the reserve it left behind.
+                    fIdxBefore = fIdx
+                    vacated = fPos
+                    vacatedArmy = fArmy - (fArmy // 2 if fHalf else fArmy - 1)
+                    friendlyAdvance(fNext, fNextIdx, fHalf, simTurn)
+                    eSent = eArmy - 1
+                    markCollision(step, fIdxBefore, eIdx, vacated, vacatedArmy, eArmy)
+                    dArmy, dPlayer, eOnV, eTook2, eCap2 = fightTile(eSent, vacatedArmy, friendlyPlayer, enemyPlayer)
+                    if eTook2:
+                        eArmy = eOnV + branch.step_regen[eNextIdx]
+                        ePos, eIdx = vacated, eNextIdx
+                        result.enemy_remaining = eArmy
+                        result.enemy_resume_index = eNextIdx
+                        if eCap2 and eNextIdx <= branch.damage_limit:
+                            residualDamage += branch.damage_at_step[eNextIdx]
+                    else:
+                        eArmy = 0
+                        result.enemy_remaining = 0
+                        result.enemy_resume_index = -1
+                else:
+                    # Enemy strikes fPos before the friendly stack can leave.
+                    eSent = eArmy - 1
+                    markCollision(step, fIdx, eIdx, fPos, fArmy, eArmy)
+                    dArmy, dPlayer, eOnF, eTook, eCap = fightTile(eSent, fArmy, friendlyPlayer, enemyPlayer)
+                    if eTook:
+                        fArmy = 0
+                        result.friendly_remaining = 0
+                        eArmy = eOnF + branch.step_regen[eNextIdx]
+                        ePos, eIdx = fPos, eNextIdx
+                        result.enemy_remaining = eArmy
+                        result.enemy_resume_index = eNextIdx
+                        if eCap and eNextIdx <= branch.damage_limit:
+                            residualDamage += branch.damage_at_step[eNextIdx]
+                    else:
+                        fSrcArmy = dArmy
+                        eArmy = 0
+                        result.enemy_remaining = 0
+                        result.enemy_resume_index = -1
+                        fArmy = fSrcArmy
+                        friendlyAdvance(fNext, fNextIdx, fHalf, simTurn)
+                        result.friendly_remaining = fArmy
+            else:
+                # No engagement: both sides advance independently.
+                if fMoving:
+                    friendlyAdvance(fNext, fNextIdx, fHalf, simTurn)
+                elif fArmy > 0:
+                    fArmy += arrivalRegen(fPos, simTurn)
+                if eMoving:
+                    enemyAdvance(eNextIdx)
+            if result.collided:
+                break
+
+        if not result.collided:
+            result.enemy_remaining = max(0, eArmy)
+            result.residual_damage = branch.total_damage
+            result.damage_before_hit = 0.0
+            result.blocked_damage = 0.0
+            result.route_econ = econGained
+            result.friendly_remaining = max(0, fArmy)
+            result.friendly_army_at_intercept = fArmy
+            result.enemy_physical_army_at_intercept = branch.enemy_army[-1] if branch.enemy_army else 0
+            result.enemy_trail_tiles = max(0, len(branch.tiles) - 1)
+            result.contact_tile = branch.tiles[-1]
+            result.hit_turn = 1000
+            self._collision_memo[memoKey] = result
+            return result
+        # The stack's final resting tile defends with its live army, not the
+        # stale map garrison, for any residual enemy steps that reach it.
+        if fArmy > 0:
+            noteVacated(fPos, fArmy)
+        if result.enemy_remaining > 0 and result.enemy_resume_index >= 0:
+            residualDamage += self._simulate_enemy_residual_damage(
+                branch, result.enemy_resume_index, result.enemy_remaining, vacatedFriendlyArmy)
+        elif result.enemy_remaining > 0 and result.enemy_resume_index < 0:
+            residualDamage += self._simulate_enemy_residual_damage(
+                branch, result.enemy_hit_index, result.enemy_remaining, vacatedFriendlyArmy)
+        result.residual_damage = residualDamage
+        result.damage_before_hit = branch.cum_damage[result.enemy_hit_index] if 0 <= result.enemy_hit_index < len(branch.cum_damage) else 0.0
+        result.blocked_damage = max(0.0, branch.total_damage - (result.damage_before_hit + result.residual_damage))
+        result.route_econ = econGained
+        result.enemy_trail_tiles = max(0, len(branch.tiles) - 1 - max(0, result.enemy_resume_index if result.enemy_resume_index >= 0 else result.enemy_hit_index))
+        result.friendly_remaining = max(0, result.friendly_remaining)
+        result.enemy_remaining = max(0, result.enemy_remaining)
+        self._collision_memo[memoKey] = result
+        return result
 
     def _get_result_of_executing_paths_to_intercept_point(
             self,
@@ -2041,453 +2169,1136 @@ class ArmyInterceptor(object):
             interceptPath: Path,
             turnsLeftInCycle: int
     ) -> InterceptCollisionResult:
-        """
-        returns turnsLeft, armyAccumulatedByInterceptPath, bestCaseInterceptTurn, worstCaseInterceptTurn, enInterceptPointTile, enPhysicalArmyAtTile
-
-        For a positive friendly general-kill threat the local collision physics
-        horizon extends past turnsLeftInCycle to best_enemy_threat.turns + 1 so
-        en-route city armies are still collected before the real intercept; the
-        caller's economic/recapture budget is unchanged and the returned
-        turns_left stays relative to the original cycle (it may go negative once
-        the sim runs past it). See Tests/test_BotBehavior.py
-        test_should_intercept_large_army_instead_of_abandoning_general and
-        test_should_keep_defending_general_against_large_army_for_fifty_turns,
-        and UnitTests/test_ArmyInterceptionV2Unit.py
-        test_should_collect_city_army_after_round_end_before_general_intercept.
-
-        @param best_enemy_threat:
-        @param interceptPath:
-        @param turnsLeftInCycle:
-        @return:
-        """
-        # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_intercept_large_army_instead_of_abandoning_general
-        # and ::test_should_keep_defending_general_against_large_army_for_fifty_turns, plus
-        # UnitTests/test_ArmyInterceptionV2Unit.py::ArmyInterceptionV2UnitTests.
-        # test_should_collect_city_army_after_round_end_before_general_intercept: lethal-general collision
-        # physics must keep simulating past the economic cycle end so en-route city armies are collected;
-        # only this local horizon extends -- the caller's econ/recapture budget is unchanged, and the
-        # returned turns_left is shifted back to original-cycle-relative below (may go negative).
+        """Public collision certificate used by BotDefense; delegates to the unified simulator."""
         originalCycleTurns = turnsLeftInCycle
-        if (best_enemy_threat.threatType == ThreatType.Kill
-                and best_enemy_threat.threatValue > 0
-                and best_enemy_threat.path.tail.tile.isGeneral
-                and self.map.is_tile_friendly(best_enemy_threat.path.tail.tile)):
-            turnsLeftInCycle = max(turnsLeftInCycle, best_enemy_threat.turns + 1)
-        enPathNode = best_enemy_threat.path.start
-        threatPlayers = self.map.get_teammates(best_enemy_threat.threatPlayer)
-        enPhysicalArmy = 0
-        # TODO METHOD
-        armyAccumulatedByInterceptPath = 0
-        bestCaseInterceptTurn = 1000
-        worstCaseInterceptTurn = 1000
-        enInterceptPointPathNode = None
-        turnsLeft = turnsLeftInCycle  # - 1??? We're tracking the turn the move executes, not the turn the move is played, I suppose thats fine.
-        turnsUsed = 0
-        hasPrio = True  #self.map.player_has_priority_over_other(self.map.player_index, best_enemy_threat.threatPlayer, self.map.turn)
-        lastAtDist = self.emptySet
-        closestApproachTile: Tile | None = None
-        closestApproachEnemyTile: Tile | None = None
-        closestApproachEnemyPathNode: PathMove | None = None
-        closestApproachManhattanDist = 1000
-        closestApproachTurnsUsed = 0
-        closestApproachFriendlyArmy = 0
-        closestApproachEnemyPhysicalArmy = 0
-        directTailAdjacentTile: Tile | None = None
-        directTailAdjacentEnemyPhysicalArmy = 0
-        directTailAdjacentFriendlyArmy = 0
-        directConcreteAdjacentEnemyPathNode: PathMove | None = None
-        directConcreteAdjacentEnemyPhysicalArmy: int | None = None
-        directConcreteAdjacentFriendlyArmy: int | None = None
-        directSameTileEnemyPhysicalArmy: int | None = None
-        directSameTileFriendlyArmy: int | None = None
-
-        i = 0
+        threatInfo = None
+        for info in interception.threat_values:
+            if info.threat is best_enemy_threat:
+                threatInfo = info
+                break
+        if threatInfo is None:
+            threatInfo = ThreatValueInfo(best_enemy_threat, 0.0, max(1, best_enemy_threat.path.length), set())
+        branch = self._simulate_enemy_branch(best_enemy_threat, threatInfo, max(turnsLeftInCycle, best_enemy_threat.path.length + 1))
+        delay = interceptPath.requiredDelay
+        friendlyTiles = interceptPath.tileList
+        halfFlags: typing.List[bool] = []
         node = interceptPath.start
-        while node is not None:
-            tile = node.tile
-            if self.log_eval_debug:
-                logbook.info(f'[MAIN LOOP ITER {i}] tile={tile}, turnsLeft={turnsLeft}, enPathNode={enPathNode.tile if enPathNode else None}, enPhysicalArmy={enPhysicalArmy}, armyAccumulatedByInterceptPath={armyAccumulatedByInterceptPath}')
-            # There are three collision shapes handled below, and they must stay separate:
-            # 1. Same-tile direct collision: both armies land on the same tile this turn. If the tile is friendly,
-            #    our move lands first and the enemy attacks the reinforced tile, so the enemy collided army is the
-            #    pre-capture enemy moving army and our defending army includes the full friendly destination garrison.
-            # 2. Movable-adjacent intercept: the armies end adjacent and one can attack the other on the next move;
-            #    if this is adjacent to the concrete best-threat path node, it is a real collision candidate and must
-            #    not be overwritten later by the broader closest-distance approximation.
-            # 3. Closest-distance approximation: no real same-tile or adjacent collision was found, so we approximate
-            #    by chasing from the closest approach. This intentionally remains a fallback after real collisions fail.
-            # hasPrio = not hasPrio
-            if turnsLeft == 0:
-                if self.log_eval_debug:
-                    logbook.info(f'[MAIN LOOP ITER {i}] BREAK: turnsLeft == 0')
-                break
-            if enPathNode is None:
-                if self.log_eval_debug:
-                    logbook.info(f'[MAIN LOOP ITER {i}] BREAK: enPathNode is None')
-                break
-
-            enemyPhysicalArmyBeforeCurrentTile = enPhysicalArmy
-            friendlyArmyBeforeCurrentTile = armyAccumulatedByInterceptPath
-            enPhysicalArmy = self._advance_enemy_physical_army(enPhysicalArmy, enPathNode.tile, threatPlayers)
-            enInterceptPointPathNode = enPathNode
-            if self.log_eval_debug:
-                logbook.info(f'[MAIN LOOP ITER {i}] Advanced enemy: enPhysicalArmy {enemyPhysicalArmyBeforeCurrentTile} -> {enPhysicalArmy} at {enPathNode.tile}')
-
-            turnsLeft -= 1
-            # if tile not in best_enemy_threat.path.tileSet:  # TODO why was this here? This is preventing intercepts from valuing meeting a tile in front of them
-            armyAccumulatedByInterceptPath = self._advance_friendly_intercept_army(armyAccumulatedByInterceptPath, tile)
-            if self.log_eval_debug:
-                logbook.info(f'[MAIN LOOP ITER {i}] Advanced friendly: armyAccumulatedByInterceptPath {friendlyArmyBeforeCurrentTile} -> {armyAccumulatedByInterceptPath} at {tile}')
-
-            tilesAtDist = best_enemy_threat.armyAnalysis.tileDistancesLookup.get(i, None)
-            directIntercept = False
-
-            if tilesAtDist:
-                # When intercepting against middle tiles that do not actually collide with the threat under evaluation,
-                # this is a heuristic to approximate worst case damage. MAY BE REPLACED LATER.
-                #
-                # We keep evaluating against best_enemy_threat because that is the current intercept value model, but
-                # some candidate intercept paths aim at representative "middle" tiles rather than a concrete tile on
-                # best_enemy_threat.path. In those cases bestCaseInterceptTurn/worstCaseInterceptTurn can stay at 1000
-                # even though this path got close enough to plausibly chase the real best threat. To prevent dropping
-                # those candidates entirely, track the closest friendly path tile to the threat's average position at
-                # this same turn/distance. If no real collision is found, we later pretend that the army at this closest
-                # approach tile chases the best threat for the true Manhattan distance from that tile to the closest
-                # concrete threat tile at that distance, and then collides at the resulting best-threat path node.
-                #
-                # Example from test_should_correctly_value_intercept_from_general:
-                #   friendly 2,11 -> ... -> 4,9 while enemy middle is 7,7 = manhattan 5
-                #   friendly 2,11 -> ... -> 5,9 while enemy middle is 7,8 = manhattan 3
-                #   friendly 2,11 -> ... -> 5,8 while enemy middle is 7,9 = manhattan 3
-                # The earliest shortest approach is 5,9 <-> 7,8. We then allow 3 extra enemy moves and value the
-                # collision against the best threat at that later path node, rather than incorrectly treating the whole
-                # candidate as unreachable against best_enemy_threat.
-                xSum = 0
-                ySum = 0
-                for t in tilesAtDist:
-                    xSum += t.x
-                    ySum += t.y
-                avgX = xSum / len(tilesAtDist)
-                avgY = ySum / len(tilesAtDist)
-                closestEnemyTileAtDist = min(tilesAtDist, key=lambda t: abs(t.x - avgX) + abs(t.y - avgY))
-                manhattanDist = abs(tile.x - closestEnemyTileAtDist.x) + abs(tile.y - closestEnemyTileAtDist.y)
-                if manhattanDist < closestApproachManhattanDist:
-                    closestApproachTile = tile
-                    closestApproachEnemyTile = closestEnemyTileAtDist
-                    closestApproachEnemyPathNode = enPathNode
-                    closestApproachManhattanDist = manhattanDist
-                    closestApproachTurnsUsed = i
-                    closestApproachFriendlyArmy = armyAccumulatedByInterceptPath
-                    closestApproachEnemyPhysicalArmy = enPhysicalArmy
-                    if self.log_debug and DebugHelper.IS_DEBUG_OR_UNIT_TEST_MODE:
-                        logbook.info(f'closest middle-tile intercept heuristic candidate for {interceptPath}: friendly {tile}, enemyMiddle {closestEnemyTileAtDist}, dist {manhattanDist}, turn {i}, friendlyArmy {armyAccumulatedByInterceptPath}, enemyPhysicalArmy {enPhysicalArmy}')
-
-            if i == 0:
-                if tilesAtDist and len(tilesAtDist) == 1:
-                    if node.next is not None and node.next.tile == tilesAtDist[0] and node.next.next is None:
-                        worstCaseInterceptTurn = min(i + 1, worstCaseInterceptTurn)
-                        bestCaseInterceptTurn = min(i + 1, bestCaseInterceptTurn)
-                        directIntercept = True
-                    # elif enPathNode.next is not None and node.next is not None and node.next.tile == enPathNode.next.tile and node.next.next is None:
-                    #     # Necessary for test_should_recognize_blocking_enemy_capture_properly__12_13__11_13 test
-                    #     enInterceptPointPathNode = enPathNode.next
-                    #     enPhysicalArmy = self._advance_enemy_physical_army(enPhysicalArmy, enPathNode.next.tile, threatPlayers)
-                    #     worstCaseInterceptTurn = min(i + 1, worstCaseInterceptTurn)
-                    #     bestCaseInterceptTurn = min(i + 1, bestCaseInterceptTurn)
-                    #     directIntercept = True
-
-            elif tilesAtDist and i > 0:
-                allInMovable = len(tilesAtDist) < 4
-                foundAtDist = False
-                for t in tilesAtDist:
-                    if tile in t.movable:
-                        # + 2 because of chase moves...?
-                        offs = 1
-                        if not hasPrio:
-                            offs += 1
-                        bestCaseInterceptTurn = min(bestCaseInterceptTurn, i + offs)
-                        if t == enPathNode.tile and directConcreteAdjacentEnemyPathNode is None:
-                            directConcreteAdjacentEnemyPathNode = enPathNode
-                            directConcreteAdjacentEnemyPhysicalArmy = enPhysicalArmy
-                            directConcreteAdjacentFriendlyArmy = armyAccumulatedByInterceptPath
-                        if tile == interceptPath.tail.tile:
-                            directTailAdjacentTile = t
-                            directTailAdjacentEnemyPhysicalArmy = enPhysicalArmy
-                            directTailAdjacentFriendlyArmy = armyAccumulatedByInterceptPath
-                    elif t == tile:
-                        foundAtDist = True
-                        if tile == interceptPath.tail.tile and self.map.is_tile_friendly(tile):
-                            directSameTileEnemyPhysicalArmy = enemyPhysicalArmyBeforeCurrentTile
-                            directSameTileFriendlyArmy = friendlyArmyBeforeCurrentTile + tile.army
-                        if len(tilesAtDist) == 1:
-                            directIntercept = True
-                            worstCaseInterceptTurn = min(i, worstCaseInterceptTurn)
-                        bestCaseInterceptTurn = min(bestCaseInterceptTurn, i)
-                    elif allInMovable:  # short circuit the adjacents check early if we've already failed the all-in-movable test.
-                        allInMovable = False
-
-                # If we didn't find the tile at this distance but it's in the threat path,
-                # use the threat's distance map to calculate correct intercept turn
-                if not foundAtDist and tile in best_enemy_threat.path.tileSet:
-                    threatDist = best_enemy_threat.armyAnalysis.bMap[tile]
-                    if threatDist > 0:
-                        bestCaseInterceptTurn = min(bestCaseInterceptTurn, threatDist)
-
-                if allInMovable:
-                    offs = 1
-                    if directIntercept:
-                        offs = 0
-                    # if not hasPrio:
-                    #     offs += 1
-                    worstCaseInterceptTurn = min(i + offs, worstCaseInterceptTurn)
-                # else:
-                #     intDist = best_enemy_threat.armyAnalysis.interceptDistances.raw[tile.tile_index]
-                #     # if intDist is not None:
-                #     #     worstCaseInterceptTurn = min(intDist + i, worstCaseInterceptTurn)
-                #     intInf = interception.common_intercept_chokes.get(tile, None)
-                #     if intInf is not None and intDist is not None:
-                #         # this is correct, (at least in current unit test) however we just need to incorporate the fact that we may need to delay a turn, and then chase a turn (?)
-                #         worstCaseInterceptTurn = min(max(intDist, intInf.max_extra_moves_to_capture) + i, worstCaseInterceptTurn)
-
-            if directIntercept:
-                if tile != interceptPath.tail.tile and (node.next is None or node.next.tile != interceptPath.tail.tile):
-                    # then we shouldn't use this plan, we should use the plan that actually intercepts targeting that tile.
-                    logbook.error(f'WARNING, BAD DIRECT INTERCEPT DETECTED, PROBABLY SHOULD DROP THIS IMMEDIATELY FROM INTERCEPT OUTPUT! {tile}, interceptPath {interceptPath}, node.next {node.next}')
-                if self.log_eval_debug:
-                    logbook.info(f'[MAIN LOOP ITER {i}] BREAK: directIntercept=True at tile {tile}')
-                break
-
-            enPathNode = enPathNode.next
-            lastTile = tile
-            lastAtDist = tilesAtDist
+        while node is not None and node.next is not None:
+            halfFlags.append(node.move_half)
             node = node.next
-            i += 1
-            if self.log_eval_debug:
-                logbook.info(f'[MAIN LOOP ITER {i}] END ITERATION: next node={node.tile if node else None}, next enPathNode={enPathNode.tile if enPathNode else None}')
-
-        # Scenario 1: same-tile direct collision at the candidate tail.
-        #
-        # This branch finalizes an exact same-tile collision that was discovered while walking the friendly path.
-        # It intentionally only runs when the exact collision was found at the tail, because non-tail same-tile
-        # collisions should be represented by a shorter candidate path that actually ends on that collision tile.
-        #
-        # This cannot be collapsed into the movable-adjacent branches below because same-tile combat uses different
-        # pre-resolution army accounting: if the destination is friendly, our arriving army reinforces the tile before
-        # the enemy attack resolves, so enemy physical army and friendly defending army must be captured from the
-        # pre-current-tile values recorded inside the loop.
-        if worstCaseInterceptTurn == 1000 and bestCaseInterceptTurn < 1000 and closestApproachTile == interceptPath.tail.tile:
-            worstCaseInterceptTurn = bestCaseInterceptTurn
-            if directSameTileEnemyPhysicalArmy is not None and directSameTileFriendlyArmy is not None:
-                enPhysicalArmy = directSameTileEnemyPhysicalArmy
-                armyAccumulatedByInterceptPath = directSameTileFriendlyArmy
-            if self.log_debug and DebugHelper.IS_DEBUG_OR_UNIT_TEST_MODE:
-                logbook.info(f'Using direct tail-adjacent intercept timing for {interceptPath}: closestFriendly {closestApproachTile}, closestEnemyMiddle {closestApproachEnemyTile}, directTailAdjacentTile {directTailAdjacentTile}, directTailAdjacentEnemyPhysicalArmy {directTailAdjacentEnemyPhysicalArmy}, directTailAdjacentFriendlyArmy {directTailAdjacentFriendlyArmy}, bestCaseInterceptTurn {bestCaseInterceptTurn}')
-
-        # Scenario 2a: concrete movable-adjacent intercept found while both paths are still advancing together.
-        #
-        # During the main loop, the friendly candidate tile and the concrete best_enemy_threat path node are evaluated
-        # at the same turn index. If those concrete tiles are movable-adjacent, this is a real collision opportunity,
-        # not merely an average-position or middle-tile approximation. The first such concrete adjacent collision wins
-        # because later adjacent positions would overstate how long the enemy can keep moving before contact.
-        #
-        # This cannot be collapsed into the tail-wait branch below because this branch handles synchronized movement:
-        # friendly and enemy are both consuming one path node per loop iteration. The tail-wait branch handles a
-        # different timing shape where the friendly path has already ended and only the enemy continues moving.
-        if worstCaseInterceptTurn == 1000 and directConcreteAdjacentEnemyPathNode is not None:
-            worstCaseInterceptTurn = bestCaseInterceptTurn
-            if directConcreteAdjacentEnemyPhysicalArmy is not None and directConcreteAdjacentFriendlyArmy is not None:
-                enPhysicalArmy = directConcreteAdjacentEnemyPhysicalArmy
-                armyAccumulatedByInterceptPath = directConcreteAdjacentFriendlyArmy
-            enInterceptPointPathNode = directConcreteAdjacentEnemyPathNode
-            enPathNode = directConcreteAdjacentEnemyPathNode.next
-            if self.log_debug and DebugHelper.IS_DEBUG_OR_UNIT_TEST_MODE:
-                logbook.info(f'Using concrete movable-adjacent intercept timing for {interceptPath}: friendlyArmy {armyAccumulatedByInterceptPath}, enemyPhysicalArmy {enPhysicalArmy}, enemyInterceptTile {enInterceptPointPathNode.tile}, bestCaseInterceptTurn {bestCaseInterceptTurn}')
-
-        # Scenario 2b: concrete movable-adjacent intercept after friendly reaches the candidate tail and waits.
-        #
-        # Some valid candidate paths end before the enemy is adjacent. In the simulator, the friendly army does not
-        # disappear or continue along a hypothetical chase path; it waits on interceptPath.tail. If the concrete enemy
-        # threat path later moves next to that tail tile, the collision is still a real movable-adjacent intercept.
-        #
-        # This is the case covered by the near-candidate path 4,11->4,10->4,9->5,9: production previously stopped
-        # concrete collision detection when the friendly path ended, then fell through to the closest-distance fallback
-        # and valued the wrong enemy tile/army. Continuing only the enemy path here preserves the simulator timing:
-        # friendly army stays fixed at the accumulated tail army, while enemy physical army advances along the concrete
-        # best_enemy_threat path until adjacency occurs.
-        #
-        # This cannot be collapsed into Scenario 2a because Scenario 2a requires a current friendly path node at the
-        # same turn index as the enemy path node. Once node is None, there is no synchronized friendly step left to
-        # compare. It also cannot be collapsed into Scenario 3 below because this branch is not heuristic: it uses a
-        # concrete enemy path node and a concrete adjacency relation with the actual friendly tail tile. Scenario 3 is
-        # deliberately approximate and should only run after all concrete same-tile/adjacent collisions fail.
-        if worstCaseInterceptTurn == 1000 and enPathNode is not None and interceptPath.tail is not None:
-            if self.log_eval_debug:
-                logbook.info(f'[TAIL-WAIT LOOP] Starting tail-wait loop: tailTile={interceptPath.tail.tile}, initial enPathNode={enPathNode.tile}, initial enPhysicalArmy={enPhysicalArmy}, initial waitingTurn={i}')
-            tailTile = interceptPath.tail.tile
-            waitingEnemyPathNode = enPathNode
-            waitingEnemyPhysicalArmy = enPhysicalArmy
-            waitingTurn = i
-            while waitingEnemyPathNode is not None and waitingTurn < turnsLeftInCycle:
-                if self.log_eval_debug:
-                    logbook.info(f'[TAIL-WAIT LOOP ITER {waitingTurn}] waitingEnemyPathNode={waitingEnemyPathNode.tile}, waitingEnemyPhysicalArmy={waitingEnemyPhysicalArmy}')
-                waitingEnemyPhysicalArmy = self._advance_enemy_physical_army(waitingEnemyPhysicalArmy, waitingEnemyPathNode.tile, threatPlayers)
-                if self.log_eval_debug:
-                    logbook.info(f'[TAIL-WAIT LOOP ITER {waitingTurn}] Advanced enemy: waitingEnemyPhysicalArmy -> {waitingEnemyPhysicalArmy}')
-                if tailTile in waitingEnemyPathNode.tile.movable:
-                    bestCaseInterceptTurn = waitingTurn
-                    worstCaseInterceptTurn = waitingTurn
-                    turnsLeft = turnsLeftInCycle - waitingTurn
-                    enPhysicalArmy = waitingEnemyPhysicalArmy
-                    enInterceptPointPathNode = waitingEnemyPathNode
-                    enPathNode = waitingEnemyPathNode.next
-                    if self.log_debug and DebugHelper.IS_DEBUG_OR_UNIT_TEST_MODE:
-                        logbook.info(f'Using tail-wait movable-adjacent intercept timing for {interceptPath}: tailTile {tailTile}, enemyInterceptTile {waitingEnemyPathNode.tile}, friendlyArmy {armyAccumulatedByInterceptPath}, enemyPhysicalArmy {enPhysicalArmy}, interceptTurn {waitingTurn}')
-                    if self.log_eval_debug:
-                        logbook.info(f'[TAIL-WAIT LOOP ITER {waitingTurn}] BREAK: tailTile in movable, found adjacency')
-                    break
-                waitingEnemyPathNode = waitingEnemyPathNode.next
-                waitingTurn += 1
-            if self.log_eval_debug:
-                logbook.info(f'[TAIL-WAIT LOOP] Ended: waitingTurn={waitingTurn}, worstCaseInterceptTurn={worstCaseInterceptTurn}')
-
-        if worstCaseInterceptTurn == 1000 and closestApproachEnemyPathNode is not None:
-            if self.log_eval_debug:
-                logbook.info(f'[FALLBACK LOOP] Starting closest-middle-tile fallback: closestApproachTile={closestApproachTile}, closestApproachManhattanDist={closestApproachManhattanDist}, closestApproachTurnsUsed={closestApproachTurnsUsed}')
-            # Closest-middle-tile fallback: no exact collision was found against best_enemy_threat, so value this as a
-            # heuristic chase from the closest approach. The model freezes our stack at the closest approach tile
-            # and lets it beeline to the enemy while the enemy keeps marching its path.
-            #
-            # Tests/test_Defense.py::DefenseTests.test_should_not_split_intercept_army_and_should_retake_cities:
-            # the old version advanced the enemy by the approach-turn manhattan gap and declared a collision at the
-            # projected tile without ever checking our stack could WALK there in the same turns - certifying
-            # same-speed tail chases a receding enemy can never lose (at t433 it certified 6,5->7,5, wct 4, and
-            # dragged the stack off its blocking tile to chase a threat marching row 2 to the general). The honest
-            # version scans forward for the earliest enemy path node our stack can actually reach in time
-            # (manhattan is a lower bound on travel turns), and additionally requires the option's own path to be
-            # directionally consistent with the catch - the path tail must be at least as close to the collision
-            # tile as the frozen approach tile, otherwise the option marches AWAY from the fight it claims
-            # (6,5->7,5 walks away from the row-2 route while 2,5->2,6..4,7 marches toward the 6,5 corridor).
-            # When the enemy's projected path ends mid-scan (e.g. it reached the target city 8,7 in
-            # that test's 7,9->8,7 threat), it does not vanish - a captured city garrisons in place -
-            # so the scan keeps counting enemy turns while holding the enemy at its final node. Our
-            # stack still has to cover the real remaining manhattan distance to that node; the model
-            # only grants the catch when we could actually have walked there in time.
-            fallbackEnemyPathNode = closestApproachEnemyPathNode
-            fallbackEnemyPhysicalArmy = closestApproachEnemyPhysicalArmy
-            extraEnemyMoves = 0
-            feasibleCatchFound = False
-            tailTile = interceptPath.tail.tile if interceptPath.tail is not None else None
-            while (not feasibleCatchFound
-                    and closestApproachTurnsUsed + extraEnemyMoves < turnsLeftInCycle):
-                if fallbackEnemyPathNode.next is not None:
-                    fallbackEnemyPathNode = fallbackEnemyPathNode.next
-                    fallbackEnemyPhysicalArmy = self._advance_enemy_physical_army(fallbackEnemyPhysicalArmy, fallbackEnemyPathNode.tile, threatPlayers)
-                extraEnemyMoves += 1
-                requiredFriendlyMoves = abs(closestApproachTile.x - fallbackEnemyPathNode.tile.x) + abs(closestApproachTile.y - fallbackEnemyPathNode.tile.y)
-                tailFriendlyMoves = requiredFriendlyMoves if tailTile is None else abs(tailTile.x - fallbackEnemyPathNode.tile.x) + abs(tailTile.y - fallbackEnemyPathNode.tile.y)
-                if requiredFriendlyMoves <= extraEnemyMoves and tailFriendlyMoves <= requiredFriendlyMoves:
-                    feasibleCatchFound = True
-            if self.log_eval_debug:
-                logbook.info(f'[FALLBACK LOOP] Ended: extraEnemyMoves={extraEnemyMoves}, fallbackInterceptTile={fallbackEnemyPathNode.tile}, feasibleCatchFound {feasibleCatchFound}')
-
-            if feasibleCatchFound:
-                fallbackInterceptTurn = closestApproachTurnsUsed + extraEnemyMoves
-                bestCaseInterceptTurn = fallbackInterceptTurn
-                worstCaseInterceptTurn = fallbackInterceptTurn
-                turnsLeft = turnsLeftInCycle - fallbackInterceptTurn
-                armyAccumulatedByInterceptPath = closestApproachFriendlyArmy
-                enPhysicalArmy = fallbackEnemyPhysicalArmy
-                enInterceptPointPathNode = fallbackEnemyPathNode
-                enPathNode = fallbackEnemyPathNode.next
-                if self.log_debug and DebugHelper.IS_DEBUG_OR_UNIT_TEST_MODE:
-                    logbook.info(f'Using closest middle-tile intercept heuristic for {interceptPath}: closestFriendly {closestApproachTile}, closestEnemyMiddle {closestApproachEnemyTile}, closestDist {closestApproachManhattanDist}, extraEnemyMoves {extraEnemyMoves}, fallbackInterceptTile {fallbackEnemyPathNode.tile}, fallbackInterceptTurn {fallbackInterceptTurn}, friendlyArmy {armyAccumulatedByInterceptPath}, enemyPhysicalArmy {enPhysicalArmy}')
-            elif self.log_debug and DebugHelper.IS_DEBUG_OR_UNIT_TEST_MODE:
-                logbook.info(f'DROPPED unreachable chase heuristic for {interceptPath}: closestFriendly {closestApproachTile} found no enemy path node reachable within its arrival turns')
-
-        turnsUsed = turnsLeftInCycle - turnsLeft
-        while turnsUsed < worstCaseInterceptTurn and enPathNode:
-            turnsUsed += 1
-            turnsLeft -= 1
-
-            enPhysicalArmy = self._advance_enemy_physical_army(enPhysicalArmy, enPathNode.tile, threatPlayers)
-            enInterceptPointPathNode = enPathNode
-
-            enPathNode = enPathNode.next
-
-        if enPathNode is None:
-            if self.log_debug:
-                logbook.error(f'we got to the end of the enemy path before we got past our worst case intercept turn {worstCaseInterceptTurn} (turnsUsed {turnsUsed})')
-        #
-        # if interceptPath.tail.tile not in best_enemy_threat.path.tileSet:
-        #     found = None
-        #     for adj in interceptPath.tail.tile.movableNoObstacles:
-        #         if adj in best_enemy_threat.path.tileSet:
-        #             found = adj
-        #             break
-        #
-        #     if not found:
-        #         logbook.error(f'wtf failed to find a move connecting int tail {interceptPath.tail.tile} to threat path? enInterceptPointTile {enInterceptPointPathNode.tile}')
-        #     else:
-        #         # turnsLeft -= 1  # we have to make one extra move to reach the threat, since we found threat path in movable. This might already be covered in our 'worst case intercept' number, though...?
-        #         intFwd = enInterceptPointPathNode
-        #         intBack = enInterceptPointPathNode
-        #         numFwd = 0
-        #         numBack = 0
-        #         while found != intFwd.tile and found != intBack.tile:
-        #             ended = True
-        #             if intFwd.next is not None:
-        #                 intFwd = intFwd.next
-        #                 numFwd += 1
-        #                 ended = False
-        #             if intBack.prev is not None:
-        #                 intBack = intBack.prev
-        #                 numBack += 1
-        #                 ended = False
-        #
-        #             if ended:
-        #                 break
-        #
-        #         if intFwd.tile == found:
-        #             if self.log_debug:
-        #                 logbook.info(f'found actual intercept point forward {numFwd} at {intFwd.tile}')
-        #             enInterceptPointPathNode = intFwd
-        #         elif intBack.tile == found:
-        #             if self.log_debug:
-        #                 logbook.info(f'found actual intercept point backward {numBack} at {intBack.tile}')
-        #             if numBack > 1:
-        #                 raise AssertionError(f'we literally can\'t intercept backwards by more than 1 tile, but met {numBack} backwards....')
-        #             enInterceptPointPathNode = intBack
-        #         else:
-        #             logbook.error(f'found no connection to the threat path wtf for {interceptPath.tail.tile} -> threat {best_enemy_threat.path}')
-
-        movesToThisPoint = turnsLeftInCycle - turnsLeft
-        armyPostCollision = armyAccumulatedByInterceptPath - enPhysicalArmy
-
-        if self.log_debug and DebugHelper.IS_DEBUG_OR_UNIT_TEST_MODE:
-            logbook.info(f'We expect to intercept threat @{best_enemy_threat.path.start.tile} -> {best_enemy_threat.path.tail.tile} at {enInterceptPointPathNode.tile} after {movesToThisPoint} turns with {turnsLeft} left in cycle and {armyPostCollision} army post-collision.'
-                         f'\r\n     bestCaseInterceptTurn {bestCaseInterceptTurn}, worstCaseInterceptTurn {worstCaseInterceptTurn} (us: {armyAccumulatedByInterceptPath}a, them: {enPhysicalArmy}a at {enInterceptPointPathNode.tile})')
-
-        if bestCaseInterceptTurn == 1000 and self.log_debug and DebugHelper.IS_DEBUG_OR_UNIT_TEST_MODE:
-            logbook.warning(f'INTERCEPT UNREACHABLE: threat @{best_enemy_threat.path.start.tile} -> {best_enemy_threat.path.tail.tile}, our intercept path ends at {interceptPath.tail.tile} which was never found on threat path tileSet {best_enemy_threat.path.tileSet}')
-
-        bestCaseInterceptTurn = min(bestCaseInterceptTurn, worstCaseInterceptTurn)
+        collision = self._simulate_collision_on_branch(
+            friendlyTiles,
+            halfFlags,
+            delay,
+            branch,
+            turnsLeftInCycle,
+        )
+        hitIndex = collision.enemy_hit_index if collision.enemy_hit_index >= 0 else max(0, len(branch.nodes) - 1)
+        enemyNode = branch.nodes[hitIndex] if 0 <= hitIndex < len(branch.nodes) else branch.nodes[-1]
+        turnsLeft = originalCycleTurns - collision.hit_turn if collision.collided else originalCycleTurns - min(len(friendlyTiles) - 1, len(branch.tiles) - 1)
+        friendlyArmyAtIntercept = collision.friendly_army_at_intercept
+        tailTile = best_enemy_threat.path.tail.tile
+        if tailTile in friendlyTiles[1:] and self.map.is_tile_friendly(tailTile):
+            # threatValue already deducted the tail garrison; don't charge it
+            # twice against the reaching army.
+            friendlyArmyAtIntercept = max(0, friendlyArmyAtIntercept - tailTile.army)
         return InterceptCollisionResult(
-            turnsLeft - (turnsLeftInCycle - originalCycleTurns),
-            armyAccumulatedByInterceptPath,
-            bestCaseInterceptTurn,
-            worstCaseInterceptTurn,
-            enInterceptPointPathNode,
-            enPhysicalArmy)
+            turns_left=turnsLeft,
+            friendly_army_at_intercept=friendlyArmyAtIntercept,
+            best_case_intercept_turn=collision.hit_turn if collision.collided else 1000,
+            worst_case_intercept_turn=collision.hit_turn if collision.collided else 1000,
+            enemy_intercept_point_node=enemyNode,
+            enemy_physical_army_at_intercept=collision.enemy_physical_army_at_intercept,
+        )
 
-    def _advance_enemy_physical_army(self, enemyPhysicalArmy: int, tile: Tile, threatPlayers: typing.List[int]) -> int:
-        if tile.player in threatPlayers:
-            return enemyPhysicalArmy + tile.army - 1
-        return enemyPhysicalArmy - tile.army - 1
+    def _get_value_of_threat_blocked(
+            self,
+            interception: ArmyInterception,
+            interceptPath: Path,
+            best_enemy_threat_info: ThreatValueInfo,
+            turnsLeftInCycle: int,
+    ) -> typing.Tuple[Tile, float, int, int, int, int]:
+        """Compatibility wrapper returning the legacy blocked-value tuple."""
+        collisionResult = self._get_result_of_executing_paths_to_intercept_point(
+            interception,
+            best_enemy_threat_info.threat,
+            interceptPath,
+            turnsLeftInCycle,
+        )
+        branch = self._simulate_enemy_branch(best_enemy_threat_info.threat, best_enemy_threat_info, turnsLeftInCycle)
+        friendlyTiles = interceptPath.tileList
+        halfFlags: typing.List[bool] = []
+        node = interceptPath.start
+        while node is not None and node.next is not None:
+            halfFlags.append(node.move_half)
+            node = node.next
+        branchCollision = self._simulate_collision_on_branch(
+            friendlyTiles,
+            halfFlags,
+            interceptPath.requiredDelay,
+            branch,
+            turnsLeftInCycle,
+        )
+        enInterceptPointTile = collisionResult.enemy_intercept_point_node.tile
+        econBlocked = branchCollision.blocked_damage
+        enemyRemaining = branchCollision.enemy_remaining if branchCollision.collided else max(0, branch.enemy_army[-1])
+        enemyIntercepted = branchCollision.enemy_physical_army_at_intercept if branchCollision.collided else 0
+        return (
+            enInterceptPointTile,
+            econBlocked,
+            enemyRemaining,
+            enemyIntercepted,
+            collisionResult.best_case_intercept_turn,
+            collisionResult.worst_case_intercept_turn,
+        )
 
-    def _advance_friendly_intercept_army(self, friendlyArmy: int, tile: Tile) -> int:
-        if self.map.is_tile_friendly(tile):
-            return friendlyArmy + tile.army - 1
-        return friendlyArmy - tile.army - 1
+    def _is_general_source_intercept_safe(
+            self,
+            interception: ArmyInterception,
+            path: Path,
+            turnsLeftInCycle: int,
+            requiredDelay: int,
+            lethalBranches: typing.List[EnemyBranch] | None = None,
+    ) -> bool:
+        """Route-level general safety against every lethal general branch."""
+        source = path.start.tile if path.start is not None else None
+        if source is None or not source.isGeneral or requiredDelay or path.start.next is None:
+            return True
+        if lethalBranches is None:
+            lethalBranches = [
+                b for b in self._build_enemy_branches(interception.threat_values, max(turnsLeftInCycle, 30))
+                if b.is_kill_general
+            ]
+        if len(lethalBranches) == 0:
+            return True
+        halfFlags: typing.List[bool] = []
+        node = path.start
+        while node is not None and node.next is not None:
+            halfFlags.append(node.move_half)
+            node = node.next
+        for branch in lethalBranches:
+            simTurns = max(turnsLeftInCycle, len(branch.tiles))
+            collision = self._simulate_collision_on_branch(
+                path.tileList,
+                halfFlags,
+                0,
+                branch,
+                simTurns,
+            )
+            if not collision.collided:
+                return False
+            if collision.enemy_remaining <= 0:
+                continue
+            resumeIndex = collision.enemy_resume_index if collision.enemy_resume_index >= 0 else collision.enemy_hit_index
+            army = collision.enemy_remaining
+            for i in range(resumeIndex + 1, len(branch.tiles)):
+                army = self._enemy_arrive(army, branch, i)
+                if army <= 0:
+                    break
+            if army > 0:
+                return False
+        return True
+
+    def _action_leaves_general_dead(
+            self,
+            evals: typing.Dict[int, ActionBranchEval],
+            branches: typing.List[EnemyBranch],
+    ) -> bool:
+        """True when a general-sourced action still loses a kill-general branch.
+
+        Vacating home is only legal when every lethal branch is actually
+        stopped: the enemy must be dead (enemy_remaining <= 0) or reduced to a
+        survivor that deals less than a general capture (< 9.0 residual).
+        """
+        return any(
+            b.is_kill_general
+            and evals[i].enemy_remaining > 0
+            and (not evals[i].collision.collided
+                 or evals[i].collision.residual_damage >= 9.0)
+            for i, b in enumerate(branches)
+        )
+
+    def _hold_is_lethal_safe(
+            self,
+            holdEvals: typing.Dict[int, ActionBranchEval],
+            actionEvals: typing.Dict[int, ActionBranchEval],
+            branches: typing.List[EnemyBranch],
+    ) -> bool:
+        """HOLD counts as lethal-safe when it kills the threat outright or is
+        no worse than the immediate move on that branch — an immediate move
+        that also leaves the enemy alive (t885's 103-vs-133) must not force
+        an early lunge."""
+        return all(
+            (not branch.is_kill_general)
+            or (
+                holdEvals[i].collision.collided
+                and (
+                    holdEvals[i].enemy_remaining <= 0
+                    or (
+                        holdEvals[i].enemy_remaining <= actionEvals[i].enemy_remaining + 2
+                        and holdEvals[i].total_enemy_damage <= actionEvals[i].total_enemy_damage + 0.5
+                    )
+                )
+            )
+            for i, branch in enumerate(branches)
+        )
+
+    def _hold_kills_all_lethal(
+            self,
+            holdEvals: typing.Dict[int, ActionBranchEval],
+            holdDefenseEvals: typing.List[ActionBranchEval],
+            branches: typing.List[EnemyBranch],
+    ) -> bool:
+        """A del1 HOLD is certifiable only when every lethal branch collided
+        and no defense-branch enemy survives (enemy_remaining == 0 everywhere)."""
+        lethalBranches = [b for b in branches if b.is_kill_general or b.is_kill_city]
+        if len(lethalBranches) == 0:
+            return True
+        everyLethalCollided = all(
+            holdEvals[i].collision.collided
+            for i, b in enumerate(branches)
+            if b.is_kill_general or b.is_kill_city
+        )
+        return everyLethalCollided and max(
+            (ev.enemy_remaining for ev in holdDefenseEvals), default=0) <= 0
+
+    def _hold_intercepts_before_kill_deadline(
+            self,
+            holdEvals: typing.Dict[int, ActionBranchEval],
+            branches: typing.List[EnemyBranch],
+    ) -> bool:
+        """A del1 HOLD must reach every kill-general branch strictly before the
+        threat lands on our general — delaying past the kill turn is fatal even
+        when the delayed intercept eventually wins (t437)."""
+        return all(
+            holdEvals[i].collision.hit_turn < b.threat.turns
+            for i, b in enumerate(branches)
+            if b.is_kill_general and b.threat is not None
+        )
+
+    def _hold_lethal_no_worse_than(
+            self,
+            holdEvals: typing.Dict[int, ActionBranchEval],
+            branches: typing.List[EnemyBranch],
+            refEvals: typing.Dict[int, ActionBranchEval],
+    ) -> bool:
+        """A del1 HOLD is lethal-safe when every lethal branch collided and is
+        no worse than the reference immediate evals — the same +2/+0.5
+        tolerance _hold_is_lethal_safe uses, extended to kill-city branches.
+        Needed when even the immediate cannot kill the threat (t885's
+        103-vs-131): an equally-safe delay must stay emittable."""
+        return all(
+            (not (b.is_kill_general or b.is_kill_city))
+            or (
+                holdEvals[i].collision.collided
+                and (
+                    holdEvals[i].enemy_remaining <= 0
+                    or (
+                        holdEvals[i].enemy_remaining <= refEvals[i].enemy_remaining + 2
+                        and holdEvals[i].total_enemy_damage <= refEvals[i].total_enemy_damage + 0.5
+                    )
+                )
+            )
+            for i, b in enumerate(branches)
+        )
+
+    def _hold_lethal_certified(
+            self,
+            holdEvals: typing.Dict[int, ActionBranchEval],
+            branches: typing.List[EnemyBranch],
+            holdDefenseEvals: typing.List[ActionBranchEval],
+            refEvals: typing.Dict[int, ActionBranchEval] | None,
+            depth: int,
+    ) -> bool:
+        """Whether a del1 HOLD is lethal-safe on the lethal branches.
+
+        With a reference immediate AND a one-step commit, HOLD only needs to
+        be no worse than it on lethal branches (t885: the immediate cannot
+        kill the 131-stack either, so an equal delayed trade is legal).
+        Deeper commits and missing references keep the strict
+        kill-everything certification — a 10-step del1 that leaves ear=37
+        alive is not a defense (t370)."""
+        if not any(b.is_kill_general or b.is_kill_city for b in branches):
+            return True
+        if refEvals is not None and depth <= 1:
+            return self._hold_lethal_no_worse_than(holdEvals, branches, refEvals)
+        return self._hold_kills_all_lethal(holdEvals, holdDefenseEvals, branches)
+
+    @staticmethod
+    def _minimax_score(ev: ActionBranchEval, delayTurns: int) -> float:
+        """Turn-cost-aware comparison score for HOLD-vs-commit decisions.
+
+        effectiveTurns charges the later of the route depth and the actual
+        contact turn (net of the planned delay), so a 1-step parked stub that
+        only reaches the threat at turn 6 cannot outscore a real 4-step
+        intercept. The delay itself earns +0.25 only when the delayed route
+        actually collides, and surviving enemy army is penalized so a stronger
+        kill wins ties (t885).
+        """
+        effectiveTurns = max(ev.candidate.depth, ev.contact_turn - delayTurns)
+        # The delay tie-break only applies to 1-step adjacent commits: a stack
+        # already on the contact tile deals identical damage now or next turn,
+        # so waiting is free insurance (t885). A >=2-step approach gains
+        # nothing from sitting still — HOLD must win on real payoff only, or
+        # BotDefense skips defending threats it should meet (v7's +0.25 let
+        # multi-step HOLDs suppress approaches -> DEFENSE INTERCEPT SAID
+        # DELAYED x47).
+        delayBonus = (
+            0.25 * delayTurns
+            if ev.collision.collided and ev.candidate.depth <= 1
+            else 0.0
+        )
+        return (
+            -ev.total_enemy_damage
+            + ev.route_econ
+            + ev.recap_turns * (RECAPTURE_VALUE - 1.2)
+            - 0.5 * effectiveTurns
+            - 0.03 * ev.enemy_remaining
+            + delayBonus
+        )
+
+    def _route_recapture_turns(
+            self,
+            collision: BranchCollisionResult,
+            candidate: RouteCandidate,
+            branch: EnemyBranch,
+            turnsLeftInCycle: int,
+            enemyPlayer: int,
+            cheap: bool = False,
+    ) -> int:
+        """Bounded post-intercept recapture turns for one action/branch eval."""
+        if collision.friendly_remaining <= 1:
+            return 0
+        arrivedOnEnemyGround = collision.collided or (
+            candidate.contact_tile is not None and not self.map.is_tile_friendly(candidate.contact_tile)
+        )
+        if not arrivedOnEnemyGround:
+            return 0
+        contactTurn = collision.hit_turn if collision.collided else candidate.depth
+        armyCap = max(0, (collision.friendly_remaining - 1) // 2)
+        roundCap = max(0, turnsLeftInCycle - contactTurn)
+        if armyCap <= 0:
+            # friendly_remaining <= 2 can never recapture; skip the BFS.
+            return 0
+        if cheap:
+            # Upper bound used while ranking routes; the winning route gets the
+            # exact contiguous-capacity bound afterwards.
+            return int(max(0, min(roundCap, armyCap)))
+        cap = min(roundCap, armyCap)
+        if collision.enemy_trail_tiles >= cap:
+            # The surviving enemy trail alone saturates the recapture cap, so
+            # the contiguous-component bound cannot lower the result — skip
+            # the BFS entirely (t708 stays under the 40ms budget).
+            return int(max(0, cap))
+        contiguousCap = self._recapture_capacity_bound(candidate, enemyPlayer, armyCap) + collision.enemy_trail_tiles
+        return int(max(0, min(roundCap, armyCap, contiguousCap)))
+
+    def _recapture_capacity_bound(
+            self,
+            candidate: RouteCandidate,
+            enemyPlayer: int,
+            armyCap: int,
+    ) -> int:
+        """Memoized get_contiguous_target_recapture_capacity for this plan call.
+
+        The BFS result is min(componentCapacity, limit) where the component
+        capacity does not depend on the limit, so one capped query per route
+        serves every armyCap: cached = min(C, 25), returned as
+        min(armyCap, cached). Exact whenever armyCap <= 25 or the round cap
+        binds first (roundCap <= turnsLeftInCycle is almost always <= 25).
+
+        The model function only reads the route's tail tile and which of its
+        tiles are already on the target team — friendly intermediate tiles
+        are never inspected — so routes sharing a tail and the same
+        enemy-owned tile set share one BFS (t708: many actions converge on
+        the same contact tile).
+        """
+        if len(candidate.tiles) == 0:
+            return 0
+        tail = candidate.tiles[-1]
+        pathTargetKey = tuple(sorted(
+            t.tile_index for t in candidate.tiles
+            if self.map.is_tile_on_team_with(t, enemyPlayer)))
+        key = (
+            self.map.turn,
+            tail.tile_index,
+            pathTargetKey,
+            enemyPlayer,
+        )
+        cached = self._recap_capacity_memo.get(key)
+        if cached is None:
+            cached = get_contiguous_target_recapture_capacity(
+                self.map, candidate.tiles, enemyPlayer, 25)
+            self._recap_capacity_memo[key] = cached
+        return min(armyCap, cached)
+
+    def _evaluate_candidate_against_branch(
+            self,
+            candidate: RouteCandidate,
+            branch: EnemyBranch,
+            turnsLeftInCycle: int,
+            delayOverride: int | None = None,
+            startArmyOverride: int | None = None,
+            forceHalfFirst: bool | None = None,
+            cheapRecap: bool = False,
+    ) -> ActionBranchEval:
+        """Evaluate one concrete route against one enemy branch."""
+        halfFlags = list(candidate.move_half_flags)
+        if forceHalfFirst is not None and len(halfFlags) > 0:
+            halfFlags[0] = forceHalfFirst
+        collision = self._simulate_collision_on_branch(
+            candidate.tiles,
+            halfFlags,
+            delayOverride if delayOverride is not None else 0,
+            branch,
+            turnsLeftInCycle,
+            friendly_start_army=startArmyOverride,
+        )
+        achievedEcon = collision.route_econ
+        recapTurns = self._route_recapture_turns(
+            collision, candidate, branch, turnsLeftInCycle, branch.enemy_player, cheap=cheapRecap)
+        # Total enemy damage = what it dealt before the hit plus everything it
+        # still deals after; equals branch.total_damage when never intercepted.
+        totalEnemyDamage = collision.damage_before_hit + collision.residual_damage
+        payoff = achievedEcon + recapTurns * RECAPTURE_VALUE - totalEnemyDamage
+        contactTurn = collision.hit_turn if collision.collided else candidate.depth
+        cityBonus = 0.0
+        # City contestation is priced by the caller through opponentTracker when available; keep a small deterministic bonus here.
+        return ActionBranchEval(
+            collision=collision,
+            candidate=candidate,
+            payoff=payoff,
+            recap_turns=recapTurns,
+            contact_turn=contactTurn,
+            route_econ=achievedEcon,
+            residual_damage=collision.residual_damage,
+            total_enemy_damage=totalEnemyDamage,
+            blocked_damage=collision.blocked_damage,
+            friendly_remaining=collision.friendly_remaining,
+            enemy_remaining=collision.enemy_remaining,
+            base_len=candidate.depth,
+        )
+
+    def _evaluate_first_action_against_branch(
+            self,
+            action: FirstAction,
+            branch: EnemyBranch,
+            turnsLeftInCycle: int,
+            routesBySource: typing.Dict[int, typing.List[RouteCandidate]],
+    ) -> ActionBranchEval:
+        """Pick the best continuation for a first action against one branch."""
+        best: ActionBranchEval | None = None
+        routes = action.routes
+        if action.move_half:
+            for route in routes:
+                movingHalfFlags = list(route.move_half_flags)
+                if len(movingHalfFlags) > 0:
+                    movingHalfFlags[0] = True
+                movingCandidate = RouteCandidate(
+                    source=route.source,
+                    tiles=route.tiles,
+                    move_half_flags=movingHalfFlags,
+                    depth=route.depth,
+                    contact_tile=route.contact_tile,
+                    deadline=route.deadline,
+                    route_econ=route.route_econ,
+                    delta_army=route.delta_army,
+                    required=route.required,
+                    first_move_half=True,
+                )
+                ev = self._evaluate_candidate_against_branch(
+                    movingCandidate,
+                    branch,
+                    turnsLeftInCycle,
+                    delayOverride=0,
+                    startArmyOverride=route.source.army,
+                    forceHalfFirst=True,
+                    cheapRecap=True,
+                )
+                if best is None or ev.payoff > best.payoff:
+                    best = ev
+            # The stationary reserve half can continue in ANY direction from the
+            # source on turn 2, not just the moving half's first destination.
+            # Like HOLD, only the strongest few continuations can win it.
+            reserve = action.source.army - (action.source.army // 2)
+            for alt in routesBySource.get(action.source.tile_index, [])[:4]:
+                ev = self._evaluate_candidate_against_branch(
+                    alt,
+                    branch,
+                    turnsLeftInCycle,
+                    delayOverride=1,
+                    startArmyOverride=reserve,
+                    forceHalfFirst=False,
+                    cheapRecap=True,
+                )
+                if best is None or ev.payoff > best.payoff:
+                    best = ev
+        else:
+            for route in routes:
+                ev = self._evaluate_candidate_against_branch(
+                    route,
+                    branch,
+                    turnsLeftInCycle,
+                    delayOverride=0,
+                    startArmyOverride=route.source.army,
+                    forceHalfFirst=False,
+                    cheapRecap=True,
+                )
+                if best is None or ev.payoff > best.payoff:
+                    best = ev
+        if best is None:
+            # Split actions without a concrete route still get a conservative zero eval.
+            dummyTiles = [action.source, action.first_dest]
+            dummyCandidate = RouteCandidate(
+                source=action.source,
+                tiles=dummyTiles,
+                move_half_flags=[action.move_half],
+                depth=1,
+                contact_tile=action.first_dest,
+                deadline=1,
+                route_econ=0.0,
+                delta_army=0.0,
+                required=1,
+                first_move_half=action.move_half,
+            )
+            best = self._evaluate_candidate_against_branch(
+                dummyCandidate,
+                branch,
+                turnsLeftInCycle,
+                delayOverride=0,
+                startArmyOverride=action.source.army,
+                forceHalfFirst=action.move_half,
+                cheapRecap=True,
+            )
+        # Route loops ranked candidates on the cheap recap bound; the winning
+        # route alone gets the exact contiguous-capacity bound so every
+        # downstream gate (actionMinimax/actionValue/isGenuineTrailRecapture)
+        # sees honest recapture counts — v7's cheap upper bound fed fake +20v
+        # recaptures into defense decisions (DEFENSE INTERCEPT SAID DELAYED).
+        if best.recap_turns > 0:
+            exactRecap = self._route_recapture_turns(
+                best.collision, best.candidate, branch, turnsLeftInCycle,
+                branch.enemy_player, cheap=False)
+            best.recap_turns = exactRecap
+            best.payoff = (
+                best.route_econ + exactRecap * RECAPTURE_VALUE - best.total_enemy_damage)
+        return best
+
+    def _evaluate_hold_against_branch(
+            self,
+            source: Tile,
+            sourceRoutes: typing.List[RouteCandidate],
+            branch: EnemyBranch,
+            turnsLeftInCycle: int,
+    ) -> ActionBranchEval:
+        """Evaluate HOLD(source): wait one turn, then take the best route for this branch."""
+        best: ActionBranchEval | None = None
+        # sourceRoutes arrives pre-sorted by route heuristic; HOLD is a
+        # heuristic comparison, so only the strongest few routes can win it.
+        for route in sourceRoutes[:3]:
+            ev = self._evaluate_candidate_against_branch(
+                route,
+                branch,
+                turnsLeftInCycle,
+                delayOverride=1,
+                startArmyOverride=source.army,
+                forceHalfFirst=False,
+                cheapRecap=True,
+            )
+            if best is None or ev.payoff > best.payoff:
+                best = ev
+        if best is None:
+            dummyCandidate = RouteCandidate(
+                source=source,
+                tiles=[source],
+                move_half_flags=[],
+                depth=0,
+                contact_tile=source,
+                deadline=0,
+                route_econ=0.0,
+                delta_army=0.0,
+                required=1,
+                first_move_half=False,
+            )
+            best = self._evaluate_candidate_against_branch(
+                dummyCandidate,
+                branch,
+                turnsLeftInCycle,
+                delayOverride=1,
+                startArmyOverride=source.army,
+                forceHalfFirst=False,
+                cheapRecap=True,
+            )
+        # Same cheap-then-exact recap treatment as first actions: the winning
+        # HOLD route alone resolves the contiguous-capacity bound so
+        # holdMinimax/holdEconValue see exact recapture counts.
+        if best.recap_turns > 0:
+            exactRecap = self._route_recapture_turns(
+                best.collision, best.candidate, branch, turnsLeftInCycle,
+                branch.enemy_player, cheap=False)
+            best.recap_turns = exactRecap
+            best.payoff = (
+                best.route_econ + exactRecap * RECAPTURE_VALUE - best.total_enemy_damage)
+        return best
+
+    def _get_intercept_plan_options(
+            self,
+            interception: ArmyInterception,
+            turnsLeftInCycle: int,
+            opponentTracker: OpponentTracker,
+            otherThreatsBlockingTiles: typing.Dict[Tile, ThreatBlockInfo] | None = None,
+            includeNonMiddlestPositiveDepthFallback: bool = False,
+            relaxedSearchDirection: bool = False,
+    ) -> typing.Dict[int, InterceptionOptionInfo]:
+        """Unified stage-3/4/5 engine: backward routes, collision sim, and 1-ply minimax."""
+        branches = self._build_enemy_branches(interception.threat_values, turnsLeftInCycle)
+        if len(branches) == 0:
+            return {}
+        # Collision results are only valid within this plan call: branch objects
+        # are rebuilt every call, so stale entries can never collide across plans.
+        self._collision_memo = {}
+        self._recap_capacity_memo = {}
+        maxDepth = self._branch_search_depth(branches, turnsLeftInCycle)
+
+        # Lightweight choke population for rendering/debug compatibility.
+        chokes: typing.Dict[Tile, InterceptPointTileInfo] = {}
+        for branch in branches:
+            limit = min(len(branch.tiles) - 1, maxDepth)
+            for t in range(1, limit + 1):
+                tile = branch.tiles[t]
+                if tile in chokes:
+                    continue
+                chokes[tile] = InterceptPointTileInfo(tile, t, 0, 1, 0)
+        interception.common_intercept_chokes = chokes
+        interception.middlest_intercept_tiles = set(chokes.keys())
+
+        routes = self._build_backward_routes(
+            interception,
+            branches,
+            maxDepth,
+            turnsLeftInCycle,
+            otherThreatsBlockingTiles,
+        )
+        if len(routes) == 0:
+            return {}
+        actions = self._build_first_actions(routes, branches)
+        if len(actions) == 0:
+            return {}
+
+        # Per-source route lists (heuristic-sorted) let split reserves and HOLD
+        # evaluations consider every direction from a source, not one choke.
+        routesBySource: typing.Dict[int, typing.List[RouteCandidate]] = {}
+        for route in routes:
+            routesBySource.setdefault(route.source.tile_index, []).append(route)
+        maxEnemyArmy = max((b.enemy_army[0] for b in branches if b.enemy_army), default=1)
+
+        def sourceRouteHeuristic(route: RouteCandidate) -> float:
+            sentFromSrc = (route.source.army // 2) if route.first_move_half else (route.source.army - 1)
+            arrivingArmy = sentFromSrc + route.delta_army
+            return (
+                route.route_econ
+                + 0.15 * min(max(0.0, arrivingArmy), float(maxEnemyArmy))
+                + 0.02 * max(0.0, arrivingArmy - maxEnemyArmy)
+                - 0.15 * route.depth
+            )
+
+        for sourceRoutes in routesBySource.values():
+            sourceRoutes.sort(key=lambda r: -sourceRouteHeuristic(r))
+
+        baselineDamage = max(b.total_damage for b in branches)
+        bestThreatIndex = next(
+            (i for i, b in enumerate(branches) if b.threat is interception.best_enemy_threat.threat),
+            None,
+        )
+
+        actionEvals: typing.Dict[typing.Tuple[int, int, bool], typing.Dict[int, ActionBranchEval]] = {}
+        actionBlocked: typing.Dict[typing.Tuple[int, int, bool], float] = {}
+        actionValue: typing.Dict[typing.Tuple[int, int, bool], float] = {}
+        actionMinimax: typing.Dict[typing.Tuple[int, int, bool], float] = {}
+
+        for action in actions:
+            key = (action.source.tile_index, action.first_dest.tile_index, action.move_half)
+            evals: typing.Dict[int, ActionBranchEval] = {}
+            for branchIndex, branch in enumerate(branches):
+                ev = self._evaluate_first_action_against_branch(action, branch, turnsLeftInCycle, routesBySource)
+                evals[branchIndex] = ev
+            actionEvals[key] = evals
+            maxEnemyDamage = max(ev.total_enemy_damage for ev in evals.values())
+            blocked = max(0.0, baselineDamage - maxEnemyDamage)
+            minPayoff = min(ev.payoff for ev in evals.values())
+            baseLen = min(ev.base_len for ev in evals.values()) if evals else 1
+            value = baselineDamage + minPayoff - 0.06 * baseLen
+            actionBlocked[key] = blocked
+            actionValue[key] = value
+            actionMinimax[key] = min(self._minimax_score(ev, 0) for ev in evals.values())
+
+        def isGenuineTrailRecapture(ev: ActionBranchEval) -> bool:
+            """A damaging threat line the route physically reaches and can farm.
+
+            A collided route only qualifies when it actually blocked damage —
+            a slippery tap that reduces nothing is a failed intercept, not a
+            recapture (t144's blk=0.0 tap). An uncollided route must be a deep
+            trail farm: 1-2 tile captures belong to FlowExpansion, not
+            ArmyInterceptor.
+            """
+            if baselineDamage <= 0.0:
+                return False
+            if ev.collision.collided:
+                return ev.blocked_damage > 0.0
+            return (ev.recap_turns >= 2
+                    and ev.candidate.depth >= 3
+                    and ev.collision.friendly_remaining > 1)
+
+        def actionPassesValueGates(
+                evals: typing.Dict[int, ActionBranchEval],
+                value: float,
+                blocked: float,
+        ) -> bool:
+            """Replicates the per-action value gates for a candidate action key."""
+            lethalBlockedGate = max(
+                (evals[i].blocked_damage for i, b in enumerate(branches)
+                 if (b.is_kill_general or b.is_kill_city) and evals[i].collision.collided),
+                default=0.0,
+            )
+            lethalStrippedGate = max(
+                (max(0, b.enemy_army[0] - evals[i].enemy_remaining)
+                 for i, b in enumerate(branches)
+                 if (b.is_kill_general or b.is_kill_city)
+                 and b.enemy_army
+                 and evals[i].collision.collided
+                 and evals[i].collision.friendly_army_at_intercept >= max(10, b.enemy_army[0] // 3)),
+                default=0,
+            )
+            stopsLethalGate = lethalBlockedGate > 0.0 or lethalStrippedGate >= 10
+            if value <= 0.0 and not stopsLethalGate:
+                return False
+            collidedAnyGate = any(ev.collision.collided for ev in evals.values())
+            trailValueGate = any(ev.recap_turns > 0 for ev in evals.values())
+            if not collidedAnyGate and not trailValueGate:
+                return False
+            suicidalTapGate = blocked <= 0.0 and all(
+                ev.friendly_remaining <= 0 and ev.route_econ <= 0.0 for ev in evals.values())
+            if suicidalTapGate and not stopsLethalGate:
+                return False
+            if baselineDamage <= 0.0:
+                return False
+            worstEvGate = min(evals.values(), key=lambda ev: ev.payoff)
+            if blocked <= 0.0 and not isGenuineTrailRecapture(worstEvGate) and not stopsLethalGate:
+                return False
+            return True
+
+        # HOLD comparison per source — skip weak fringe sources that produced
+        # no viable immediate action and aren't among the strongest eight, so
+        # the per-source 4xN HOLD sims stay cheap (t708 budget).
+        holdBySource: typing.Dict[int, typing.Dict[int, ActionBranchEval]] = {}
+        holdValue: typing.Dict[int, float] = {}
+        holdBlocked: typing.Dict[int, float] = {}
+        holdMinimax: typing.Dict[int, float] = {}
+        sources = sorted({a.source for a in actions}, key=lambda t: t.tile_index)
+        viableSourceIds = {
+            action.source.tile_index
+            for action in actions
+            if actionPassesValueGates(
+                actionEvals[(action.source.tile_index, action.first_dest.tile_index, action.move_half)],
+                actionValue[(action.source.tile_index, action.first_dest.tile_index, action.move_half)],
+                actionBlocked[(action.source.tile_index, action.first_dest.tile_index, action.move_half)],
+            )
+        }
+        topArmySourceIds = {
+            t.tile_index
+            for t in sorted(sources, key=lambda t: -t.army)[:8]
+        }
+        for source in sources:
+            if (source.tile_index not in viableSourceIds
+                    and source.tile_index not in topArmySourceIds):
+                continue
+            evals: typing.Dict[int, ActionBranchEval] = {}
+            for branchIndex, branch in enumerate(branches):
+                evals[branchIndex] = self._evaluate_hold_against_branch(
+                    source, routesBySource.get(source.tile_index, []), branch, turnsLeftInCycle)
+            holdBySource[source.tile_index] = evals
+            maxEnemyDamage = max(ev.total_enemy_damage for ev in evals.values())
+            holdBlocked[source.tile_index] = max(0.0, baselineDamage - maxEnemyDamage)
+            minPayoff = min(ev.payoff for ev in evals.values())
+            baseLen = min(ev.base_len for ev in evals.values()) if evals else 1
+            holdValue[source.tile_index] = baselineDamage + minPayoff - 0.06 * baseLen
+            holdMinimax[source.tile_index] = min(self._minimax_score(ev, 1) for ev in evals.values())
+
+        def holdEmissionParts(
+                srcIndex: int,
+                evals: typing.Dict[int, ActionBranchEval],
+                refEvals: typing.Dict[int, ActionBranchEval] | None = None,
+        ) -> typing.Optional[typing.Tuple[ActionBranchEval, typing.List[ActionBranchEval], float]]:
+            """Shared del1-HOLD eligibility: returns (bestHoldEv,
+            holdDefenseEvals, holdEconValue) only when a HOLD option from this
+            source would actually be emitted. Suppression must never kill an
+            immediate move for a HOLD that cannot itself be emitted.
+            refEvals is the best immediate action's per-branch evals for the
+            lethal no-worse-than comparison; strict kill-all applies without it."""
+            if not evals:
+                return None
+            # A delayed start is only certifiable when it actually blocks
+            # damage: blk==0 HOLDs told BotDefense to skip real defenses and
+            # got generals/cities killed (t370, t121).
+            if holdBlocked[srcIndex] <= 0.0 or holdValue[srcIndex] <= 0.0:
+                return None
+            bestHoldEv = min(evals.values(), key=lambda ev: ev.payoff)
+            if not bestHoldEv.collision.collided:
+                return None
+            # Defense report covers the best-threat branch plus every lethal
+            # branch; fall back to all evals when neither exists.
+            holdDefenseEvals = [
+                evals[i] for i, b in enumerate(branches)
+                if b.threat is interception.best_enemy_threat.threat
+                or b.is_kill_general or b.is_kill_city
+            ]
+            if len(holdDefenseEvals) == 0:
+                holdDefenseEvals = list(evals.values())
+            if not self._hold_lethal_certified(
+                    evals, branches, holdDefenseEvals, refEvals,
+                    bestHoldEv.candidate.depth):
+                # Never certify a delay that leaves a lethal threat alive.
+                return None
+            if not self._hold_intercepts_before_kill_deadline(evals, branches):
+                # A delayed start that lands after the general-kill deadline is
+                # fatal even when the intercept itself eventually wins.
+                return None
+            if not routesBySource.get(srcIndex):
+                return None
+            holdEconValue = (
+                holdBlocked[srcIndex]
+                + bestHoldEv.route_econ
+                + bestHoldEv.recap_turns * RECAPTURE_VALUE
+            )
+            if holdEconValue <= 0.0:
+                return None
+            return bestHoldEv, holdDefenseEvals, holdEconValue
+
+        # Emit options, suppressing premature commits that HOLD beats outright.
+        optionsByDist: typing.Dict[int, InterceptionOptionInfo] = {}
+        bestImmediateValue: typing.Dict[int, float] = {}
+        bestImmediateMinimax: typing.Dict[int, float] = {}
+        bestActionValueBySource: typing.Dict[int, float] = {}
+        bestActionEvalsBySource: typing.Dict[int, typing.Dict[int, ActionBranchEval]] = {}
+        for action in actions:
+            key = (action.source.tile_index, action.first_dest.tile_index, action.move_half)
+            if action.move_half:
+                # A half-split is pointless when the full-move twin scores the
+                # same and survives the same value gates (t194 -z> splits).
+                fullKey = (action.source.tile_index, action.first_dest.tile_index, False)
+                if (fullKey in actionMinimax
+                        and actionMinimax[fullKey] >= actionMinimax[key] - 0.05
+                        and actionPassesValueGates(
+                            actionEvals[fullKey], actionValue[fullKey], actionBlocked[fullKey])):
+                    continue
+            evals = actionEvals[key]
+            # Moving the general is illegal when it still loses a kill-general
+            # branch: vacating home while the enemy captures the general is
+            # never a valid intercept, even when stopsLethal would fire
+            # (t393 16,8->15,8, t194 16,17->16,16).
+            if action.source.isGeneral and self._action_leaves_general_dead(evals, branches):
+                continue
+            value = actionValue[key]
+            blocked = actionBlocked[key]
+            # Lethal general/city trades are certified even when aggregate
+            # value looks poor: credit both prevented tile damage and army
+            # stripped off the invading stack before the cheap gates run.
+            lethalBlocked = max(
+                (evals[i].blocked_damage for i, b in enumerate(branches)
+                 if (b.is_kill_general or b.is_kill_city) and evals[i].collision.collided),
+                default=0.0,
+            )
+            lethalStripped = max(
+                (max(0, b.enemy_army[0] - evals[i].enemy_remaining)
+                 for i, b in enumerate(branches)
+                 if (b.is_kill_general or b.is_kill_city)
+                 and b.enemy_army
+                 and evals[i].collision.collided
+                 and evals[i].collision.friendly_army_at_intercept >= max(10, b.enemy_army[0] // 3)),
+                default=0,
+            )
+            stopsLethal = lethalBlocked > 0.0 or lethalStripped >= 10
+            if stopsLethal:
+                effectiveBlocked = max(blocked, lethalBlocked, 0.1 * lethalStripped)
+                effectiveValue = max(value, effectiveBlocked)
+            else:
+                effectiveBlocked = blocked
+                effectiveValue = value
+            if value <= 0.0 and not stopsLethal:
+                continue
+            collidedAny = any(ev.collision.collided for ev in evals.values())
+            trailValue = any(ev.recap_turns > 0 for ev in evals.values())
+            if not collidedAny and not trailValue:
+                continue
+            suicidalTap = blocked <= 0.0 and all(ev.friendly_remaining <= 0 and ev.route_econ <= 0.0 for ev in evals.values())
+            if suicidalTap and not stopsLethal:
+                continue
+            if baselineDamage <= 0.0:
+                continue
+            # Choose the candidate that produced the minimum payoff branch eval for honest fields.
+            worstEv = min(evals.values(), key=lambda ev: ev.payoff)
+            if blocked <= 0.0 and not isGenuineTrailRecapture(worstEv) and not stopsLethal:
+                continue
+            # Remember the best-valued immediate evals per source — the lethal
+            # no-worse-than reference for HOLD eligibility, recorded before
+            # suppression so a fully-suppressed source still has one.
+            srcIndex = action.source.tile_index
+            if effectiveValue > bestActionValueBySource.get(srcIndex, -1000000.0):
+                bestActionValueBySource[srcIndex] = effectiveValue
+                bestActionEvalsBySource[srcIndex] = evals
+            # HOLD comparison per source: a safe delayed start suppresses the
+            # commit — but only when the HOLD would actually be emitted, or the
+            # suppression would leave the source with no option at all.
+            holdEvals = holdBySource.get(srcIndex)
+            holdParts = (
+                holdEmissionParts(srcIndex, holdEvals, refEvals=evals)
+                if holdEvals is not None else None
+            )
+            if holdParts is not None:
+                holdBlockedValue = holdBlocked[action.source.tile_index]
+                holdMinimaxValue = holdMinimax[action.source.tile_index]
+                safeAgainstLethal = self._hold_is_lethal_safe(holdEvals, evals, branches)
+                # A HOLD that blocks strictly less damage than the immediate
+                # must never suppress it — delay is only worth it when the
+                # delayed intercept stops at least as much.
+                if (holdBlockedValue >= blocked - 0.1 and safeAgainstLethal and (
+                        holdMinimaxValue > actionMinimax[key] + 0.05
+                        or (holdBlockedValue > blocked + 0.5 and blocked <= 0.1))):
+                    continue
+            if effectiveValue > bestImmediateValue.get(srcIndex, -1000000.0):
+                bestImmediateValue[srcIndex] = effectiveValue
+                bestImmediateMinimax[srcIndex] = actionMinimax[key]
+            bestThreatEv = evals.get(bestThreatIndex) if bestThreatIndex is not None else None
+            collidedEvals = [ev for ev in evals.values() if ev.collision.collided]
+            # Defense report covers the best-threat branch plus every lethal
+            # branch; fall back to all evals when neither exists.
+            defenseEvals = [
+                evals[i] for i, b in enumerate(branches)
+                if b.threat is interception.best_enemy_threat.threat
+                or b.is_kill_general or b.is_kill_city
+            ]
+            if len(defenseEvals) == 0:
+                defenseEvals = list(evals.values())
+            defenseCollided = [ev for ev in defenseEvals if ev.collision.collided]
+            # The emitted path follows the best-threat collision when it
+            # engaged, else the best defense-branch collision.
+            if bestThreatEv is not None and bestThreatEv.collision.collided:
+                repEv = bestThreatEv
+            elif len(defenseCollided) > 0:
+                repEv = min(defenseCollided, key=lambda ev: ev.payoff)
+            else:
+                repEv = worstEv
+            candidate = repEv.candidate
+            # Honest certification: worst case is only as good as the WORST
+            # defense branch; any uncollided defense branch leaves it open.
+            if len(defenseEvals) > 0 and len(defenseCollided) == len(defenseEvals):
+                worstCase = max(ev.collision.hit_turn for ev in defenseCollided)
+            else:
+                worstCase = 1000
+            bestCase = min(
+                (ev.collision.hit_turn for ev in defenseCollided),
+                default=min((ev.collision.hit_turn for ev in collidedEvals), default=1000),
+            )
+            if not collidedAny and isGenuineTrailRecapture(worstEv):
+                # Trail-recapture line: no certified head-catch, but the route
+                # length is still meaningful for option.length consumers.
+                bestCase = candidate.depth
+                worstCase = 1000
+            if bestThreatEv is not None and bestThreatEv.collision.collided:
+                reachEv = bestThreatEv
+            elif len(defenseCollided) > 0:
+                reachEv = min(defenseCollided, key=lambda ev: ev.collision.friendly_army_at_intercept)
+            elif worstEv.collision.collided:
+                reachEv = worstEv
+            else:
+                reachEv = None
+            friendlyReaching = reachEv.collision.friendly_army_at_intercept if reachEv is not None else 0
+            if reachEv is not None and interception.best_enemy_threat is not None:
+                tailTile = interception.best_enemy_threat.threat.path.tail.tile
+                if tailTile in candidate.tiles[1:] and self.map.is_tile_friendly(tailTile):
+                    # threatValue already deducted the tail garrison; don't
+                    # charge it twice against the reaching army.
+                    friendlyReaching = max(0, friendlyReaching - tailTile.army)
+            # Honest enemy-remaining: report the worst defense-branch survivor,
+            # never a missed econ branch's zero; when the enemy dies everywhere,
+            # report the surviving friendly recapture army as a negative.
+            maxDefEnemyRem = max(
+                (ev.enemy_remaining for ev in defenseEvals),
+                default=worstEv.enemy_remaining,
+            )
+            if maxDefEnemyRem > 0:
+                interceptingArmyRemaining = maxDefEnemyRem
+            else:
+                interceptingArmyRemaining = -min(
+                    (ev.friendly_remaining for ev in defenseEvals),
+                    default=worstEv.friendly_remaining,
+                )
+            path = self._build_path_from_tiles(candidate.tiles, candidate.move_half_flags, 0)
+            # Price the option by the later of route depth and the honest
+            # best-case intercept turn — never a bct=6 path as "1t" (t708-era
+            # 1-step stubs were outvaluing real multi-step intercepts).
+            contactTurn = max(
+                candidate.depth,
+                bestCase if bestCase < 1000 else worstEv.contact_turn,
+            )
+            # A zero-blocked non-lethal line only earns its keep through deep
+            # trail recapture: never emit rc 0/1 taps that block nothing
+            # (t144's 11,5->12,5 slippery 0.0-damage tap).
+            rcStart = 2 if (effectiveBlocked <= 0.0 and not stopsLethal) else 0
+            for rc in range(rcStart, worstEv.recap_turns + 1):
+                turns = max(1, contactTurn + rc)
+                econValue = effectiveBlocked + worstEv.route_econ + rc * RECAPTURE_VALUE
+                if econValue <= 0.0:
+                    continue
+                opt = InterceptionOptionInfo(
+                    path=path,
+                    econValue=econValue,
+                    turns=turns,
+                    damageBlocked=effectiveBlocked,
+                    interceptingArmyRemaining=interceptingArmyRemaining,
+                    bestCaseInterceptMoves=bestCase,
+                    worstCaseInterceptMoves=worstCase,
+                    recaptureTurns=rc,
+                    requiredDelay=0,
+                    friendlyArmyReachingIntercept=friendlyReaching,
+                )
+                opt.intercept = interception
+                existing = optionsByDist.get(turns)
+                if existing is None or self._should_replace_best_intercept_option(interception, existing, opt):
+                    optionsByDist[turns] = opt
+
+        # Emit explicit HOLD options only where the delay beat every immediate
+        # action from the same source (or no immediate action survived).
+        for source in sources:
+            srcIndex = source.tile_index
+            evals = holdBySource.get(srcIndex, {})
+            holdParts = holdEmissionParts(
+                srcIndex, evals, refEvals=bestActionEvalsBySource.get(srcIndex))
+            if holdParts is None:
+                continue
+            bestHoldEv, holdDefenseEvals, holdEconValue = holdParts
+            bestImmediate = bestImmediateValue.get(srcIndex)
+            if bestImmediate is not None and holdValue[srcIndex] <= bestImmediate + 0.05:
+                continue
+            # A HOLD must also beat the best immediate's worst-branch minimax —
+            # value alone let a del1 that leaves a lethal branch worse emit
+            # anyway and veto real defenses (t370's 10-step ear=37 HOLD).
+            if (bestImmediate is not None
+                    and holdMinimax[srcIndex] <= bestImmediateMinimax.get(srcIndex, -1000000.0) + 0.05):
+                continue
+            candidate = bestHoldEv.candidate
+            holdDefenseCollided = [ev for ev in holdDefenseEvals if ev.collision.collided]
+            if len(holdDefenseEvals) > 0 and len(holdDefenseCollided) == len(holdDefenseEvals):
+                holdWorstCase = max(ev.collision.hit_turn for ev in holdDefenseCollided)
+            else:
+                holdWorstCase = 1000
+            holdCollidedEvals = [ev for ev in evals.values() if ev.collision.collided]
+            holdBestCase = min(
+                (ev.collision.hit_turn for ev in holdDefenseCollided),
+                default=min((ev.collision.hit_turn for ev in holdCollidedEvals), default=1000),
+            )
+            holdReachEv = None
+            if bestThreatIndex is not None:
+                threatEv = evals.get(bestThreatIndex)
+                if threatEv is not None and threatEv.collision.collided:
+                    holdReachEv = threatEv
+            if holdReachEv is None and len(holdDefenseCollided) > 0:
+                holdReachEv = min(holdDefenseCollided, key=lambda ev: ev.collision.friendly_army_at_intercept)
+            if holdReachEv is None and bestHoldEv.collision.collided:
+                holdReachEv = bestHoldEv
+            holdFriendlyReaching = holdReachEv.collision.friendly_army_at_intercept if holdReachEv is not None else 0
+            if holdReachEv is not None and interception.best_enemy_threat is not None:
+                tailTile = interception.best_enemy_threat.threat.path.tail.tile
+                if tailTile in candidate.tiles[1:] and self.map.is_tile_friendly(tailTile):
+                    # threatValue already deducted the tail garrison.
+                    holdFriendlyReaching = max(0, holdFriendlyReaching - tailTile.army)
+            maxHoldDefEnemyRem = max(
+                (ev.enemy_remaining for ev in holdDefenseEvals),
+                default=bestHoldEv.enemy_remaining,
+            )
+            if maxHoldDefEnemyRem > 0:
+                holdInterceptingRemaining = maxHoldDefEnemyRem
+            else:
+                holdInterceptingRemaining = -min(
+                    (ev.friendly_remaining for ev in holdDefenseEvals),
+                    default=bestHoldEv.friendly_remaining,
+                )
+            path = self._build_path_from_tiles(candidate.tiles, candidate.move_half_flags, 1)
+            # Price each recapture rung honestly: rc recaptures cost rc extra
+            # turns AND add rc * RECAPTURE_VALUE — emitting the max-rc econ at
+            # the base contact turn fake-priced del1 HOLDs at ~7.7 v/t and
+            # crushed every real immediate option (t138 large_tile).
+            holdContactTurn = max(
+                candidate.depth + 1,
+                holdBestCase if holdBestCase < 1000 else bestHoldEv.contact_turn,
+            )
+            for rc in range(0, bestHoldEv.recap_turns + 1):
+                turns = max(1, holdContactTurn + rc)
+                econValue = holdBlocked[srcIndex] + bestHoldEv.route_econ + rc * RECAPTURE_VALUE
+                if econValue <= 0.0:
+                    continue
+                opt = InterceptionOptionInfo(
+                    path=path,
+                    econValue=econValue,
+                    turns=turns,
+                    damageBlocked=holdBlocked[srcIndex],
+                    interceptingArmyRemaining=holdInterceptingRemaining,
+                    bestCaseInterceptMoves=holdBestCase,
+                    worstCaseInterceptMoves=holdWorstCase,
+                    recaptureTurns=rc,
+                    requiredDelay=1,
+                    friendlyArmyReachingIntercept=holdFriendlyReaching,
+                )
+                opt.intercept = interception
+                existing = optionsByDist.get(turns)
+                if existing is None or self._should_replace_best_intercept_option(interception, existing, opt):
+                    optionsByDist[turns] = opt
+
+        return optionsByDist
+
+    def _should_replace_best_intercept_option(
+            self,
+            interception: ArmyInterception,
+            existing: InterceptionOptionInfo,
+            candidate: InterceptionOptionInfo,
+    ) -> bool:
+        """Prefer higher value, then earlier worst-case intercept, then full moves."""
+        if candidate.econValue < existing.econValue - 0.000001:
+            return False
+        if candidate.econValue > existing.econValue + 0.000001:
+            return True
+        if candidate.worst_case_intercept_moves < existing.worst_case_intercept_moves:
+            return True
+        if candidate.worst_case_intercept_moves > existing.worst_case_intercept_moves:
+            return False
+        # Prefer the full move over a pointless half-split on ties.
+        candidateHalf = candidate.path.start.move_half
+        existingHalf = existing.path.start.move_half
+        if candidateHalf != existingHalf:
+            return not candidateHalf
+        if candidate.intercepting_army_remaining != existing.intercepting_army_remaining:
+            return candidate.intercepting_army_remaining < existing.intercepting_army_remaining
+        targetMap = self.map.distance_mapper.get_tile_dist_matrix(interception.target_tile)
+        candidateDist = targetMap.raw[candidate.path.tail.tile.tile_index]
+        existingDist = targetMap.raw[existing.path.tail.tile.tile_index]
+        return candidateDist < existingDist
+
+    def filter_interception_best_points(
+            self,
+            interception: ArmyInterception,
+            maxDepth: int,
+            positionsByTurn: typing.List[typing.Tuple[float, float] | None] | None = None,
+    ) -> None:
+        """Compatibility no-op: the unified engine does not use choke filtering."""
+        return None
+
+    def _build_average_enemy_position_by_turn(
+        self,
+        interception: ArmyInterception,
+        maxDepth: int,
+    ) -> list[tuple[float, float] | None]:
+        """Compatibility helper retained for callers/tests."""
+        return [None] * max(1, maxDepth)
 
     def get_intercept_blocking_tiles_for_split_hinting(
             self,
@@ -2495,16 +3306,8 @@ class ArmyInterceptor(object):
             threatsByTile: typing.Dict[Tile, typing.List[ThreatObj]],
             negativeTiles: typing.Set[Tile] | None = None,
     ) -> typing.Dict[Tile, ThreatBlockInfo]:
-        """
-        Returns a map from tile to the amount of army that should be left on them in order to block multiple threats.
-
-        @param tile:
-        @param threatsByTile:
-        @param negativeTiles: tiles to just straight up block their value on, in addition to actual threats.
-        @return:
-        """
+        """Returns a map from tile to the amount of army that should be left on them."""
         blockingTiles = {}
-
         if negativeTiles:
             for chokeTile in negativeTiles:
                 blockInfo = blockingTiles.get(chokeTile, None)
@@ -2513,28 +3316,20 @@ class ArmyInterceptor(object):
                     blockingTiles[chokeTile] = blockInfo
                     for mv in chokeTile.movable:
                         blockInfo.add_blocked_destination(mv)
-
         for otherTile, otherThreats in threatsByTile.items():
-            # blockOnMultiple = False
-            # if otherTile == tile:
-            #     blockOnMultiple = True
-            #     # continue
-
-            # for chokeTile in plan.common_intercept_choke_widths.keys():
-            #     if not self._map.is_tile_friendly(chokeTile):
-            #         continue
-            #     if chokeTile.army < tile.army // 3:
-            #         continue
-            #
-            #     blockingTiles.add(chokeTile)
             for threat in otherThreats:
                 realThreatVal = threat.path.calculate_value(threat.threatPlayer, self.map.team_ids_by_player_index, doNotSaveToPath=True)
-                self.ensure_threat_army_analysis(threat)
-                if threat.armyAnalysis.shortestPathWay is None or not threat.armyAnalysis.shortestPathWay.tiles:
-                    logbook.error(f'Yo, wtf? Shortest pathway for threat {threat} had no tiles...?')
-                    continue
                 gen = self.map.generals[self.map.player_index]
                 towardsUs = self.map.get_distance_between(gen, threat.path.start.tile) - self.map.get_distance_between(gen, threat.path.tail.tile) > 0
+                tailTile = threat.path.tail.tile
+                # Pure econ threats moving away from our general never reach the
+                # blocking logic below — don't pay for a legacy ArmyAnalyzer build
+                # (or rebuild one BotDefense deliberately skipped) for them.
+                if towardsUs or tailTile.isGeneral or tailTile.isCity:
+                    self.ensure_threat_army_analysis(threat)
+                    if threat.armyAnalysis.shortestPathWay is None or not threat.armyAnalysis.shortestPathWay.tiles:
+                        logbook.error(f'Yo, wtf? Shortest pathway for threat {threat} had no tiles...?')
+                        continue
                 if not towardsUs:
                     continue
 
@@ -2544,12 +3339,7 @@ class ArmyInterceptor(object):
                         continue
                     if chokeTile.army < otherTile.army // 3:
                         continue
-                    # if chokeTile == threat.path.tail.tile:
-                    #     # Was commented out. Commented back in to try to work on test_should_defend_cities_and_not_lie_saying_dead_city_when_clearly_not_fucking_dead_bro where the general is being held hostage for no reason and preventing defending a city
-                    #     logbook.info(f'get_intercept_blocking_tiles_for_split_hinting skipping threat end tile {chokeTile} for threat {threat}')
-                    #     continue
 
-                    # blockAmount = threat.threatValue
                     blockAmount = realThreatVal + chokeTile.army
                     if blockAmount < 0:
                         break
@@ -2559,14 +3349,8 @@ class ArmyInterceptor(object):
                         blockingTiles[chokeTile] = blockInfo
                     blockInfo.add_threat(threat)
 
-                    # if the army is going through this tile AND still killing us, we cant waste time moving this tile at all,
-                    # we need to defense gather (and this can't be used for defense gather since threat already goes through it and still kills).
-                    #  Note that if blockAmount is > 0, then we can't move this tile out of the way but we CAN intercept with it
-                    # The threat.turns // 2 lets us start intercepts when we dont quite have enough army. Should be 0 but that results in overly safe play
                     canDie = realThreatVal > threat.turns // 2 and threat.threatType == ThreatType.Kill
-
                     for moveable in chokeTile.movable:
-                        # if moveable not in threat.armyAnalysis.shortestPathWay.tiles:
                         wouldMoveAwayFromThreat = bMapRaw[moveable.tile_index] > bMapRaw[chokeTile.tile_index]
                         if wouldMoveAwayFromThreat and (
                             canDie
@@ -2579,38 +3363,18 @@ class ArmyInterceptor(object):
 
                     if blockInfo.amount_needed_to_block < blockAmount:
                         blockInfo.amount_needed_to_block = blockAmount
-                        # blockingTiles[chokeTile] = blockInfo
 
-                # Tests/test_Defense.py::DefenseTests.test_should_not_split_intercept_army_and_should_retake_cities
-                # (turn 423, enemy splits at 7,8): threat.path.tileList is just ONE
-                # representative shortest route; shortestPathWay.tiles is the union of
-                # every shortest route to the target. A friendly stack sitting on a
-                # different shortest route (5,7 vs the modeled 7,8->4,4 east-corridor
-                # path) covers the branch even though it is not on the modeled path -
-                # but only if it is still a viable intercept position
-                # (interceptDistances <= 3: it can catch the column if it commits;
-                # farther tiles just get left behind). These coverage tiles reserve
-                # the threat's residual kill capacity (realThreatVal) rather than
-                # realThreatVal + tile.army: the enemy's modeled march does not fight
-                # through this tile, so the garrison only needs to match the kill
-                # power it must intercept, not absorb the column standing still.
-                # Kill threats only - an econ poke should not pin a reserve.
                 if threat.threatType == ThreatType.Kill:
                     for coverTile in threat.armyAnalysis.shortestPathWay.tiles:
                         if not self.map.is_tile_friendly(coverTile):
                             continue
                         if coverTile in threat.path.tileSet:
-                            continue  # on-path tiles already handled with the hold-the-tile amount
+                            continue
                         if coverTile.army < otherTile.army // 3:
                             continue
                         coverIntDist = threat.armyAnalysis.interceptDistances.raw[coverTile.tile_index]
                         if coverIntDist is None or coverIntDist > 3:
                             continue
-                        # the branch must actually be able to net-kill through its
-                        # path: realThreatVal <= ~4 is a remnant/weak source whose
-                        # reserve is not worth splitting a real stack over (the old
-                        # funnel produced need-1 blocks that halved stacks for no
-                        # reason). The turn-423 branches carry 27+.
                         coverAmount = max(0, realThreatVal)
                         if coverAmount < MIN_BLOCK_RESERVE_ARMY:
                             continue
@@ -2634,92 +3398,3 @@ class ArmyInterceptor(object):
                                 coverBlock.add_blocked_destination(moveable)
 
         return blockingTiles
-
-    def _should_delay_or_split(
-            self,
-            interceptEndTile: Tile,
-            interceptionPath: Path,
-            threats: typing.List[ThreatValueInfo],
-            turnsLeftInCycle: int
-    ) -> typing.Tuple[bool, bool]:
-        """
-        Returns shouldDelay, shouldSplit
-
-        TODO incomplete, add more logic here to decide when splitting is ideal
-
-        @param interceptEndTile:
-        @param interceptionPath:
-        @param threats:
-        @param turnsLeftInCycle:
-        @return:
-        """
-        shouldSplit = False
-        shouldDelay = False
-        firstThreat = threats[0].threat
-        isTwoAway = firstThreat.armyAnalysis.bMap.raw[interceptionPath.start.tile.tile_index] == 2
-
-        if not isTwoAway and interceptionPath.start.tile.isGeneral:
-            lowGeneralArmyCutoff = max(1, firstThreat.threatValue // 10)
-            tilesAtDist = firstThreat.armyAnalysis.tileDistancesLookup.get(1, None)
-            if tilesAtDist is not None and len(tilesAtDist) == 1 and interceptionPath.start.tile.army <= lowGeneralArmyCutoff:
-                shouldDelay = True
-            return shouldDelay, shouldSplit
-
-        if not isTwoAway:
-            return shouldDelay, shouldSplit
-
-        allowSplit = True
-
-        threatNexts = set()
-        usNexts = set()
-        for threatInfo in threats:
-            tilesAtDist = threatInfo.threat.armyAnalysis.tileDistancesLookup.get(1, None)
-
-            threatBase = threatInfo.threat.path.start.tile.army
-
-            if tilesAtDist:
-                for threatNext in tilesAtDist:
-                    # Tests/test_ArmyInterception.py::test_should_delay_a_move_to_guarantee_intercept
-                    # (live 1DYwJ6vgp t337): an enemy next-move onto one of their own
-                    # army-1 tiles is them walking back down their own 1-trail - a
-                    # waste move. If they are going to waste a move we can also
-                    # waste a move waiting, so it must not count toward the
-                    # 'every enemy next move' coverage check (nor toward the
-                    # split-safety army check). At t337 the enemy's own 14,9
-                    # trail tile broke threatNexts.issubset(usNexts) for the
-                    # covering 15,11 stack and the delay never fired.
-                    if (threatNext.army == 1
-                            and self.map.is_tile_on_team_with(threatNext, threatInfo.threat.threatPlayer)):
-                        continue
-                    if self.map.is_tile_on_team_with(threatNext, threatInfo.threat.threatPlayer):
-                        threatArmy = threatBase + threatNext.army - 1
-                    else:
-                        threatArmy = threatBase - threatNext.army - 1
-
-                    halfLower = interceptionPath.start.tile.army // 2
-                    # if halfLower - 2 < threatArmy:  # TODO dunno why this was -2, but making this over-split to find counter-examples where we dont want it to, I guess.
-                    if halfLower < threatArmy - 1:
-                        allowSplit = False
-
-                    threatNexts.add(threatNext)
-                    if threatNext in interceptionPath.start.tile.movable:
-                        usNexts.add(threatNext)
-
-        if len(threatNexts) > 1 and len(usNexts) > 1 and threatNexts.issubset(usNexts):
-            # Tests/test_ArmyInterception.py::test_should_delay_a_move_to_guarantee_intercept
-            # (live 1DYwJ6vgp t337): delay when the full stack beats every
-            # branch comfortably; otherwise fall back to the split hedge so
-            # both halves can engage. Full-stack delay keeps every option open
-            # for the reveal; pre-committing a half onto a guessed tile only
-            # pays off when waiting is too weak to win the slam.
-            if interceptionPath.start.tile.army < firstThreat.path.start.tile.army:
-                shouldSplit = allowSplit
-                shouldDelay = not shouldSplit
-            else:
-                shouldDelay = True
-
-        # cant do both, and delay wins. After we delay, we can decide whether to split again next turn.
-        if shouldDelay:
-            shouldSplit = False
-
-        return shouldDelay, shouldSplit

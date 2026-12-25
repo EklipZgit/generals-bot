@@ -606,9 +606,6 @@ class FlowExpansionTests(TestBase):
             any(line.startswith('FE flow repair:') for line in turn309_info_lines),
             f'expected an FE flow repair viewInfo line on turn 309, got: {turn309_info_lines}')
 
-# FlowExpansion baseline history
-# 0f 3p 0ig 26-12-08 post flow expand route optimization
-# 2f 6p 0ig 26-12-21 after capacity-bounding round-end capture valuations
 
     def test_should_always_make_sure_we_launch_a_big_attack_even_for_early_moved_up_round_plans(self):
         """Pull the west city stack into the launch instead of stranding it mid-gather."""
@@ -634,16 +631,21 @@ class FlowExpansionTests(TestBase):
         sentFromCity = 0
         cityMoveTurns: list[int] = []
         reachedChoke: int | None = None
+        early_enemy_pokes: list[str] = []
+        max_army_committed = 0
 
-        def observe_city_stack() -> None:
-            """Follow the city's full-stack moves; the exact friendly route may vary."""
-            nonlocal stack, sentFromCity, reachedChoke
+        def observe_launch() -> None:
+            """Track the city branch and check the attacks the bot actually submits."""
+            nonlocal stack, sentFromCity, reachedChoke, max_army_committed
             turn = simHost.sim.turn
             move = simHost.sim.moves[general.player]
-            if turn >= 800 or reachedChoke is not None or move is None or move.source.coords != stack.coords:
+            if turn >= 800 or move is None:
                 return
             dest = map.At(*move.dest.coords)
-            if move.move_half or dest.player != general.player:
+            max_army_committed = max(max_army_committed, move.army_moved)
+            if turn < 778 and dest.player == enemyGeneral.player and move.army_moved < 40:
+                early_enemy_pokes.append(f't{turn} {move} ({move.army_moved}a)')
+            if reachedChoke is not None or move.source.coords != stack.coords or move.move_half or dest.player != general.player:
                 return
             if not cityMoveTurns:
                 sentFromCity = move.army_moved
@@ -652,7 +654,7 @@ class FlowExpansionTests(TestBase):
             if abs(stack.x - 9) + abs(stack.y - 13) <= 1 and turn + 1 < 800:
                 reachedChoke = turn + 1
 
-        simHost.run_between_turns(observe_city_stack)
+        simHost.run_between_turns(observe_launch)
         self.begin_capturing_logging()
         simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=48)
         self.assertNoFriendliesKilled(map, general)
@@ -665,6 +667,8 @@ class FlowExpansionTests(TestBase):
                          f'The city stack stalled before its first merge: {cityMoveTurns}')
         self.assertIsNotNone(reachedChoke, f'The city stack stopped short of the choke: {cityMoveTurns}')
         self.assertLessEqual(reachedChoke, 780, f'The city stack reached the choke too late: {cityMoveTurns}')
+        self.assertEqual([], early_enemy_pokes, 'Small attacks before the enemy round launch')
+        self.assertGreaterEqual(max_army_committed, 100, 'The bot must use a consolidated stack')
         self.assertTileDifferentialGreaterThan(20, simHost, 'this isnt fucking rocket science, bot is playing like dogshit after intercepting if it even intercepts')
 
     def test_should_gather_before_choke_launch_at_round_start(self):
@@ -739,3 +743,9 @@ class FlowExpansionTests(TestBase):
         with self.subTest('post-gather expansion uses large armies'):
             self.assertIsNotNone(expansionTurn, 'No expansion plan after the gather split ended')
             self.assertFalse(unusedLargeArmies, f'Expansion at t{expansionTurn} omitted large armies: {unusedLargeArmies}')
+
+# FlowExpansion baseline history
+# 0f 3p 0ig 26-12-08 post flow expand route optimization
+# 2f 6p 0ig 26-12-21 after capacity-bounding round-end capture valuations
+# 7f 6p 1ig 26-12-24 pre-change baseline before core play area hard sink
+# 7f 6p 0ig 26-12-25 after core sink perf + fog intercept value competition + flank corridor fixes (identical nodes to core-sink after-baseline)

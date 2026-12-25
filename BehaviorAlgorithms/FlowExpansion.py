@@ -12,6 +12,7 @@ import ExpandUtils
 import Gather
 from Gather.CpSatParameterConfigs import ALL_CONFIGS
 from Gather.GatherCaptureGroupKnapsacker import (
+    EnemyCoreSinkConfig,
     GenericTilePlanOption,
     GroupedKnapsackInput,
     GroupedKnapsackPreGroupInput,
@@ -21,6 +22,7 @@ from Gather.GatherCaptureGroupKnapsacker import (
     format_pre_group_input_for_test,
     solve_grouped_knapsack_pre_group_input,
     solve_grouped_knapsack_input,
+    snap_to_core_meeting_turn,
     solve_tile_plan_options,
 )
 from Behavior.ArmyInterceptionModels import MIN_BLOCK_RESERVE_ARMY, InterceptionOptionInfo, ThreatBlockInfo
@@ -319,6 +321,9 @@ class EnrichedFlowTurnsEntry:
     gather_index: int
     turns: int
     combined_value_density: float
+    attacks_enemy_core: bool = False
+    core_surplus_army: int = 0
+    core_meeting_turn: int = 0
 
 
 @dataclass(slots=True)
@@ -463,6 +468,13 @@ class ArmyFlowExpanderV2:
         # scraping logs (live xUwXxTT5O fed ~780 options into CP-SAT per turn).
         self.last_knapsack_options_before_prune: int = 0
         self.last_knapsack_options_after_prune: int = 0
+        self.enemy_core_play_area: frozenset[Tile] | None = None
+        """Enemy-half core play area tiles for the collective hard sink; synced per get_expansion_options call."""
+        self.enemy_core_sink: EnemyCoreSinkConfig | None = None
+        # Per-island first-core-tile offset cache for _get_capture_entry_first_core_step;
+       # cleared whenever the core play area is synced in get_expansion_options.
+        self._island_first_core_offset: dict[int, int] = {}
+        """Collective hard army sink config; synced per get_expansion_options call."""
 
     @property
     def flow_graph_data(self):
@@ -573,6 +585,8 @@ class ArmyFlowExpanderV2:
             constrainedFlowPaths: list[Path] | None = None,
             enemyAttackPathTiles: set[Tile] | None = None,
             offensive_micro_sources: frozenset[Tile] = frozenset(),
+            enemy_core_play_area: frozenset[Tile] | None = None,
+            enemy_core_sink: EnemyCoreSinkConfig | None = None,
     ) -> FlowExpansionPlanOptionCollection:
         """
         Main entry point - returns expansion options compatible with existing interface.
@@ -582,6 +596,9 @@ class ArmyFlowExpanderV2:
         # Sync caller-supplied player context and timer into our state
         if perfTimer is not None:
             self.perf_timer = perfTimer
+        self.enemy_core_play_area = enemy_core_play_area
+        self.enemy_core_sink = enemy_core_sink
+        self._island_first_core_offset = {}
         self.target_team = self.map.team_ids_by_player_index[targetPlayer]
         if self.enemyGeneral is None:
             self.enemyGeneral = self.map.generals[targetPlayer]
@@ -2997,6 +3014,196 @@ class ArmyFlowExpanderV2:
         delayed_city_growth_penalty = active_city_count * (gather_entry.turns // 2)
         return gather_entry.gathered_army - delayed_city_growth_penalty
 
+    def _get_capture_entry_first_core_step(self, capture_entry: FlowTurnsEntry) -> int | None:
+        """First 1-based capture turn whose tile enters the enemy-side core play area."""
+        if not self.enemy_core_play_area:
+            return None
+        core_area = self.enemy_core_play_area
+        offset_cache = self._island_first_core_offset
+        base = 0
+        for node in capture_entry.included_target_flow_nodes:
+            island = node.island
+            offset = offset_cache.get(island.unique_id, -1)
+            if offset < 0:
+                offset = 0
+                for tile_offset, tile in enumerate(island.tiles_by_army, start=1):
+                    if tile in core_area:
+                        offset = tile_offset
+                        break
+                offset_cache[island.unique_id] = offset
+            if offset > 0 and base + offset <= capture_entry.turns:
+                return base + offset
+            base += island.tile_count
+            if base >= capture_entry.turns:
+                break
+        return None
+
+    def _calculate_friendly_gather_regen_credit(self, gather_entry: FlowTurnsEntry) -> int:
+        """Credit friendly city/general regen (+1 army every 2 turns before departure)
+        over the gather entry's turns."""
+        total_turns = gather_entry.turns
+        if total_turns < 2:
+            return 0
+        regen = 0
+        dist_from_border = 0
+        for node in gather_entry.included_friendly_flow_nodes:
+            island = node.island
+            if gather_entry.incomplete_friendly_island_id == island.unique_id:
+                used = island.tile_count - gather_entry.incomplete_friendly_tile_count
+                tiles = island.tiles_by_army[island.tile_count - used:]
+            else:
+                tiles = island.tiles_by_army
+            for tile in tiles:
+                if (tile.isCity or tile.isGeneral) and self.map.is_tile_friendly(tile):
+                    depart_turn = max(0, total_turns - dist_from_border)
+                    regen += depart_turn // 2
+                dist_from_border += 1
+        return regen
+
+    def _get_flow_entry_core_sink_metadata(
+            self,
+            capture_entry: FlowTurnsEntry,
+            gather_entry: FlowTurnsEntry,
+            first_core_step: int | None,
+            active_city_count: int,
+    ) -> tuple[bool, int, int]:
+        """(attacks_enemy_core, core_surplus_army, core_meeting_turn) for a flow entry."""
+        if first_core_step is None or self.enemy_core_sink is None:
+            return (False, 0, 0)
+        effective_gathered = self._get_effective_gathered_army_for_capture_entry(capture_entry, gather_entry, active_city_count)
+        regen_credit = self._calculate_friendly_gather_regen_credit(gather_entry)
+        surplus = max(0, effective_gathered + regen_credit - capture_entry.required_army)
+        meeting_turn = snap_to_core_meeting_turn(self.map.cycleTurn, gather_entry.turns + first_core_step)
+        if meeting_turn is None:
+            # arrives in the end-of-round sprint: exempt from the mid-round fog sink
+            return (False, 0, 0)
+        return (True, surplus, meeting_turn)
+
+    def _get_external_option_core_sink_metadata(self, ext_opt: ExternalPlanOption) -> tuple[bool, int, int]:
+        """(attacks_enemy_core, core_surplus_army, core_meeting_turn) for an external option."""
+        if not self.enemy_core_play_area or self.enemy_core_sink is None:
+            return (False, 0, 0)
+        plan = ext_opt.plan
+        core_area = self.enemy_core_play_area
+
+        def is_hostile_core(tile: Tile) -> bool:
+            return tile in core_area and not self.map.is_tile_friendly(tile)
+
+        if isinstance(plan, FogInterceptLaunchOption):
+            first_step = None
+            for step, move in enumerate(plan.get_move_list(), start=1):
+                if move is not None and is_hostile_core(move.dest):
+                    first_step = step
+                    break
+            if first_step is None:
+                return (False, 0, 0)
+            surplus = max(0, int(plan.path.value) - 1)
+            meeting_turn = snap_to_core_meeting_turn(self.map.cycleTurn, first_step)
+            if meeting_turn is None:
+                return (False, 0, 0)
+            return (True, surplus, meeting_turn)
+
+        if isinstance(plan, LaunchPlanOption):
+            delay = max(0, plan.launch_turn - self.map.turn)
+            first_core_step = None
+            regen_credit = delay // 2  # the general itself regens over the launch delay
+            tile_list = plan.path.tileList
+            for step, tile in enumerate(tile_list[1:], start=1):
+                if tile.isCity and self.map.is_tile_friendly(tile):
+                    regen_credit += (delay + step) // 2
+                if first_core_step is None and is_hostile_core(tile):
+                    first_core_step = step
+            if first_core_step is None and plan.followup_captures > 0 and plan.path.tail is not None:
+                tail = plan.path.tail.tile
+                if tail in core_area and not self.map.is_tile_friendly(tail):
+                    first_core_step = plan.path.length + 1
+                elif any(is_hostile_core(adj) for adj in tail.movable):
+                    first_core_step = plan.path.length + 1
+            if first_core_step is None:
+                return (False, 0, 0)
+            surplus = max(0, int(plan.path.value) + regen_credit - 2 * plan.followup_captures)
+            meeting_turn = snap_to_core_meeting_turn(self.map.cycleTurn, delay + first_core_step)
+            if meeting_turn is None:
+                return (False, 0, 0)
+            return (True, surplus, meeting_turn)
+
+        # Other external plans (ReinjectedPlanOption, Path, GatherCapturePlan, etc.):
+        # simulate virtual army over the move list exactly like
+        # ExpansionPlanPersistence.advance_and_revalue_options.
+        moves = [m for m in plan.get_move_list() if m is not None]
+        virtual_army: dict[int, int] = {}
+        virtual_owned: set[int] = set()
+        growth_last: dict[int, int] = {}
+        first_core_step = None
+        surviving_army = 0
+        best_core_army = 0
+        for step, move in enumerate(moves, start=1):
+            src = move.source
+            dst = move.dest
+            step_turn = self.map.turn + step
+            for tile in (src, dst):
+                ti = tile.tile_index
+                last = growth_last.get(ti, self.map.turn)
+                owner = self.map.player_index if ti in virtual_owned else tile.player
+                if owner >= 0:
+                    cur = virtual_army.get(ti, tile.army)
+                    add = 0
+                    city_ticks = max(0, (step_turn - 1) // 2 - last // 2)
+                    if city_ticks and (tile.isCity or tile.isGeneral):
+                        add += city_ticks
+                    round_ticks = max(0, (step_turn - 1) // 50 - last // 50)
+                    if round_ticks and not tile.isDesert:
+                        add += round_ticks
+                    if add:
+                        virtual_army[ti] = cur + add
+                growth_last[ti] = step_turn - 1
+            if src.player != self.map.player_index and src.tile_index not in virtual_owned:
+                break
+            src_army = virtual_army.get(src.tile_index, src.army)
+            movable = src_army // 2 if move.move_half else src_army - 1
+            if movable <= 0:
+                break
+            src_residual = src_army - movable
+            dst_army = virtual_army.get(dst.tile_index, dst.army)
+            if self.map.is_tile_friendly(dst) or dst.tile_index in virtual_owned:
+                virtual_army[src.tile_index] = src_residual
+                virtual_army[dst.tile_index] = dst_army + movable
+                surviving_army = dst_army + movable
+                continue
+            if dst.isMountain or dst.isGeneral or movable <= dst_army:
+                break
+            capture_leftover = movable - dst_army
+            virtual_army[src.tile_index] = src_residual
+            virtual_army[dst.tile_index] = capture_leftover
+            virtual_owned.add(dst.tile_index)
+            surviving_army = capture_leftover
+            if is_hostile_core(dst):
+                if first_core_step is None:
+                    first_core_step = step
+                best_core_army = max(best_core_army, capture_leftover)
+
+        rough_core_army_penalty = 0
+        covered_tiles = set()
+        for move in moves:
+            covered_tiles.add(move.source)
+            covered_tiles.add(move.dest)
+        rough_first_core = False
+        tile_set = getattr(ext_opt, 'tile_set', None) or set()
+        for tile in tile_set:
+            if tile in covered_tiles or self.map.is_tile_friendly(tile) or tile not in core_area:
+                continue
+            rough_first_core = True
+            rough_core_army_penalty += tile.army + 1
+        if first_core_step is None:
+            if not rough_first_core:
+                return (False, 0, 0)
+            first_core_step = len(moves) + 1
+        surviving_army = max(best_core_army, surviving_army) - rough_core_army_penalty
+        meeting_turn = snap_to_core_meeting_turn(self.map.cycleTurn, first_core_step)
+        if meeting_turn is None:
+            return (False, 0, 0)
+        return (True, max(0, surviving_army), meeting_turn)
+
     # Tests/test_Expansion.py::ExpansionTests.test_should_capture_enemy_threat_adjacent_to_vacated_tile:
     # Prices a flow entry's enemy-recapture exposure for the grouped knapsack.
     # The tile set is reconstructed the same way the capture/gather lookup
@@ -3146,6 +3353,107 @@ class ArmyFlowExpanderV2:
             support_entries.append(gather_entry)
         return support_entries
 
+    def _find_enemy_core_gather_support_entries(
+        self,
+        capture_entry: FlowTurnsEntry,
+        gather_entries: list[FlowTurnsEntry | None],
+        minimum_gather_support: FlowTurnsEntry | None,
+        active_city_count: int,
+        first_core_step: int,
+        turn_budget: int | None,
+        gather_regen_credits: dict[int, int] | None = None,
+        max_gather_army_plus_regen: int = 0,
+    ) -> list[FlowTurnsEntry]:
+        """Gather tiers preserved for a core-attacking capture entry: the minimum support,
+        the earliest entry solo-satisfying each meeting bucket's sink, and up to three
+        high-army tiers so multi-border pushes can combine to satisfy the sink.
+
+        Single linear pass: gather entries are indexed by ascending turns, so the first
+        entry meeting a bucket's sink requirement is that bucket's earliest solo-satisfier,
+        and the top marginal-army tiers are tracked inline without sorting."""
+        if minimum_gather_support is None:
+            return []
+        sink = self.enemy_core_sink
+        required_army = capture_entry.required_army
+        # Even the deepest gather plus regen cannot field a positive surplus past the
+        # capture requirement: no tier can solo-satisfy or meaningfully combine toward
+        # any sink bucket, so skip the core-tier scan entirely.
+        if max_gather_army_plus_regen > 0 and max_gather_army_plus_regen - required_army <= 0:
+            return [minimum_gather_support]
+        cycle_turn = self.map.cycleTurn
+        min_turns = minimum_gather_support.turns
+        capture_turns = capture_entry.turns
+        sink_by_meeting_turn = sink.sink_by_meeting_turn
+        if gather_regen_credits is None:
+            gather_regen_credits = {}
+
+        best_solo_by_bucket: dict[int, FlowTurnsEntry] = {}
+        highest_army_entry: FlowTurnsEntry | None = None
+        highest_army = -1
+        highest_surplus = -1
+        minimum_effective: int | None = None
+        top2: list[tuple[tuple[float, int, int], FlowTurnsEntry]] = []
+
+        for gather_entry in gather_entries:
+            if gather_entry is None:
+                continue
+            if turn_budget is not None and gather_entry.turns + capture_turns > turn_budget:
+                continue
+            effective = self._get_effective_gathered_army_for_capture_entry(
+                capture_entry, gather_entry, active_city_count)
+            regen = gather_regen_credits.get(id(gather_entry))
+            if regen is None:
+                regen = self._calculate_friendly_gather_regen_credit(gather_entry)
+            surplus = effective + regen - required_army
+            if surplus > highest_surplus:
+                highest_surplus = surplus
+            snapped = snap_to_core_meeting_turn(cycle_turn, gather_entry.turns + first_core_step)
+            if snapped is not None and snapped not in best_solo_by_bucket:
+                req_sink = sink_by_meeting_turn.get(snapped, 0)
+                if req_sink > 0 and surplus >= req_sink:
+                    best_solo_by_bucket[snapped] = gather_entry
+            if gather_entry.turns <= min_turns or effective < required_army:
+                continue
+            if effective > highest_army:
+                highest_army = effective
+                highest_army_entry = gather_entry
+            if minimum_effective is None:
+                minimum_effective = self._get_effective_gathered_army_for_capture_entry(
+                    capture_entry, minimum_gather_support, active_city_count)
+            extra_turns = gather_entry.turns - min_turns
+            marginal_army = effective - minimum_effective
+            if marginal_army <= 0 or extra_turns <= 0:
+                continue
+            key = (marginal_army / extra_turns, marginal_army, -gather_entry.turns)
+            if len(top2) < 2:
+                top2.append((key, gather_entry))
+                top2.sort(key=lambda c: c[0], reverse=True)
+            elif key > top2[-1][0]:
+                top2[-1] = (key, gather_entry)
+                top2.sort(key=lambda c: c[0], reverse=True)
+
+        kept: list[FlowTurnsEntry] = [minimum_gather_support]
+        kept_ids: set[int] = {id(minimum_gather_support)}
+        for meeting_turn, req_sink in sorted(sink_by_meeting_turn.items()):
+            if req_sink <= 0:
+                continue
+            best = best_solo_by_bucket.get(meeting_turn)
+            if best is not None and id(best) not in kept_ids:
+                kept.append(best)
+                kept_ids.add(id(best))
+        # No positive-surplus tier exists at all: deeper gathers cannot help meet any
+        # sink or combine profitably, so keep only the minimum support.
+        if highest_surplus <= 0:
+            return kept
+        for _, gather_entry in top2:
+            if id(gather_entry) not in kept_ids:
+                kept.append(gather_entry)
+                kept_ids.add(id(gather_entry))
+        if highest_army_entry is not None and id(highest_army_entry) not in kept_ids:
+            kept.append(highest_army_entry)
+            kept_ids.add(id(highest_army_entry))
+        return kept
+
     def _calculate_enemy_path_over_gather_bonus(
         self,
         capture_entry: FlowTurnsEntry,
@@ -3193,10 +3501,22 @@ class ArmyFlowExpanderV2:
         # target-node tiles per gather candidate (O(captures x gathers x tiles)).
         enemy_city_count = self.map.players[self.target_team].cityCount
         over_budget_count = 0
+        core_sink_phase_active = self.enemy_core_sink is not None and bool(self.enemy_core_play_area)
         for lookup_table in lookup_tables:
             capture_entries = lookup_table.capture_entries_by_turn
             gather_entries = lookup_table.gather_entries_by_turn
             should_log_gather_support = SHOULD_LOG_BORDER_PAIR_GATHER_SUPPORT and self.log_debug
+            gather_regen_credits: dict[int, int] | None = None
+            max_gather_army_plus_regen = 0
+            if core_sink_phase_active:
+                gather_regen_credits = {
+                    id(g): self._calculate_friendly_gather_regen_credit(g)
+                    for g in gather_entries if g is not None
+                }
+                max_gather_army_plus_regen = max(
+                    (g.gathered_army + gather_regen_credits.get(id(g), 0)
+                     for g in gather_entries if g is not None),
+                    default=0)
 
             # Create enriched capture entries list
             enriched_captures = []
@@ -3208,6 +3528,9 @@ class ArmyFlowExpanderV2:
                 active_city_turns = tuple(self._iter_active_enemy_city_turns(capture_entry))
                 active_city_count = len(active_city_turns)
                 attacks_enemy_path = self._capture_entry_attacks_expected_enemy_path(capture_entry)
+                first_core_step = None
+                if self.enemy_core_sink is not None and self.enemy_core_play_area:
+                    first_core_step = self._get_capture_entry_first_core_step(capture_entry)
 
                 minimum_gather_support = None
                 if self._capture_entry_includes_enemy_city(capture_entry):
@@ -3218,7 +3541,18 @@ class ArmyFlowExpanderV2:
                     minimum_gather_support = self._find_minimum_gather_support(
                         capture_entry, gather_entries, active_city_count
                     )
-                    if attacks_enemy_path:
+                    if first_core_step is not None:
+                        supporting_gather_entries = self._find_enemy_core_gather_support_entries(
+                            capture_entry,
+                            gather_entries,
+                            minimum_gather_support,
+                            active_city_count,
+                            first_core_step,
+                            turn_budget,
+                            gather_regen_credits,
+                            max_gather_army_plus_regen,
+                        )
+                    elif attacks_enemy_path:
                         supporting_gather_entries = self._find_enemy_path_gather_support_entries(
                             capture_entry,
                             gather_entries,
@@ -3247,13 +3581,17 @@ class ArmyFlowExpanderV2:
                         )
                         # This attempts to convince FlowExpand to spend a few extra turns to gather the full attack army even if it didn't completely route through the collision army.
                         # TODO I highly doubt this is the correct way to do it, remove later? Investigate the code though, haven't read it.
-                        enemy_path_over_gather_bonus = self._calculate_enemy_path_over_gather_bonus(
-                            capture_entry,
-                            supporting_gather_entry,
-                            minimum_gather_support,
-                            active_city_count,
-                            attacks_enemy_path,
-                        )
+                        enemy_path_over_gather_bonus = 0.0
+                        if first_core_step is None:
+                            # The hard sink plus intertwined econ bonus replaces the
+                            # enemy-path over-gather bonus for core-attacking entries.
+                            enemy_path_over_gather_bonus = self._calculate_enemy_path_over_gather_bonus(
+                                capture_entry,
+                                supporting_gather_entry,
+                                minimum_gather_support,
+                                active_city_count,
+                                attacks_enemy_path,
+                            )
                         capture_econ_value += enemy_path_over_gather_bonus
                         enriched_capture_entry = FlowTurnsEntry(
                             turns=capture_entry.turns,
@@ -3272,12 +3610,32 @@ class ArmyFlowExpanderV2:
                         combined_value_density = (capture_econ_value / turns
                                                 if turns > 0 else 0.0)
 
+                        attacks_core_meta = False
+                        core_surplus_meta = 0
+                        core_meeting_meta = 0
+                        if first_core_step is not None and self.enemy_core_sink is not None:
+                            meeting_meta = snap_to_core_meeting_turn(
+                                self.map.cycleTurn, supporting_gather_entry.turns + first_core_step)
+                            if meeting_meta is not None:
+                                effective_meta = self._get_effective_gathered_army_for_capture_entry(
+                                    capture_entry, supporting_gather_entry, active_city_count)
+                                regen_meta = 0
+                                if gather_regen_credits is not None:
+                                    regen_meta = gather_regen_credits.get(id(supporting_gather_entry), 0)
+                                else:
+                                    regen_meta = self._calculate_friendly_gather_regen_credit(supporting_gather_entry)
+                                attacks_core_meta = True
+                                core_surplus_meta = max(0, effective_meta + regen_meta - capture_entry.required_army)
+                                core_meeting_meta = meeting_meta
                         enriched_capture = EnrichedFlowTurnsEntry(
                             capture_entry=enriched_capture_entry,
                             gather_entry=supporting_gather_entry,
                             gather_index=supporting_gather_entry.turns,
                             turns=turns,
-                            combined_value_density=combined_value_density
+                            combined_value_density=combined_value_density,
+                            attacks_enemy_core=attacks_core_meta,
+                            core_surplus_army=core_surplus_meta,
+                            core_meeting_turn=core_meeting_meta,
                         )
 
                         enriched_captures.append(enriched_capture)
@@ -3478,7 +3836,8 @@ class ArmyFlowExpanderV2:
             option_groups: list[int],
             turn_budget: int,
             freed_turn_price: float,
-            value_multiple: int
+            value_multiple: int,
+            enemy_core_sink: EnemyCoreSinkConfig | None = None,
     ) -> list[GenericTilePlanOption]:
         """
         Greedily prune the tile-plan knapsack option feed before it reaches the solver.
@@ -3539,45 +3898,104 @@ class ArmyFlowExpanderV2:
 
         # Identical physical footprints produce identical conflicts; only the
         # best scoring variant can ever be worth picking.
-        best_index_by_tile_set: dict[frozenset[Tile], int] = {}
+        # Identical-footprint dedup. When the core sink is active the key includes the
+        # core-attacking flag and meeting bucket, and core-attacking footprints keep every
+        # Pareto-undominated (objective, core_surplus_army) pair so a higher-surplus
+        # variant is never dropped in favor of a denser low-army poke.
+        key_to_indices: dict[typing.Any, list[int]] = {}
         for index, option in enumerate(options):
             if not keep[index] or is_external[index]:
                 continue
-            key = tile_set_keys[index]
-            previous = best_index_by_tile_set.get(key)
-            if previous is None:
-                best_index_by_tile_set[key] = index
-                continue
-            if (objective_values[index], -option.length) > (objective_values[previous], -options[previous].length):
-                keep[previous] = False
-                best_index_by_tile_set[key] = index
+            if enemy_core_sink is not None:
+                key = (tile_set_keys[index], option.attacks_enemy_core, option.core_meeting_turn)
             else:
-                keep[index] = False
+                key = tile_set_keys[index]
+            key_to_indices.setdefault(key, []).append(index)
+        for key, member_indices in key_to_indices.items():
+            if len(member_indices) == 1:
+                continue
+            is_core_group = enemy_core_sink is not None and options[member_indices[0]].attacks_enemy_core
+            if not is_core_group:
+                best_index = member_indices[0]
+                for index in member_indices[1:]:
+                    if (objective_values[index], -options[index].length) > (objective_values[best_index], -options[best_index].length):
+                        best_index = index
+                for index in member_indices:
+                    if index != best_index:
+                        keep[index] = False
+            else:
+                for index in member_indices:
+                    if not keep[index]:
+                        continue
+                    for other in member_indices:
+                        if other == index or not keep[other]:
+                            continue
+                        dominates = (
+                            objective_values[other] >= objective_values[index]
+                            and options[other].core_surplus_army >= options[index].core_surplus_army
+                            and (objective_values[other] > objective_values[index]
+                                 or options[other].core_surplus_army > options[index].core_surplus_army
+                                 or options[other].length < options[index].length))
+                        if dominates:
+                            keep[index] = False
+                            break
 
         group_member_indices: dict[int, list[int]] = {}
         for index in range(len(options)):
             if keep[index] and not is_external[index]:
                 group_member_indices.setdefault(option_groups[index], []).append(index)
 
+        # Dominance sweep. Cross-kind domination is impossible (the core-attacking
+        # flags must match), so each group is partitioned once into non-core / core
+        # members and only same-kind pairs are scanned, with flat precomputed arrays
+        # and the cheap scalar checks ordered before the subset test. The pairwise
+        # domination relation is identical to the naive O(k^2) scan.
+        opt_lengths = [option.length for option in options]
+        if enemy_core_sink is not None:
+            opt_attacks_core = [option.attacks_enemy_core for option in options]
+            opt_surpluses = [option.core_surplus_army for option in options]
+            opt_sink_reqs = [enemy_core_sink.sink_by_meeting_turn.get(option.core_meeting_turn, 0)
+                             for option in options]
+        else:
+            opt_attacks_core = [False] * len(options)
+            opt_surpluses = [0] * len(options)
+            opt_sink_reqs = [0] * len(options)
+
         for member_indices in group_member_indices.values():
-            member_indices.sort(key=lambda i: options[i].length)
-            for b_pos in range(len(member_indices)):
-                b = member_indices[b_pos]
-                if not keep[b]:
-                    continue
-                b_objective = objective_values[b]
-                b_set = tile_set_keys[b]
-                for a in member_indices[:b_pos]:
-                    # a precedes b in weight order, so a.length <= b.length.
-                    if not keep[a]:
+            member_indices.sort(key=lambda i: opt_lengths[i])
+            if enemy_core_sink is not None:
+                partitions = [
+                    [i for i in member_indices if not opt_attacks_core[i]],
+                    [i for i in member_indices if opt_attacks_core[i]],
+                ]
+            else:
+                partitions = [member_indices]
+            for part in partitions:
+                part_is_core = enemy_core_sink is not None and len(part) > 0 and opt_attacks_core[part[0]]
+                for b_pos in range(len(part)):
+                    b = part[b_pos]
+                    if not keep[b]:
                         continue
-                    if (objective_values[a] >= b_objective
-                            and tile_set_keys[a] <= b_set
-                            and (objective_values[a] > b_objective
-                                 or options[a].length < options[b].length
-                                 or len(tile_set_keys[a]) < len(b_set))):
-                        keep[b] = False
-                        break
+                    b_objective = objective_values[b]
+                    b_set = tile_set_keys[b]
+                    b_surplus = opt_surpluses[b]
+                    b_sink = opt_sink_reqs[b]
+                    b_length = opt_lengths[b]
+                    b_set_len = len(b_set)
+                    for a in part[:b_pos]:
+                        # a precedes b in weight order, so a.length <= b.length.
+                        if not keep[a]:
+                            continue
+                        if objective_values[a] < b_objective:
+                            continue
+                        if part_is_core and not (opt_surpluses[a] >= b_surplus and opt_sink_reqs[a] <= b_sink):
+                            continue
+                        if (tile_set_keys[a] <= b_set
+                                and (objective_values[a] > b_objective
+                                     or opt_lengths[a] < b_length
+                                     or len(tile_set_keys[a]) < b_set_len)):
+                            keep[b] = False
+                            break
 
         for member_indices in group_member_indices.values():
             survivors = [i for i in member_indices if keep[i]]
@@ -3602,6 +4020,25 @@ class ArmyFlowExpanderV2:
                 if len(kept) >= KNAPSACK_TILE_PLAN_OPTIONS_PER_GROUP_LIMIT:
                     break
                 kept.add(i)
+            if enemy_core_sink is not None:
+                # Reserve up to 2 additional slots beyond the cap for the highest-surplus
+                # core-attacking survivors, prioritizing solo sink satisfiers, so the big
+                # launch cannot be pruned out before the solver sees the intertwined bonus.
+                core_survivors = [i for i in survivors if options[i].attacks_enemy_core]
+                if core_survivors:
+                    def solo_satisfies(idx: int) -> bool:
+                        return options[idx].core_surplus_army >= enemy_core_sink.sink_by_meeting_turn.get(
+                            options[idx].core_meeting_turn, 0)
+                    ranked_core = sorted(
+                        core_survivors,
+                        key=lambda i: (not solo_satisfies(i), -options[i].core_surplus_army, options[i].length))
+                    extra = 0
+                    for i in ranked_core:
+                        if extra >= 2:
+                            break
+                        if i not in kept:
+                            kept.add(i)
+                            extra += 1
             for i in survivors:
                 if i not in kept:
                     keep[i] = False
@@ -3920,6 +4357,13 @@ class ArmyFlowExpanderV2:
         army_source_keys: list[int | None] = []
         army_spents: list[float] = []
         enemy_captures_list: list[int] = []
+        # Enemy-side core play area hard sink metadata per item.
+        attacks_core_list: list[bool] = []
+        core_surplus_list: list[int] = []
+        core_meeting_list: list[int] = []
+        core_sink_active: bool = (self.enemy_core_sink is not None
+                                  and bool(self.enemy_core_play_area)
+                                  and any(s > 0 for s in self.enemy_core_sink.sink_by_meeting_turn.values()))
         # Track which items are external options (index -> True)
         is_external_item: dict[int, bool] = {}
         # Tests/test_Expansion.py::ExpansionTests.test_should_bound_flow_expansion_work_at_round_start_in_large_ffa:
@@ -4004,6 +4448,11 @@ class ArmyFlowExpanderV2:
                     invalid_weight_count += 1
                     continue
                 econ = enriched.capture_entry.econ_value
+                # Core-sink metadata is populated once in Phase 3 on the enriched entry
+                # itself; Phase 4 reads the fields directly instead of recomputing.
+                attacks_core = enriched.attacks_enemy_core if core_sink_active else False
+                core_surplus = enriched.core_surplus_army if core_sink_active else 0
+                core_meeting = enriched.core_meeting_turn if core_sink_active else 0
                 # Tests/test_Expansion.py::ExpansionTests.test_should_capture_enemy_threat_adjacent_to_vacated_tile:
                 # Solver-side enemy-recapture exposure, same model as the
                 # option-level penalty postPathEvalFunction applies: entries
@@ -4018,14 +4467,22 @@ class ArmyFlowExpanderV2:
                 # floor can never be chosen, so they skip the solver feed; with
                 # freed-turn pricing active they stay available as baselines.
                 if not _is_eligible_knapsack_option(weight, econ, turn_budget):
-                    if econ <= 0:
-                        nonpositive_count += 1
-                    else:
-                        low_density_count += 1
-                    if price_active:
-                        key, spent = self._get_flow_entry_army_source(enriched, lookup_table.border_pair.friendly_island_id)
-                        pricing_baselines.append(GenericTilePlanOption(enriched, weight, frozenset(), econ, key, spent, enriched.capture_entry.enemy_captures))
-                    continue
+                    # Core sink density gate: the intertwined one-time bonus counts toward
+                    # the option's density so a big launch is not hard-pruned before the
+                    # solver ever sees the bonus (raw econ-per-turn of a long gather+drive
+                    # is often well below the ordinary threshold).
+                    core_gate_passes = (
+                        core_sink_active and attacks_core and core_surplus > 0
+                        and (econ + self.enemy_core_sink.econ_bonus) / max(weight, 1) >= MIN_KNAPSACK_VALUE_PER_TURN)
+                    if not core_gate_passes:
+                        if econ <= 0:
+                            nonpositive_count += 1
+                        else:
+                            low_density_count += 1
+                        if price_active:
+                            key, spent = self._get_flow_entry_army_source(enriched, lookup_table.border_pair.friendly_island_id)
+                            pricing_baselines.append(GenericTilePlanOption(enriched, weight, frozenset(), econ, key, spent, enriched.capture_entry.enemy_captures))
+                        continue
                 items.append(enriched)
                 groups.append(group_idx)
                 weights.append(weight)
@@ -4061,6 +4518,9 @@ class ArmyFlowExpanderV2:
                 army_source_keys.append(key)
                 army_spents.append(spent)
                 enemy_captures_list.append(enriched.capture_entry.enemy_captures)
+                attacks_core_list.append(attacks_core)
+                core_surplus_list.append(core_surplus)
+                core_meeting_list.append(core_meeting)
                 if diag_lookup:
                     logbook.warning(
                         f"FE_DIAG_MKCP_ITEM {self._diag_border_pair_anchor(lookup_table.border_pair)}: "
@@ -4085,11 +4545,20 @@ class ArmyFlowExpanderV2:
                 weight = ext_opt.turns
                 econ = ext_opt.econ_value
                 required_launch = isinstance(ext_opt.plan, FogInterceptLaunchOption)
+                attacks_core = False
+                core_surplus = 0
+                core_meeting = 0
+                if core_sink_active:
+                    attacks_core, core_surplus, core_meeting = self._get_external_option_core_sink_metadata(ext_opt)
                 # Tests/test_Expansion.py::ExpansionTests.test_should_bound_flow_expansion_work_at_round_start_in_large_ffa:
                 # same hard weight/value gate as flow entries, applied before any
                 # footprint work; econ-infeasible externals with a feasible weight
                 # stay available as pricing baselines only.
-                if not required_launch and not _is_eligible_knapsack_option(weight, econ, turn_budget):
+                core_gate_passes = (
+                    core_sink_active and attacks_core and core_surplus > 0
+                    and weight <= turn_budget
+                    and (econ + self.enemy_core_sink.econ_bonus) / max(weight, 1) >= MIN_KNAPSACK_VALUE_PER_TURN)
+                if not required_launch and not core_gate_passes and not _is_eligible_knapsack_option(weight, econ, turn_budget):
                     if econ <= 0:
                         nonpositive_count += 1
                     else:
@@ -4158,6 +4627,9 @@ class ArmyFlowExpanderV2:
                 army_source_keys.append(key)
                 army_spents.append(spent)
                 enemy_captures_list.append(sum(1 for tile in ext_opt.tile_set if tile.player != -1 and self.map.team_ids_by_player_index[tile.player] != self.team))
+                attacks_core_list.append(attacks_core)
+                core_surplus_list.append(core_surplus)
+                core_meeting_list.append(core_meeting)
                 if self.log_debug:
                     logbook.warning(
                         f"FE_DIAG_MKCP_EXTERNAL group={ext_opt.group_id} weight={ext_opt.turns} "
@@ -4272,7 +4744,10 @@ class ArmyFlowExpanderV2:
                             econValue=econ_values[index],
                             army_source_key=army_source_keys[index],
                             army_spent=army_spents[index],
-                            enemy_captures=enemy_captures_list[index])
+                            enemy_captures=enemy_captures_list[index],
+                            attacks_enemy_core=attacks_core_list[index],
+                            core_surplus_army=core_surplus_list[index],
+                            core_meeting_turn=core_meeting_list[index])
                         for index, item in enumerate(items)
                     ]
                 self.last_knapsack_options_before_prune = len(tile_plan_options)
@@ -4282,12 +4757,16 @@ class ArmyFlowExpanderV2:
                 # on qualifying boards; small boards without a super-extreme option
                 # early in the round and bypassed callers keep the original
                 # unfiltered feed and item order.
-                require_launch = any(
-                    isinstance(item, ExternalPlanOption) and isinstance(item.plan, FogInterceptLaunchOption)
-                    for item in items)
+                # FogInterceptLaunchOption competes by value in CP-SAT like any other
+                # option (no mandatory selection, no preselect bypass).
+                require_launch = False
+                # The exact pre-knapsack/greedy fill cannot see the intertwined core
+                # sink bonus or collective surplus constraint, so it must not fix or
+                # drop core-attacking options ahead of the exact solver.
+                core_preselect_blocked = core_sink_active and any(attacks_core_list)
                 fixed_indices, remainder, exact_budget = (
                     ([], list(range(len(items))), turn_budget)
-                    if require_launch or not allow_pre_filter else
+                    if require_launch or core_preselect_blocked or not allow_pre_filter else
                     self._preselect_knapsack_options(
                         tile_plan_options, groups, turn_budget,
                         freedTurnPrice, pricing_baselines, view_info))
@@ -4306,7 +4785,8 @@ class ArmyFlowExpanderV2:
                         exact_feed_groups,
                         exact_budget,
                         freedTurnPrice,
-                        ITERATIVE_EXPANSION_EN_CAP_VAL)
+                        ITERATIVE_EXPANSION_EN_CAP_VAL,
+                        enemy_core_sink=self.enemy_core_sink if core_sink_active else None)
                     self.last_knapsack_options_after_prune = len(exact_options)
                 chosen_items = [items[i] for i in fixed_indices]
                 chosen_indices = fixed_indices.copy()
@@ -4322,10 +4802,7 @@ class ArmyFlowExpanderV2:
                         freed_turn_price=freedTurnPrice,
                         pricing_baselines=(tile_plan_options + pricing_baselines
                                            if fixed_indices and freedTurnPrice > 0.0 else pricing_baselines),
-                        required_option_indices=tuple(
-                            index for index, option in enumerate(exact_options)
-                            if isinstance(option.item, ExternalPlanOption)
-                            and isinstance(option.item.plan, FogInterceptLaunchOption)),
+                        enemy_core_sink=self.enemy_core_sink,
                     )
                     chosen_items.extend(tile_plan_result.chosen_items)
                     max_value += tile_plan_result.max_value

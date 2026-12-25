@@ -1,6 +1,6 @@
 import unittest
 
-from Strategy.OpponentTracker import FogGatherQueue, OpponentTracker
+from Strategy.OpponentTracker import FogGatherQueue, OpponentTracker, TeamAttackData
 from StrategyModels.OpponentTrackerModels import CycleStatsData
 from TestBase import TestBase
 
@@ -48,6 +48,84 @@ class OpponentTrackerUnitTests(unittest.TestCase):
     def test_should_report_not_yet_attacked_when_large_fog_army_remains_despite_small_skirmish(self):
         # gathered(10) + annihilated(2+0) = 12 < fog remaining 20 + city 15//2=7 = 27 -> not yet attacked.
         opponent_tracker = self._build_attack_check_tracker(10, 2, 0, 20, 15)
+        self.assertFalse(opponent_tracker.did_player_already_attack_this_round(1))
+
+    def test_should_report_already_attacked_when_large_visible_attack_stack_emerged(self):
+        # Tests/test_FlowExpansion.py::FlowExpansionTests.test_should_always_make_sure_we_launch_a_big_attack_even_for_early_moved_up_round_plans:
+        # a 200-army stack visible on a non-city tile counts via visible_army_large, so
+        # fogAvail(30) + city(0)//2 = 30 <= gathered(0) + visible(199) -> attacked.
+        big_stack = type('TileStub', (), {'visible': True, 'isCity': False, 'isGeneral': False, 'army': 200})()
+        small_tile = type('TileStub', (), {'visible': True, 'isCity': False, 'isGeneral': False, 'army': 2})()
+        opponent_tracker = self._build_attack_check_tracker(0, 0, 0, 30, 0)
+        opponent_tracker.map.players = [None, type('PlayerStub', (), {'tiles': [big_stack, small_tile]})()]
+        opponent_tracker.assumed_player_average_tile_values = [0.0, 1.0]
+        self.assertTrue(opponent_tracker.did_player_already_attack_this_round(1))
+
+    def test_should_report_not_yet_attacked_when_only_small_visible_tiles_and_large_fog_army_remains(self):
+        # Small border 1s/2s at or below the cutoff never count as attack army, so with
+        # 200 fog army still unaccounted the answer stays False.
+        small_a = type('TileStub', (), {'visible': True, 'isCity': False, 'isGeneral': False, 'army': 2})()
+        small_b = type('TileStub', (), {'visible': True, 'isCity': False, 'isGeneral': False, 'army': 3})()
+        invisible_big = type('TileStub', (), {'visible': False, 'isCity': False, 'isGeneral': False, 'army': 200})()
+        opponent_tracker = self._build_attack_check_tracker(10, 0, 0, 200, 30)
+        opponent_tracker.map.players = [None, type('PlayerStub', (), {'tiles': [small_a, small_b, invisible_big]})()]
+        opponent_tracker.assumed_player_average_tile_values = [0.0, 1.0]
+        # cutoff = 1.0 * 1.5 + 1.0 = 2.5: army-2 and army-3 tiles... army 3 > 2.5 counts 2 army;
+        # gathered = 10 + 2 = 12 < 200 + 15 = 215 -> not attacked.
+        self.assertFalse(opponent_tracker.did_player_already_attack_this_round(1))
+
+    def test_should_credit_defender_team_annihilation_when_we_kill_visible_enemy_stack(self):
+        # Tests/test_FlowExpansion.py::FlowExpansionTests.test_should_always_make_sure_we_launch_a_big_attack_even_for_early_moved_up_round_plans:
+        # at t791 our (11,7)->(11,6) capture killed ~196 visible enemy army; the defender team's
+        # cycle stats must receive the annihilation credit or did_player_already_attack_this_round
+        # flips back to False once visible_army_large drops to zero, reactivating the core sink.
+        opponent_tracker = object.__new__(OpponentTracker)
+        team_ids = [0, 1]
+        opponent_tracker.map = type('MapStub', (), {
+            'team_ids_by_player_index': team_ids,
+            'players': [type('P', (), {'tiles': []})(), type('P', (), {'tiles': []})()],
+        })()
+        opponent_tracker.map.is_player_on_team_with = lambda a, b: team_ids[a] == team_ids[b]
+        enemy_stats = CycleStatsData(0, [0])
+        enemy_stats.approximate_army_gathered_this_cycle = -50
+        enemy_stats.approximate_fog_army_available_total = 0
+        enemy_stats.approximate_fog_city_army = 0
+        our_stats = CycleStatsData(1, [1])
+        opponent_tracker.current_team_cycle_stats = [enemy_stats, our_stats]
+        opponent_tracker._team_lookup_by_player = [0, 1]
+        opponent_tracker.last_player_move_type = {}
+
+        source = type('TileStub', (), {'delta': type('D', (), {'armyDelta': -150})()})()
+        dest = type('TileStub', (), {
+            'delta': type('D', (), {'oldOwner': 0, 'expectedDelta': 0, 'oldArmy': 147, 'gainedSight': False})(),
+            'player': 1,
+            'army': 3,
+            'isCity': False,
+            'visible': True,
+        })()
+        player = type('PlayerStub', (), {'index': 1, 'last_move': (source, dest, False)})()
+
+        opponent_tracker._check_visible_move(player, our_stats)
+
+        # attacker credit: 150 moved in - 3 surviving on dest = 147
+        self.assertEqual(147, our_stats.army_annihilated_visible)
+        # defender (enemy) team must receive the same annihilation credit
+        self.assertEqual(147, enemy_stats.army_annihilated_visible)
+        # with the enemy stack dead, the defender-side credit keeps did_player_already_attack True:
+        # gathered = -50 + 147 = 97 >= fogAvail(0) + city(0)//2 = 0
+        self.assertTrue(opponent_tracker.did_player_already_attack_this_round(0))
+    def test_should_stay_already_attacked_when_gathered_drifts_negative_from_fog_expansions(self):
+        # y03CneSyk t75..99: _assume_fog_empty_tile_capture_move decrements
+        # approximate_army_gathered_this_cycle and increments number_assumed_two_expansions_...
+        # as the opponent expands in fog, so the counter must be added back or the check
+        # flips back to False once fogAvail hits 0 (re-activating FE core sink mid-launch).
+        opponent_tracker = self._build_attack_check_tracker(-6, 0, 0, 0, 0)
+        opponent_tracker.current_team_cycle_stats[1].number_assumed_two_expansions_that_may_be_fog_distance = 12
+        # gathered = -6 + 12 = 6 >= fogAvail(0) + city(0)//2 = 0 -> still attacked.
+        self.assertTrue(opponent_tracker.did_player_already_attack_this_round(1))
+        # Sanity: without the fog-expansion counter the same stats would NOT count as attacked.
+        opponent_tracker.current_team_cycle_stats[1].number_assumed_two_expansions_that_may_be_fog_distance = 0
+        opponent_tracker.current_team_cycle_stats[1].approximate_fog_army_available_total = 1
         self.assertFalse(opponent_tracker.did_player_already_attack_this_round(1))
 
 

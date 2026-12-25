@@ -1,6 +1,7 @@
 import unittest
 
 from Gather.GatherCaptureGroupKnapsacker import (
+    EnemyCoreSinkConfig,
     GenericTilePlanOption,
     GroupedKnapsackInput,
     PlanSolver,
@@ -15,6 +16,7 @@ from Gather.GatherCaptureGroupKnapsacker import (
     solve_tile_plan_options_with_existing_knapsack_solver,
     solve_tile_plan_options_with_mp_cbc,
     solve_tile_plan_options_with_mp_scip,
+    snap_to_core_meeting_turn,
 )
 from PerformanceTimer import PerformanceTimer
 from base.client.tile import Tile
@@ -386,6 +388,98 @@ class GatherCaptureGroupKnapsackerLinearConstraintSolverTests(unittest.TestCase)
         # The 12-turn plan has 4 non-enemy-capture (gather) turns against the 0 non-enemy-turn
         # pure-capture baseline: excess 4 turns * 0.45 = 1.8 econ tax.
         self.assertEqual(int(round((10.0 - 4 * 0.45) * 100)), coefficients[3])
+
+    def _core_sink(self, sink: dict[int, int], bonus: float) -> EnemyCoreSinkConfig:
+        return EnemyCoreSinkConfig(sink_by_meeting_turn=sink, econ_bonus=bonus)
+
+    def test_enemy_core_sink_blocks_small_core_attack_and_picks_non_core_fallback(self) -> None:
+        """A core-attacking option whose surplus cannot meet the sink is unselectable even
+        though its econ plus the intertwined bonus would otherwise dominate the fallback."""
+        options = [
+            GenericTilePlanOption(item='small-core-poke', length=5, tileSet={self._tile(1)}, econValue=8.0,
+                                  attacks_enemy_core=True, core_surplus_army=10, core_meeting_turn=20),
+            GenericTilePlanOption(item='non-core-fallback', length=5, tileSet={self._tile(2)}, econValue=6.0),
+        ]
+        sink = self._core_sink({20: 50}, 4.0)
+        for solver in (PlanSolver.CpSat, PlanSolver.MpCbc):
+            with self.subTest(solver=solver):
+                result = solve_tile_plan_options(options, 5, solver, value_multiple=100, enemy_core_sink=sink)
+                self.assertEqual(['non-core-fallback'], sorted(result.chosen_items))
+                # No bonus: max value is exactly the fallback's econ.
+                self.assertEqual(600, result.max_value)
+
+    def test_enemy_core_sink_collective_sum_across_two_disjoint_borders_earns_bonus_once(self) -> None:
+        """Two core attacks that each fall short alone satisfy the sink collectively, and
+        the intertwined bonus is earned exactly once, not per option."""
+        options = [
+            GenericTilePlanOption(item='border-a', length=3, tileSet={self._tile(1)}, econValue=5.0,
+                                  attacks_enemy_core=True, core_surplus_army=60, core_meeting_turn=20),
+            GenericTilePlanOption(item='border-b', length=3, tileSet={self._tile(2)}, econValue=5.0,
+                                  attacks_enemy_core=True, core_surplus_army=50, core_meeting_turn=20),
+        ]
+        sink = self._core_sink({20: 100}, 7.0)
+        for solver in (PlanSolver.CpSat, PlanSolver.MpCbc):
+            with self.subTest(solver=solver):
+                result = solve_tile_plan_options(options, 6, solver, value_multiple=100, enemy_core_sink=sink)
+                self.assertEqual({'border-a', 'border-b'}, set(result.chosen_items))
+                # econ 5 + 5 + one-time bonus 7 = 17, not 24.
+                self.assertEqual(1700, result.max_value)
+
+    def test_enemy_core_sink_meeting_turn_bucket_enforces_matching_horizon_sink(self) -> None:
+        """An option arriving in bucket 20 is held to S[20], an option arriving in bucket 32
+        raises the requirement to S[32] for the combined selection."""
+        # Total surplus 35 + 40 = 75 < S[32] = 80: the bucket-32 option cannot join,
+        # but the bucket-20 option only needs S[20] = 30 and can go alone.
+        options = [
+            GenericTilePlanOption(item='early-core', length=3, tileSet={self._tile(1)}, econValue=4.0,
+                                  attacks_enemy_core=True, core_surplus_army=35, core_meeting_turn=20),
+            GenericTilePlanOption(item='late-core', length=3, tileSet={self._tile(2)}, econValue=4.0,
+                                  attacks_enemy_core=True, core_surplus_army=40, core_meeting_turn=32),
+        ]
+        sink = self._core_sink({20: 30, 32: 80}, 5.0)
+        result = solve_tile_plan_options(options, 6, PlanSolver.CpSat, value_multiple=100, enemy_core_sink=sink)
+        self.assertEqual(['early-core'], sorted(result.chosen_items))
+        self.assertEqual(900, result.max_value)
+
+        # With 5 more surplus on the late option the collective 80 meets S[32] and both go.
+        options[1] = GenericTilePlanOption(item='late-core', length=3, tileSet={self._tile(2)}, econValue=4.0,
+                                         attacks_enemy_core=True, core_surplus_army=45, core_meeting_turn=32)
+        result = solve_tile_plan_options(options, 6, PlanSolver.CpSat, value_multiple=100, enemy_core_sink=sink)
+        self.assertEqual({'early-core', 'late-core'}, set(result.chosen_items))
+        self.assertEqual(1300, result.max_value)
+
+    def test_enemy_core_sink_bonus_not_earned_when_only_non_core_options_selected(self) -> None:
+        options = [
+            GenericTilePlanOption(item='too-long-core', length=8, tileSet={self._tile(1)}, econValue=30.0,
+                                  attacks_enemy_core=True, core_surplus_army=200, core_meeting_turn=20),
+            GenericTilePlanOption(item='non-core', length=5, tileSet={self._tile(2)}, econValue=6.0),
+        ]
+        sink = self._core_sink({20: 50}, 10.0)
+        result = solve_tile_plan_options(options, 5, PlanSolver.CpSat, value_multiple=100, enemy_core_sink=sink)
+        self.assertEqual(['non-core'], sorted(result.chosen_items))
+        self.assertEqual(600, result.max_value)
+
+    def test_snap_to_core_meeting_turn_pins_across_consecutive_turns(self) -> None:
+        """A plan keeps the same meeting bucket as turns advance: 2+32, 3+31, 4+30 all
+        arrive at cycle turn 34 and pin to the same grid point 36."""
+        self.assertEqual(36, snap_to_core_meeting_turn(2, 32))
+        self.assertEqual(36, snap_to_core_meeting_turn(3, 31))
+        self.assertEqual(36, snap_to_core_meeting_turn(4, 30))
+        # Past the last grid point the snap is the identity (inTurns == 0) while still mid-round.
+        self.assertEqual(38, snap_to_core_meeting_turn(38, 2))
+        self.assertEqual(36, snap_to_core_meeting_turn(36, 0))
+        # Ordinary snapping onto the earliest grid point at or after arrival.
+        self.assertEqual(20, snap_to_core_meeting_turn(10, 5))
+        self.assertEqual(20, snap_to_core_meeting_turn(20, 0))
+        self.assertEqual(24, snap_to_core_meeting_turn(21, 3))
+        self.assertEqual(20, snap_to_core_meeting_turn(2, 14))
+        self.assertEqual(36, snap_to_core_meeting_turn(2, 32))
+        # Arrivals in the end-of-round sprint (cycle turn >= 42) are exempt from the sink.
+        self.assertIsNone(snap_to_core_meeting_turn(29, 17))
+        self.assertIsNone(snap_to_core_meeting_turn(44, 1))
+        self.assertIsNone(snap_to_core_meeting_turn(38, 5))
+        # Arrivals past the grid end clamp to 36.
+        self.assertEqual(36, snap_to_core_meeting_turn(30, 10))
 
 
 if __name__ == '__main__':

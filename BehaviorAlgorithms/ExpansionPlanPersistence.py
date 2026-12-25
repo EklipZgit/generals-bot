@@ -545,6 +545,7 @@ def advance_and_prune_cached_flow_options(
         player_index: int | None = None,
         bonus_matrix=None,
         en_cap_val: float = ITERATIVE_EXPANSION_EN_CAP_VAL,
+        army_override_matrix=None,
 ) -> None:
     """
     Advance/invalidate the previous turn's runtime flow-expansion option cache before
@@ -626,7 +627,8 @@ def advance_and_prune_cached_flow_options(
                 if persisted is None:
                     continue
                 revalued = advance_and_revalue_options(
-                    map, [persisted], None, player_index, bonus_matrix, en_cap_val)
+                    map, [persisted], None, player_index, bonus_matrix, en_cap_val,
+                    army_override_matrix=army_override_matrix)
                 if len(revalued) == 0:
                     logbook.info(
                         f'EXP_FLOW_CACHE_PRUNE revalue-dropped optionType={type(option).__name__}')
@@ -690,6 +692,7 @@ def advance_and_revalue_options(
         bonus_matrix,
         en_cap_val: float,
         prune_below_value_per_turn: float = 1.0,
+        army_override_matrix=None,
 ) -> typing.List[ReinjectedPlanOption]:
     """
     Advance each persisted plan by the move actually played last turn (when it was the
@@ -852,6 +855,10 @@ def advance_and_revalue_options(
                 surviving_moves.append(revalued)
                 surviving_seg_ords.append(seg_ord_of[idx])
                 continue
+            if army_override_matrix is not None:
+                # Fog army risk override: never lowers known army, only raises the
+                # assumed garrison when the override estimates a larger defense.
+                dst_army = max(dst_army, army_override_matrix.raw[dst.tile_index])
             if dst.isMountain or dst.isGeneral or movable <= dst_army:
                 # cannot capture (or capture-blocked) — the chain and everything
                 # downstream of this link is dead on the current board

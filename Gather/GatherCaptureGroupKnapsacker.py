@@ -96,6 +96,37 @@ class GroupedKnapsackGroupState:
     max_turns: int
 
 
+CORE_SINK_MEETING_CYCLE_TURNS: tuple[int, ...] = (20, 24, 28, 32, 36)
+
+CORE_SINK_END_OF_ROUND_SPRINT_CYCLE_TURN: int = 42
+"""Last 8 turns of a 50-turn cycle: the end-of-round sprint, exempt from the mid-round fog sink."""
+
+
+def snap_to_core_meeting_turn(current_cycle_turn: int, arrival_turns_from_now: int) -> int | None:
+    """Snap an option's arrival cycle turn onto the fixed (20, 24, 28, 32, 36) grid.
+    Returns None when the departure or arrival lands in the end-of-round sprint
+    (cycle turn >= 42): those pushes must breach and cap enemy tiles before the
+    turn-50 army bonus rather than be held back by the mid-round fog sink.
+    Otherwise returns the earliest grid point >= max(current_cycle_turn, current_cycle_turn + arrival_turns_from_now),
+    clamped to 36. Pinned to absolute cycle turns so a plan keeps the same meeting bucket across turns."""
+    arrival_cycle_turn = current_cycle_turn + max(0, arrival_turns_from_now)
+    if current_cycle_turn >= CORE_SINK_END_OF_ROUND_SPRINT_CYCLE_TURN or arrival_cycle_turn >= CORE_SINK_END_OF_ROUND_SPRINT_CYCLE_TURN:
+        return None
+    if current_cycle_turn >= CORE_SINK_MEETING_CYCLE_TURNS[-1]:
+        return current_cycle_turn
+    for meeting_turn in CORE_SINK_MEETING_CYCLE_TURNS:
+        if meeting_turn >= arrival_cycle_turn and meeting_turn >= current_cycle_turn:
+            return meeting_turn
+    return CORE_SINK_MEETING_CYCLE_TURNS[-1]
+
+
+@dataclass(slots=True, frozen=True)
+class EnemyCoreSinkConfig:
+    """Collective hard army sink for options attacking enemy-side core play area."""
+    sink_by_meeting_turn: dict[int, int]  # fixed meeting cycle turn -> required collective surplus army S[M]
+    econ_bonus: float  # intertwined one-time bonus earned iff y_core == 1
+
+
 class TilePlanOptionProtocol(typing.Protocol):
     length: int
     """The weight of this item in the knapsack."""
@@ -148,6 +179,15 @@ class GenericTilePlanOption:
     enemy_captures: int = 0
     """See TilePlanOptionProtocol.enemy_captures. Enemy-capture turns are never
     excess/wasted turns for freed-turn pricing."""
+
+    attacks_enemy_core: bool = False
+    """Whether this option attacks enemy-side core play area (core sink candidate)."""
+
+    core_surplus_army: int = 0
+    """Surplus army this option contributes toward the collective core sink."""
+
+    core_meeting_turn: int = 0
+    """Fixed meeting cycle-turn bucket this option's core arrival snaps to."""
 
     mutex_group: int | None = None
     """Optional mutually exclusive variant group for the exact pre-knapsack."""
@@ -218,6 +258,7 @@ def solve_tile_plan_options(
         freed_turn_price: float = 0.0,
         pricing_baselines: typing.Sequence[TilePlanOptionProtocol] = (),
         required_option_indices: tuple[int, ...] = (),
+        enemy_core_sink: EnemyCoreSinkConfig | None = None,
 ) -> TilePlanOptionKnapsackResult:
     """
     Dispatch protocol-based tile-plan option solving to a selected backend.
@@ -230,11 +271,11 @@ def solve_tile_plan_options(
         required_option_indices: optional tactical alternatives; exactly one must be selected.
     """
     if solver == PlanSolver.CpSat:
-        return solve_tile_plan_options_with_cp_sat(options, turn_budget, value_multiple, perf_timer, cp_sat_config, freed_turn_price, pricing_baselines, required_option_indices=required_option_indices)
+        return solve_tile_plan_options_with_cp_sat(options, turn_budget, value_multiple, perf_timer, cp_sat_config, freed_turn_price, pricing_baselines, required_option_indices=required_option_indices, enemy_core_sink=enemy_core_sink)
     if solver == PlanSolver.MpCbc:
-        return solve_tile_plan_options_with_mp_cbc(options, turn_budget, value_multiple, perf_timer, freed_turn_price, pricing_baselines, required_option_indices=required_option_indices)
+        return solve_tile_plan_options_with_mp_cbc(options, turn_budget, value_multiple, perf_timer, freed_turn_price, pricing_baselines, required_option_indices=required_option_indices, enemy_core_sink=enemy_core_sink)
     if solver == PlanSolver.MpScip:
-        return solve_tile_plan_options_with_mp_scip(options, turn_budget, value_multiple, perf_timer, freed_turn_price, pricing_baselines, required_option_indices=required_option_indices)
+        return solve_tile_plan_options_with_mp_scip(options, turn_budget, value_multiple, perf_timer, freed_turn_price, pricing_baselines, required_option_indices=required_option_indices, enemy_core_sink=enemy_core_sink)
     if solver == PlanSolver.MkcpPlusGreedyConflictResolution:
         raise NotImplementedError('PlanSolver.MkcpPlusGreedyConflictResolution will be wired after grouped MKCP input is abstracted.')
     raise ValueError(f'Unsupported plan solver {solver!r}')
@@ -249,6 +290,7 @@ def solve_tile_plan_options_with_cp_sat(
         freed_turn_price: float = 0.0,
         pricing_baselines: typing.Sequence[TilePlanOptionProtocol] = (),
         required_option_indices: tuple[int, ...] = (),
+        enemy_core_sink: EnemyCoreSinkConfig | None = None,
 ) -> TilePlanOptionKnapsackResult:
     """
     Solve an exact 0/1 knapsack with tile-conflict constraints using OR-Tools CP-SAT.
@@ -275,6 +317,7 @@ def solve_tile_plan_options_with_cp_sat(
     try:
         if perf_timer is not None:
             evt = perf_timer.begin_move_event('_solve_tile_plan_option_arrays_with_cp_sat')
+        core_option_indices, core_surplus_by_index, core_meeting_turn_by_index = _get_core_sink_option_metadata(options)
         chosen_indices, _, solver_status = _solve_tile_plan_option_arrays_with_cp_sat(
             turn_budget=turn_budget,
             weights=[option.length for option in options],
@@ -283,6 +326,11 @@ def solve_tile_plan_options_with_cp_sat(
             cp_sat_config=cp_sat_config,
             perf_timer=perf_timer,
             required_option_indices=required_option_indices,
+            enemy_core_sink=enemy_core_sink,
+            core_option_indices=core_option_indices,
+            core_surplus_by_index=core_surplus_by_index,
+            core_meeting_turn_by_index=core_meeting_turn_by_index,
+            value_multiple=value_multiple,
         )
     finally:
         if evt is not None:
@@ -295,6 +343,7 @@ def solve_tile_plan_options_with_cp_sat(
         # max_value reports the rounded-econ sum of the chosen plan, not the
         # length-tiebroken objective coefficients the solver optimized over.
         max_value = sum(values[option_index] for option_index in chosen_indices)
+        max_value += _get_core_sink_bonus_int(chosen_indices, options, enemy_core_sink, value_multiple)
         return _build_tile_plan_option_result(options, values, chosen_indices, max_value, solver_status)
     finally:
         if evt is not None:
@@ -335,6 +384,7 @@ def solve_tile_plan_options_with_mp_cbc(
         freed_turn_price: float = 0.0,
         pricing_baselines: typing.Sequence[TilePlanOptionProtocol] = (),
         required_option_indices: tuple[int, ...] = (),
+        enemy_core_sink: EnemyCoreSinkConfig | None = None,
 ) -> TilePlanOptionKnapsackResult:
     """
     Solve an exact 0/1 tile-plan knapsack with OR-Tools MPSolver using CBC.
@@ -347,7 +397,8 @@ def solve_tile_plan_options_with_mp_cbc(
         perf_timer=perf_timer,
         freed_turn_price=freed_turn_price,
         pricing_baselines=pricing_baselines,
-        required_option_indices=required_option_indices)
+        required_option_indices=required_option_indices,
+        enemy_core_sink=enemy_core_sink)
 
 
 def solve_tile_plan_options_with_mp_scip(
@@ -358,6 +409,7 @@ def solve_tile_plan_options_with_mp_scip(
         freed_turn_price: float = 0.0,
         pricing_baselines: typing.Sequence[TilePlanOptionProtocol] = (),
         required_option_indices: tuple[int, ...] = (),
+        enemy_core_sink: EnemyCoreSinkConfig | None = None,
 ) -> TilePlanOptionKnapsackResult:
     """
     Solve an exact 0/1 tile-plan knapsack with OR-Tools MPSolver using SCIP.
@@ -370,7 +422,8 @@ def solve_tile_plan_options_with_mp_scip(
         perf_timer=perf_timer,
         freed_turn_price=freed_turn_price,
         pricing_baselines=pricing_baselines,
-        required_option_indices=required_option_indices)
+        required_option_indices=required_option_indices,
+        enemy_core_sink=enemy_core_sink)
 
 def _solve_tile_plan_options_with_mp_solver_backend(
         options: list[TilePlanOptionProtocol],
@@ -381,6 +434,7 @@ def _solve_tile_plan_options_with_mp_solver_backend(
         freed_turn_price: float = 0.0,
         pricing_baselines: typing.Sequence[TilePlanOptionProtocol] = (),
         required_option_indices: tuple[int, ...] = (),
+        enemy_core_sink: EnemyCoreSinkConfig | None = None,
 ) -> TilePlanOptionKnapsackResult:
     """
     Convert protocol options to integer arrays and solve with the requested MPSolver backend.
@@ -401,13 +455,19 @@ def _solve_tile_plan_options_with_mp_solver_backend(
     try:
         if perf_timer is not None:
             evt = perf_timer.begin_move_event(f'_solve_tile_plan_option_arrays_with_mp_solver {backend_name}')
+        core_option_indices, core_surplus_by_index, core_meeting_turn_by_index = _get_core_sink_option_metadata(options)
         chosen_indices, _, solver_status = _solve_tile_plan_option_arrays_with_mp_solver(
             turn_budget=turn_budget,
             weights=[option.length for option in options],
             values=objective_values,
             mutually_exclusive_option_indices_by_tile=constraints.mutually_exclusive_option_indices_by_tile,
             backend_name=backend_name,
-            required_option_indices=required_option_indices)
+            required_option_indices=required_option_indices,
+            enemy_core_sink=enemy_core_sink,
+            core_option_indices=core_option_indices,
+            core_surplus_by_index=core_surplus_by_index,
+            core_meeting_turn_by_index=core_meeting_turn_by_index,
+            value_multiple=value_multiple)
     finally:
         if evt is not None:
             evt.__exit__()
@@ -419,6 +479,7 @@ def _solve_tile_plan_options_with_mp_solver_backend(
         # max_value reports the rounded-econ sum of the chosen plan, not the
         # length-tiebroken objective coefficients the solver optimized over.
         max_value = sum(values[option_index] for option_index in chosen_indices)
+        max_value += _get_core_sink_bonus_int(chosen_indices, options, enemy_core_sink, value_multiple)
         return _build_tile_plan_option_result(options, values, chosen_indices, max_value, solver_status)
     finally:
         if evt is not None:
@@ -552,6 +613,42 @@ def _solve_tile_plan_option_arrays_with_branch_and_bound(
     return chosen_indices, best_value, cp_model.OPTIMAL
 
 
+def _get_core_sink_option_metadata(
+        options: list[TilePlanOptionProtocol],
+) -> tuple[tuple[int, ...], dict[int, int], dict[int, int]]:
+    """Extract core-attacking option indices and their surplus/meeting-turn metadata."""
+    core_option_indices = tuple(
+        index for index, option in enumerate(options)
+        if isinstance(option, GenericTilePlanOption) and option.attacks_enemy_core)
+    core_surplus_by_index = {index: options[index].core_surplus_army for index in core_option_indices}
+    core_meeting_turn_by_index = {index: options[index].core_meeting_turn for index in core_option_indices}
+    return core_option_indices, core_surplus_by_index, core_meeting_turn_by_index
+
+
+def _get_core_sink_bonus_int(
+        chosen_indices: list[int],
+        options: list[TilePlanOptionProtocol],
+        enemy_core_sink: EnemyCoreSinkConfig | None,
+        value_multiple: int,
+) -> int:
+    """One-time core bonus earned when any chosen option attacks the enemy core."""
+    if enemy_core_sink is None:
+        return 0
+    if any(isinstance(options[index], GenericTilePlanOption) and options[index].attacks_enemy_core
+           for index in chosen_indices):
+        return round(enemy_core_sink.econ_bonus * value_multiple)
+    return 0
+
+
+def _enemy_core_sink_is_active(
+        enemy_core_sink: EnemyCoreSinkConfig | None,
+        core_option_indices: tuple[int, ...],
+) -> bool:
+    return (enemy_core_sink is not None
+            and len(core_option_indices) > 0
+            and any(s > 0 for s in enemy_core_sink.sink_by_meeting_turn.values()))
+
+
 def _solve_tile_plan_option_arrays_with_cp_sat(
         turn_budget: int,
         weights: list[int],
@@ -560,6 +657,11 @@ def _solve_tile_plan_option_arrays_with_cp_sat(
         cp_sat_config: CpSatConfig | None = None,
         perf_timer: PerformanceTimer | None = None,
         required_option_indices: tuple[int, ...] = (),
+        enemy_core_sink: EnemyCoreSinkConfig | None = None,
+        core_option_indices: tuple[int, ...] = (),
+        core_surplus_by_index: dict[int, int] | None = None,
+        core_meeting_turn_by_index: dict[int, int] | None = None,
+        value_multiple: int = 10000,
 ) -> tuple[list[int], int, int]:
     """
     Solve an exact 0/1 integer-array knapsack with optional tile-conflict constraints using OR-Tools CP-SAT.
@@ -568,7 +670,8 @@ def _solve_tile_plan_option_arrays_with_cp_sat(
         cp_sat_config: Optional CpSatConfig with solver parameters. If None, uses default settings.
         perf_timer: Optional PerformanceTimer; when provided, model-build and solve are timed as child events.
     """
-    if not required_option_indices:
+    has_core_sink = _enemy_core_sink_is_active(enemy_core_sink, core_option_indices)
+    if not required_option_indices and not has_core_sink:
         branch_and_bound_result = _solve_tile_plan_option_arrays_with_branch_and_bound(
             turn_budget=turn_budget,
             weights=weights,
@@ -595,7 +698,37 @@ def _solve_tile_plan_option_arrays_with_cp_sat(
         if required_option_indices:
             model.add_exactly_one(selected_vars[index] for index in required_option_indices)
 
-        model.maximize(sum(values[option_index] * selected_vars[option_index] for option_index in range(len(weights))))
+        objective_terms = [values[option_index] * selected_vars[option_index] for option_index in range(len(weights))]
+        y_core = None
+        if has_core_sink:
+            # Enemy-side core play area hard sink: a core-attacking option may only be
+            # selected when the collective surplus army of ALL selected core options
+            # meets the sink of every meeting bucket any selected option arrives in.
+            # The intertwined econ bonus is earned once iff at least one core option
+            # is selected (and therefore every active bucket's sink is satisfied).
+            core_bonus_int = round(enemy_core_sink.econ_bonus * value_multiple)
+            bucket_to_indices: dict[int, list[int]] = {}
+            for core_index in core_option_indices:
+                bucket_to_indices.setdefault(core_meeting_turn_by_index[core_index], []).append(core_index)
+            y_bucket: dict[int, typing.Any] = {}
+            for meeting_turn, bucket_indices in bucket_to_indices.items():
+                yb = model.new_bool_var(f'core_bucket_{meeting_turn}')
+                y_bucket[meeting_turn] = yb
+                for bucket_index in bucket_indices:
+                    model.add(yb >= selected_vars[bucket_index])
+                model.add(yb <= sum(selected_vars[bucket_index] for bucket_index in bucket_indices))
+                req_sink = enemy_core_sink.sink_by_meeting_turn.get(meeting_turn, 0)
+                if req_sink > 0:
+                    model.add(
+                        sum(core_surplus_by_index[core_index] * selected_vars[core_index] for core_index in core_option_indices)
+                        >= req_sink * yb)
+            y_core = model.new_bool_var('core_sink_bonus')
+            for yb in y_bucket.values():
+                model.add(y_core >= yb)
+            model.add(y_core <= sum(y_bucket.values()))
+            objective_terms.append(core_bonus_int * y_core)
+
+        model.maximize(sum(objective_terms))
 
     solver = cp_model.CpSolver()
     if cp_sat_config is not None:
@@ -624,7 +757,10 @@ def _solve_tile_plan_option_arrays_with_cp_sat(
         for option_index, selected_var in enumerate(selected_vars)
         if solver.value(selected_var) == 1
     ]
-    return chosen_indices, sum(values[option_index] for option_index in chosen_indices), status
+    total_value = sum(values[option_index] for option_index in chosen_indices)
+    if has_core_sink and any(index in core_option_indices for index in chosen_indices):
+        total_value += round(enemy_core_sink.econ_bonus * value_multiple)
+    return chosen_indices, total_value, status
 
 
 def _solve_tile_plan_option_arrays_with_mp_solver(
@@ -634,6 +770,11 @@ def _solve_tile_plan_option_arrays_with_mp_solver(
         mutually_exclusive_option_indices_by_tile: list[list[int]],
         backend_name: str,
         required_option_indices: tuple[int, ...] = (),
+        enemy_core_sink: EnemyCoreSinkConfig | None = None,
+        core_option_indices: tuple[int, ...] = (),
+        core_surplus_by_index: dict[int, int] | None = None,
+        core_meeting_turn_by_index: dict[int, int] | None = None,
+        value_multiple: int = 10000,
 ) -> tuple[list[int], int, int]:
     """
     Solve an exact 0/1 integer-array knapsack with optional tile-conflict constraints using OR-Tools MPSolver.
@@ -641,6 +782,8 @@ def _solve_tile_plan_option_arrays_with_mp_solver(
     solver = pywraplp.Solver.CreateSolver(backend_name)
     if solver is None:
         raise RuntimeError(f'OR-Tools MPSolver backend {backend_name!r} is not available in this environment.')
+
+    has_core_sink = _enemy_core_sink_is_active(enemy_core_sink, core_option_indices)
 
     selected_vars = [
         solver.BoolVar(f'tile_plan_option_{option_index}')
@@ -653,9 +796,35 @@ def _solve_tile_plan_option_arrays_with_mp_solver(
     if required_option_indices:
         solver.Add(sum(selected_vars[index] for index in required_option_indices) == 1)
 
+    y_core = None
+    if has_core_sink:
+        # Enemy-side core play area hard sink: see the CP-SAT backend for the formulation.
+        core_bonus_int = round(enemy_core_sink.econ_bonus * value_multiple)
+        bucket_to_indices: dict[int, list[int]] = {}
+        for core_index in core_option_indices:
+            bucket_to_indices.setdefault(core_meeting_turn_by_index[core_index], []).append(core_index)
+        y_bucket: dict[int, typing.Any] = {}
+        for meeting_turn, bucket_indices in bucket_to_indices.items():
+            yb = solver.BoolVar(f'core_bucket_{meeting_turn}')
+            y_bucket[meeting_turn] = yb
+            for bucket_index in bucket_indices:
+                solver.Add(yb >= selected_vars[bucket_index])
+            solver.Add(yb <= sum(selected_vars[bucket_index] for bucket_index in bucket_indices))
+            req_sink = enemy_core_sink.sink_by_meeting_turn.get(meeting_turn, 0)
+            if req_sink > 0:
+                solver.Add(
+                    sum(core_surplus_by_index[core_index] * selected_vars[core_index] for core_index in core_option_indices)
+                    >= req_sink * yb)
+        y_core = solver.BoolVar('core_sink_bonus')
+        for yb in y_bucket.values():
+            solver.Add(y_core >= yb)
+        solver.Add(y_core <= sum(y_bucket.values()))
+
     objective = solver.Objective()
     for option_index, selected_var in enumerate(selected_vars):
         objective.SetCoefficient(selected_var, values[option_index])
+    if y_core is not None:
+        objective.SetCoefficient(y_core, round(enemy_core_sink.econ_bonus * value_multiple))
     objective.SetMaximization()
 
     status = solver.Solve()
@@ -667,7 +836,10 @@ def _solve_tile_plan_option_arrays_with_mp_solver(
         for option_index, selected_var in enumerate(selected_vars)
         if selected_var.solution_value() > 0.5
     ]
-    return chosen_indices, sum(values[option_index] for option_index in chosen_indices), status
+    total_value = sum(values[option_index] for option_index in chosen_indices)
+    if has_core_sink and any(index in core_option_indices for index in chosen_indices):
+        total_value += round(enemy_core_sink.econ_bonus * value_multiple)
+    return chosen_indices, total_value, status
 
 
 def _get_tile_plan_option_integer_values(

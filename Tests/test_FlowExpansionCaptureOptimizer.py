@@ -299,6 +299,30 @@ class FlowExpansionCaptureOptimizerTests(TestBase):
             (11, 8): (_p, 1), (11, 9): (_p, 1), (8, 7): (1, 30),
         })
 
+    def test_no_dead_end_half_split_stranding_excess_army(self):
+        # jHDEUAhRQ t142 regression: a 27-army trunk head at (18,15) half-split
+        # onto the single neutral dead end (18,14), stranding 12-13 excess army
+        # that captured almost nothing. The side branch's terminal excess (~12)
+        # dwarfs its one hostile capture (cost 1), so the split must be rejected.
+        cells = {
+            (18, 15): 'a27',
+            (17, 15): 'b1', (17, 14): 'b1', (17, 13): 'b1', (17, 12): 'b1',
+        }
+        mapData = self._map_data(20, 17, cells)
+        _map, _p, route, _md = self._optimize(
+            mapData, [(18, 15), (17, 15), (17, 14), (17, 13), (17, 12)],
+            0, set(), {(18, 14)}, overkill_budget=15)
+        if route is not None:
+            sig = [(m.source.x, m.source.y, m.dest.x, m.dest.y, m.move_half)
+                   for m in route.ordered_moves]
+            self.assertFalse(any(
+                m.move_half and m.source.x == 18 and m.source.y == 15
+                for m in route.ordered_moves),
+                f'dead-end half split survived: {sig}')
+            self.assertFalse(any(
+                m.dest.x == 18 and m.dest.y == 14 for m in route.ordered_moves),
+                f'dead-end capture survived: {sig}')
+
     # ------------------------------------------------------------------
     # Reconnect detour through hostile X (strict, no splits needed)
     # ------------------------------------------------------------------

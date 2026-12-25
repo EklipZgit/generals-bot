@@ -391,6 +391,18 @@ class BotGatherOps:
                 for t in gatherTargets:
                     bot.viewInfo.add_targeted_tile(t, TargetStyle.WHITE, radiusReduction=11)
 
+            elif bot.defend_economy and len(gatherTargets) == 1 and bot.locked_launch_point in gatherTargets:
+                # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_not_interrupt_larger_gather_with_worse_gather:
+                # Keep the reserved gather feasible beyond the ordinary split;
+                # prune spare turns instead of spending them on tiny feeders.
+                deadline = bot.fog_launch_deadline
+                if deadline is not None and deadline.player == bot.targetPlayer:
+                    reservedTurns = min(remainingCycleTurns, deadline.cutoff - bot._map.turn)
+                    splitTurnsLeft = bot.timings.splitTurns - bot.timings.get_turn_in_cycle(bot._map.turn)
+                    if reservedTurns > max(0, splitTurnsLeft):
+                        tgTurns = reservedTurns
+                        pruneToValuePerTurn = True
+
             move = BotGatherOps.timing_gather(
                 bot,
                 [t for t in gatherTargets],

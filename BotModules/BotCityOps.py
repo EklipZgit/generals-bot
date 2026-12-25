@@ -943,6 +943,22 @@ class BotCityOps:
                     else:
                         cityDistanceRatioThresh = distRatioThreshEnVisionLotsOfCities
 
+                # Tests/test_CityGather.py::CityGatherTests.test_should_not_take_neutral_city_in_middle_of_enemy_land:
+                # the winning_on_army relaxation above can lift the enemy-vision distance-ratio
+                # threshold to 0.8, which would accept a neutral city deep in enemy territory
+                # that the enemy can simply retake. When the enemy's territory reaches the city
+                # at least as closely as ours and they hold the local mobility/vision edge,
+                # cap the threshold so unholdable enemy-land cities stay rejected.
+                enTerrDist = bot.territories.territoryDistances[bot.targetPlayer][city]
+                frTerrDist = bot.territories.territoryDistances[bot.general.player][city]
+                friendlyVisionCount = sum(1 for t in city.adjacents if bot._map.is_tile_friendly(t))
+                enemyMovableCount = sum(1 for t in city.movable if bot._map.is_tile_enemy(t))
+                friendlyMovableCount = sum(1 for t in city.movable if bot._map.is_tile_friendly(t))
+                if len(enemyVision) > 0 and (
+                        enTerrDist < frTerrDist
+                        or (enTerrDist <= frTerrDist and (enemyMovableCount > friendlyMovableCount or len(enemyVision) > friendlyVisionCount))):
+                    cityDistanceRatioThresh = min(cityDistanceRatioThresh, 0.55)
+
                 inSafePocket = bot.territories.territoryDistances[bot.targetPlayer][city] > territoryDistCutoff
                 inSafePocket = inSafePocket and not SearchUtils.any_where(city.adjacents, lambda a: a in bot.armyTracker.tiles_ever_owned_by_player[bot.targetPlayer])
                 inSafePocket = inSafePocket or bot.territories.territoryDistances[bot.targetPlayer][city] > bot.shortest_path_to_target_player.length // 4

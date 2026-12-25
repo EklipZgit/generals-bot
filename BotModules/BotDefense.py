@@ -67,38 +67,104 @@ class BotDefense:
         # one move is needed), tail/general roots still enforce threat.turns, and upstream roots
         # consume shared cumulative moves.
         arrivalByTile = {tile: idx for idx, tile in enumerate(threat.path.tileList)}
-        rootsByTarget = {root.tile: root for root in prunedGatherNodes if root.gatherTurns > 0}
-        cumMoves = 0
-        criticalLeaves: typing.List[GatherTreeNode] = []
-        seenTiles: typing.Set[Tile] = set()
-        for arrival, tile in enumerate(threat.path.tileList):
-            root = rootsByTarget.get(tile)
-            if root is None:
-                continue
-            cumMoves += root.gatherTurns
-            deadline = min(threat.turns, arrival)
-            if cumMoves >= deadline:
-                for leaf in GatherTreeNode.get_tree_leaves([root]):
-                    if leaf.tile not in seenTiles:
-                        seenTiles.add(leaf.tile)
-                        criticalLeaves.append(leaf)
-        for root in prunedGatherNodes:
-            if root.gatherTurns > 0 and root.tile not in arrivalByTile:
-                for leaf in GatherTreeNode.get_tree_leaves_further_than_distance(
-                    [root],
-                    threat.armyAnalysis.aMap,
-                    threat.turns,
-                    survivalThreshold,
-                    sumPruned):
-                    if leaf.tile not in seenTiles:
-                        seenTiles.add(leaf.tile)
-                        criticalLeaves.append(leaf)
+
+        def _collect_time_critical_leaves(
+                nodes: typing.List[GatherTreeNode]) -> typing.Tuple[typing.List[GatherTreeNode], bool]:
+            """Collect the deadline-critical leaves of nodes, plus whether every collected leaf
+            came from a forward intermediate root on the threat path (arrival < threat.turns).
+            Leaves from the tail/general root (arrival >= threat.turns) or the non-path aMap
+            fallback mark the result as not-all-forward."""
+            rootsByTarget = {root.tile: root for root in nodes if root.gatherTurns > 0}
+            cumMoves = 0
+            leaves: typing.List[GatherTreeNode] = []
+            seenTiles: typing.Set[Tile] = set()
+            allForward = True
+            for arrival, tile in enumerate(threat.path.tileList):
+                root = rootsByTarget.get(tile)
+                if root is None:
+                    continue
+                cumMoves += root.gatherTurns
+                deadline = min(threat.turns, arrival)
+                if cumMoves >= deadline:
+                    for leaf in GatherTreeNode.get_tree_leaves([root]):
+                        if leaf.tile not in seenTiles:
+                            seenTiles.add(leaf.tile)
+                            leaves.append(leaf)
+                            if arrival >= threat.turns:
+                                allForward = False
+            for root in nodes:
+                if root.gatherTurns > 0 and root.tile not in arrivalByTile:
+                    for leaf in GatherTreeNode.get_tree_leaves_further_than_distance(
+                        [root],
+                        threat.armyAnalysis.aMap,
+                        threat.turns,
+                        survivalThreshold,
+                        sumPruned):
+                        if leaf.tile not in seenTiles:
+                            seenTiles.add(leaf.tile)
+                            leaves.append(leaf)
+                            allForward = False
+            return leaves, allForward
+
+        criticalLeaves, allForward = _collect_time_critical_leaves(prunedGatherNodes)
+
+        # Tests/test_CityGather.py::CityGatherTests.test_should_capture_nearby_neutral_city_instead_of_oscillating_on_distant_threat:
+        # lethal general defense must keep any critical leaf rooted at/past the threat deadline
+        # or off the threat path, but when EVERY time-critical leaf sits on a forward intermediate
+        # root (arrival < threat.turns) the tail may still have slack: iteratively forbid those
+        # leaf tiles and re-prune the original gather. A backup gather that meets the threshold
+        # with >= 2 turns of slack and zero time-critical leaves means no leaf is actually
+        # required, so defense does not have to move this turn.
+        if threat.path.tail.tile.isGeneral:
+            if len(criticalLeaves) == 0 or not allForward:
+                return criticalLeaves
+
+            forbiddenTiles: typing.Set[Tile] = {leaf.tile for leaf in criticalLeaves}
+
+            def invalidForbiddenMoveFunc(node: GatherTreeNode) -> bool:
+                if node.tile in forbiddenTiles:
+                    return True
+                if node.tile.army <= 1:
+                    return True
+                if node.tile.player != bot.general.player:
+                    return True
+                return False
+
+            for _ in range(4):
+                alternativeNodes = GatherTreeNode.clone_nodes(gatherNodes)
+                alternativeTurns, alternativeValue, alternativePruned = Gather.prune_mst_to_army_with_values(
+                    alternativeNodes,
+                    survivalThreshold + 1,
+                    bot.general.player,
+                    MapBase.get_teams_array(bot._map),
+                    bot._map.turn,
+                    invalidMoveFunc=invalidForbiddenMoveFunc,
+                    preferPrune=bot.expansion_plan.preferred_tiles if bot.expansion_plan is not None else None,
+                    noLog=True)
+
+                alternativeStillUsesForbidden = SearchUtils.any_where(
+                    GatherTreeNode.iterate_tree_nodes(alternativePruned),
+                    lambda node: node.tile in forbiddenTiles)
+                if (alternativeStillUsesForbidden
+                        or alternativeValue < survivalThreshold
+                        or alternativeTurns > threat.turns - 2):
+                    break
+
+                altCriticalLeaves, altAllForward = _collect_time_critical_leaves(alternativePruned)
+                if len(altCriticalLeaves) == 0:
+                    return []
+                if not altAllForward:
+                    break
+                forbiddenTiles.update(leaf.tile for leaf in altCriticalLeaves)
+
+            return criticalLeaves
+
         # Tests/test_Defense.py::DefenseTests.test_finds_perfect_gather_defense_in_previously_failed_scenario:
         # lethal general defense has no economic substitute: delaying or weakening its forward
         # intercept positions can be immediately fatal even when a nominally sufficient backup
         # gather exists. The redundancy re-prune is strictly for non-lethal city/econ threats,
         # where the delayed-defense ownership verdict is the behavior being fixed.
-        if len(criticalLeaves) == 0 or threat.path.tail.tile.isGeneral:
+        if len(criticalLeaves) == 0:
             return criticalLeaves
 
         criticalTiles = {leaf.tile for leaf in criticalLeaves}

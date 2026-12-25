@@ -3671,6 +3671,137 @@ bot_target_player=1
         tileDiff = self.get_tile_differential(simHost, general.player, enemyGeneral.player)
         self.assertGreaterEqual(tileDiff, -2,
                                 f'end-of-round tileDiff {tileDiff}')
+
+    def test_should_not_retraverse_friendly_land_for_en_territory_cont_exp(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_retraverse_friendly_land_for_en_territory_cont_exp___Jh-PFn3F7---0--399.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_retraverse_friendly_land_for_en_territory_cont_exp___Jh-PFn3F7---0--399.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 399, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=399)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 30 turns after turn 399
+        # simHost.queue_player_moves_str(general.player, '6,12->6,11->6,12->7,12  4,12->3,12->3,11->2,11z  3,11->3,10  17,20->13,20  12,19->13,19  13,21->13,19->12,19  8,21->8,20  7,20->9,20->9,19->10,19  12,21->11,21  10,19->10,17  12,16->12,17->10,17->10,16  7,12->8,12  3,18->4,18  10,16->9,16')  # replay line for Human.exe
+        simHost.queue_player_moves_str(enemyGeneral.player, '11,6->11,5  11,7->11,6->8,6  3,5->4,5->4,6  2,6->4,6->4,7  5,9->4,9  8,4->8,6  4,10->4,7  2,7->5,7  7,5->7,6  7,10->8,10  9,11->8,11  7,9->8,9  7,11->8,11  14,14->14,15  5,20->5,21  4,20->3,20  12,10->12,9  5,7->6,7->6,6')  # replay moves: zzd_bot EK
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        checkedTurns: set[int] = set()
+        submittedMoves: dict[int, Move | None] = {}
+
+        def assert_no_friendly_land_retraverse():
+            turn = simHost.sim.turn
+            move = simHost.sim.moves[general.player]
+            if turn == 399:
+                checkedTurns.add(turn)
+                submittedMoves[turn] = move
+                self.assertIsNotNone(move, 't399: expected the bot to submit a move')
+                self.assertEqual(
+                    ((6, 12), (6, 11)),
+                    ((move.source.x, move.source.y), (move.dest.x, move.dest.y)),
+                    f't399: expected stack-up move 6,12->6,11, got {move}')
+                return
+            if turn == 400:
+                checkedTurns.add(turn)
+                submittedMoves[turn] = move
+                self.assertIsNotNone(move, 't400: expected the bot to submit a move')
+                srcCoords = (move.source.x, move.source.y)
+                destCoords = (move.dest.x, move.dest.y)
+                self.assertNotEqual(
+                    ((6, 11), (6, 12)),
+                    (srcCoords, destCoords),
+                    f't400: must not retraverse friendly land 6,11->6,12, got {move}')
+                if srcCoords == (6, 11) and destCoords == (6, 10):
+                    return
+                src = map.GetTile(move.source.x, move.source.y)
+                dest = map.GetTile(move.dest.x, move.dest.y)
+                self.assertTrue(
+                    src.player == general.player and dest.player == general.player and srcCoords != (6, 11),
+                    f't400: expected forward exploration 6,11->6,10 or a gather move not sourced from 6,11, '
+                    f'got {move} (src p{src.player} a{src.army}, dest p{dest.player} a{dest.army})')
+            # run_sim fires one extra post-game callback on t401; only t399/t400 are asserted.
+
+        simHost.run_between_turns(assert_no_friendly_land_retraverse)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=2)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertEqual({399, 400}, checkedTurns, 'expected per-turn move assertions on t399 and t400')
+        for turn in sorted(submittedMoves):
+            logbook.info(f'should_not_retraverse_friendly_land t{turn} submitted move: {submittedMoves[turn]}')
+
+    def test_should_use_army_efficiently_when_can_expand_with_general_round_end(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_use_army_efficiently_when_can_expand_with_general_round_end___tSfer4S5L---1--63.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_use_army_efficiently_when_can_expand_with_general_round_end___tSfer4S5L---1--63.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 63, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=63)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 37 turns after turn 63
+        simHost.queue_player_moves_str(enemyGeneral.player, '1,11->1,10->4,10->4,8->6,8->6,9->7,9->7,10->9,10->9,11->10,11->10,15  0,12->1,12->1,14->2,14->2,16->3,16->3,17->7,17  3,12->4,12  7,17->6,17->6,16')  # replay moves: zzd_bot EK
+        # simHost.queue_player_moves_str(general.player, '12,9->12,10->11,10->11,11->10,11->10,13->11,13->10,13->10,15->11,15->11,17->6,17  13,9->12,9->12,10->11,10->11,11->9,11->9,10->7,10->7,9->6,9->6,8->1,8  13,9->13,10->12,10')  # replay line for Human.exe (+1 tileDiff, 38 vs 37)
+        # proof: (+6 tileDiff, 43 vs 37)
+        # simHost.queue_player_moves_str(general.player, '10,13->11,13->11,14  10,15->11,15  13,9->12,9->12,10->11,10->11,11->9,11->9,10->7,10  13,9->16,9->16,10->17,10->17,12  13,9->16,9->16,6')
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        movesByTurn = {}
+        def record_and_guard_moves():
+            if not simHost.sim.moves_history:
+                return
+            moveTurn = simHost.sim.turn - 1
+            if moveTurn in movesByTurn:
+                return
+            move = simHost.sim.moves_history[-1][general.player]
+            movesByTurn[moveTurn] = None if move is None else ((move.source.x, move.source.y), (move.dest.x, move.dest.y))
+            if moveTurn < 85 and move is not None:
+                self.assertNotEqual(
+                    (6, 9),
+                    (move.dest.x, move.dest.y),
+                    f't{moveTurn}: must not push to 6,9 before turn 85 (got {move})')
+
+        simHost.run_between_turns(record_and_guard_moves)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=37)
+        self.assertNoFriendliesKilled(map, general)
+
+        first15Moves = [movesByTurn.get(t) for t in range(63, 78)]
+        requiredOpeningSequences = [
+            [((10, 13), (11, 13)), ((11, 13), (11, 14))],
+            [((10, 15), (11, 15))],
+            [
+                ((13, 9), (12, 9)),
+                ((12, 9), (12, 10)),
+                ((12, 10), (11, 10)),
+                ((11, 10), (11, 11)),
+                ((11, 11), (10, 11)),
+                ((10, 11), (9, 11)),
+                ((9, 11), (9, 10)),
+            ],
+        ]
+        for seq in requiredOpeningSequences:
+            cursor = -1
+            for step in seq:
+                found = [i for i, mv in enumerate(first15Moves) if mv == step and i > cursor]
+                self.assertTrue(
+                    found,
+                    f'Expected opening move {step} (in sequence {seq}) within first 15 turns (t63..t77); '
+                    f'got {first15Moves}')
+                cursor = found[0]
+
+        tileDiff = self.get_tile_differential(simHost, general.player, enemyGeneral.player)
+        # Replay moves yielded +1 tileDiff (38 vs 37); proof yields +6 (43 vs 37).
+        self.assertGreaterEqual(
+            tileDiff,
+            5,
+            f'Expected to significantly outperform replay (+1 tileDiff), got {tileDiff:+d}')
+
 # Expansion baseline history
 # 15f-23p-2s totally original
 # 17f-21p RE 19-19 minus the self-tile-penalty

@@ -4395,7 +4395,7 @@ whoever has less extra troops will always get ahead
         simHost.queue_player_moves_str(enemyGeneral.player, '12,3->12,4->13,4  12,9->12,8')  # replay moves: zzd_bot EK
         # simHost.queue_player_moves_str(general.player, '4,12->5,12  5,13->5,12  10,7->11,7')  # replay line for Human.exe
         # proof: finish the active branch, then merge the 43-army stack in two hops.
-        simHost.queue_player_moves_str(general.player, '4,12->5,12  5,14->5,12')
+        # simHost.queue_player_moves_str(general.player, '4,12->5,12  5,14->5,12')
         self.get_debug_render_bot(simHost, general.player)
         simHost.set_move_assertions([
             ((4, 12), (5, 12), False),

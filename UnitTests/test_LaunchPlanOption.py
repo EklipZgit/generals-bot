@@ -362,7 +362,7 @@ player_index=0
         self.assertEqual(1.0, analyzer.get_enemy_city_loop_factor(self.map.At(0, 1), self.enemyGeneral))
 
     def test_fog_intercept_launch_options_compare_contacts_and_fallback_stages(self) -> None:
-        """Forecast contacts are sized independently; unwinnable contacts stage at the choke."""
+        """Size contacts independently and only stage when the gather meaningfully helps."""
         mapText = """|    |    |    |    |    |    |    |    |
 a8   a9   a4   a4   aC4  b5   b8   bG50
 a8   a4   aG60 a7   a4   b3   b8   b12
@@ -435,12 +435,14 @@ player_index=0"""
         with (patch.object(BotGatherOps, 'get_timing_gather_negatives_unioned', side_effect=lambda bot, negs: negs),
               patch.object(BotGatherOps, 'get_gather_tiebreak_matrix', return_value=MapMatrix(fogMap, 0.0)),
               patch.object(BotPathingUtils, 'is_move_safe_valid', return_value=True)):
-            fallbackBot = fake_bot(200)
+            fallbackBot = fake_bot(100)
             fallback = BotExpansionOps.get_fog_intercept_launch_options(fallbackBot, set(), 25)
+            tooWeakToStage = BotExpansionOps.get_fog_intercept_launch_options(fake_bot(200), set(), 25)
             rally = fogMap.At(2, 0)
             reserved = {rally, fogMap.At(0, 0)}
             reservedStage = BotExpansionOps.get_fog_intercept_launch_options(fake_bot(20), reserved, 25)
 
+        self.assertEqual([], tooWeakToStage, 'Do not stage when the gather cannot cover half the risk')
         self.assertEqual(1, len(fallback))
         self.assertEqual(0, fallback[0].contact.march_moves)
         self.assertTrue(all(len(line) < 70 for line in lines), lines)

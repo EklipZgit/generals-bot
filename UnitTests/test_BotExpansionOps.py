@@ -20,7 +20,7 @@ from EarlyExpandUtils import (
     deserialize_city_expansion_plan,
     serialize_city_expansion_plan)
 from Models import Move
-from Path import Path
+from Path import Path, MoveListPath
 from PerformanceTimer import PerformanceTimer
 from Sim.GameSimulator import GameSimulatorHost
 from BotModules.BotRendering import BotRendering
@@ -1677,6 +1677,161 @@ class ExpansionPlanPersistenceUnitTests(unittest.TestCase):
         self.assertEqual([planned], options)
         self.assertEqual(2, planned.length)
         self.assertIs(firstMove, planned.get_first_move())
+
+
+class EnemyTerritoryExplorationContinuationUnitTests(unittest.TestCase):
+    """Direct tests for BotExpansionOps._get_expansion_plan_exploration_move.
+
+    Enemy-territory exploration continuations must not retrace friendly/team
+    land, must clear the army cutoff on the army actually moved (half splits
+    move half), and must border enough UNIQUE undiscovered tiles to justify the
+    walk (an undiscovered tile adjacent to two path tiles counts once).
+    """
+
+    def setUp(self) -> None:
+        self._tileIndex = 0
+        self._map = MapBase(0, None, ['a', 'b'], 0, [[Tile(0, 0, tileIndex=0)]], '')
+
+    def _tile(self, x: int, y: int, player: int = -1, army: int = 0, discovered: bool = True, adjacents: list | None = None) -> Tile:
+        self._tileIndex += 1
+        tile = Tile(x, y, army=army, player=player, tileIndex=self._tileIndex)
+        tile.discovered = discovered
+        if adjacents:
+            tile.adjacents = list(adjacents)
+        return tile
+
+    def _fog(self, x: int, y: int) -> Tile:
+        return self._tile(x, y, player=-1, army=0, discovered=False)
+
+    @staticmethod
+    def _const_lookup(value: int):
+        class _Lookup(dict):
+            def __missing__(self, key):
+                return value
+        return _Lookup()
+
+    def _make_bot(self, paths: list) -> SimpleNamespace:
+        lookup = self._const_lookup(1)
+        return SimpleNamespace(
+            expansion_plan=SimpleNamespace(all_paths=paths),
+            _map=self._map,
+            targetPlayer=1,
+            distance_from_general=lambda tile: 10,
+            territories=SimpleNamespace(territoryDistances={1: lookup}),
+            armyTracker=SimpleNamespace(valid_general_positions_by_player={1: lookup}),
+        )
+
+    def _run(self, bot: SimpleNamespace, armyCutoff: int = 12):
+        return BotExpansionOpsModule.BotExpansionOps._get_expansion_plan_exploration_move(bot, armyCutoff, set())
+
+    def test_rejects_path_with_friendly_first_move_dest(self):
+        """A->B(friendly)->C(enemy)->D(enemy) steps onto friendly land immediately and must be rejected."""
+        f1, f2, f3 = self._fog(20, 20), self._fog(21, 20), self._fog(22, 20)
+        a = self._tile(6, 11, player=0, army=13)
+        b = self._tile(6, 12, player=0, army=2, adjacents=[f1])
+        c = self._tile(7, 12, player=1, army=2, adjacents=[f2])
+        d = self._tile(7, 11, player=1, army=3, adjacents=[f3])
+        path = Path()
+        for tile in (a, b, c, d):
+            path.add_next(tile)
+
+        move = self._run(self._make_bot([path]))
+
+        self.assertIsNone(move)
+
+    def test_rejects_path_crossing_friendly_tile_later_or_looping_back(self):
+        """Friendly tiles anywhere past the source - mid-path, loop-back, or a second MoveListPath source - reject the path."""
+        # A(friendly)->B(enemy)->C(friendly)->D(enemy): a friendly tile mid-path.
+        f1, f2, f3 = self._fog(20, 21), self._fog(21, 21), self._fog(22, 21)
+        a = self._tile(1, 1, player=0, army=13)
+        b = self._tile(2, 1, player=1, army=2, adjacents=[f1])
+        c = self._tile(1, 2, player=0, army=2, adjacents=[f2])
+        d = self._tile(2, 2, player=1, army=2, adjacents=[f3])
+        midPath = Path()
+        for tile in (a, b, c, d):
+            midPath.add_next(tile)
+        self.assertIsNone(self._run(self._make_bot([midPath])))
+
+        # A(friendly)->B(enemy)->A(friendly): loops back onto the friendly source tile.
+        f4, f5 = self._fog(23, 21), self._fog(24, 21)
+        loopB = self._tile(5, 5, player=1, army=2, adjacents=[f4, f5])
+        loopPath = Path()
+        for tile in (a, loopB, a):
+            loopPath.add_next(tile)
+        self.assertIsNone(self._run(self._make_bot([loopPath])))
+
+        # MoveListPath whose second move departs from another friendly tile.
+        f6, f7, f8 = self._fog(25, 21), self._fog(26, 21), self._fog(27, 21)
+        mlA = self._tile(8, 8, player=0, army=13)
+        mlB = self._tile(9, 8, player=1, army=2, adjacents=[f6])
+        mlC = self._tile(10, 8, player=0, army=2, adjacents=[f7])
+        mlD = self._tile(11, 8, player=1, army=2, adjacents=[f8])
+        moveListPath = MoveListPath([Move(mlA, mlB), Move(mlC, mlD)])
+        self.assertIsNone(self._run(self._make_bot([moveListPath])))
+
+    def test_rejects_path_only_passing_fog_count_via_duplicate_undiscovered_tile(self):
+        """Two unique undiscovered neighbors shared across three path tiles give raw adjacency count 4 but only 2 unique tiles < length 3."""
+        f1, f2 = self._fog(30, 30), self._fog(31, 30)
+        a = self._tile(3, 3, player=0, army=13)
+        b = self._tile(4, 3, player=1, army=2, adjacents=[f1])
+        c = self._tile(5, 3, player=1, army=2, adjacents=[f1, f2])
+        d = self._tile(6, 3, player=1, army=2, adjacents=[f2])
+        path = Path()
+        for tile in (a, b, c, d):
+            path.add_next(tile)
+
+        move = self._run(self._make_bot([path]))
+
+        self.assertIsNone(move)
+
+    def test_rejects_half_move_when_effective_army_below_cutoff(self):
+        """A half split moves army//2: 13 -> 6 < 12 rejects, 24 -> 12 >= 12 accepts."""
+        f1 = self._fog(40, 40)
+        weakSource = self._tile(1, 9, player=0, army=13)
+        weakDest = self._tile(2, 9, player=1, army=2, adjacents=[f1])
+        weakPath = Path()
+        weakPath.add_next(weakSource)
+        weakPath.add_next(weakDest, move_half=True)
+        self.assertIsNone(self._run(self._make_bot([weakPath])))
+
+        f2 = self._fog(41, 40)
+        strongSource = self._tile(3, 9, player=0, army=24)
+        strongDest = self._tile(4, 9, player=1, army=2, adjacents=[f2])
+        strongPath = Path()
+        strongPath.add_next(strongSource)
+        strongPath.add_next(strongDest, move_half=True)
+        move = self._run(self._make_bot([strongPath]))
+
+        self.assertIsNotNone(move)
+        self.assertIs(strongSource, move.source)
+        self.assertIs(strongDest, move.dest)
+        self.assertTrue(move.move_half)
+
+    def test_selects_valid_forward_path_when_larger_friendly_crossing_path_also_present(self):
+        """A friendly-crossing path with source.army 25 must not shadow a valid forward path with source.army 13."""
+        f1, f2, f3 = self._fog(50, 50), self._fog(51, 50), self._fog(52, 50)
+        badA = self._tile(1, 20, player=0, army=25)
+        badB = self._tile(1, 21, player=0, army=2)
+        badC = self._tile(2, 21, player=1, army=2, adjacents=[f1])
+        badD = self._tile(2, 20, player=1, army=2, adjacents=[f2])
+        badPath = Path()
+        for tile in (badA, badB, badC, badD):
+            badPath.add_next(tile)
+
+        f4, f5, f6 = self._fog(53, 50), self._fog(54, 50), self._fog(55, 50)
+        goodA = self._tile(5, 20, player=0, army=13)
+        goodB = self._tile(6, 20, player=1, army=2, adjacents=[f4])
+        goodC = self._tile(7, 20, player=1, army=2, adjacents=[f5])
+        goodD = self._tile(8, 20, player=1, army=2, adjacents=[f6])
+        goodPath = Path()
+        for tile in (goodA, goodB, goodC, goodD):
+            goodPath.add_next(tile)
+
+        move = self._run(self._make_bot([badPath, goodPath]))
+
+        self.assertIsNotNone(move)
+        self.assertIs(goodA, move.source)
+        self.assertIs(goodB, move.dest)
 
 
 if __name__ == '__main__':

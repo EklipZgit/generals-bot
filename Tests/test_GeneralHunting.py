@@ -617,6 +617,10 @@ class GeneralPredictionTests(TestBase):
         ourPlayer = general.player
 
         rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=536)
+        enemyGeneral = self.move_enemy_general(rawMap, rawMap.At(13, 5), 13, 4)
+        rawMap.At(13, 5).isGeneral = False
+        rawMap.generals[enemyGeneral.player] = None
+        rawMap.players[enemyGeneral.player].general = None
 
         self.enable_search_time_limits_and_disable_debug_asserts()
         simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
@@ -625,7 +629,9 @@ class GeneralPredictionTests(TestBase):
         # simHost.queue_player_moves_str(general.player, '9,10->11,10->11,9->12,9->12,8->13,8->13,4')  # replay line for Human.exe
         # proof: meet the invading stack at 10,9 instead of continuing toward their general.
         # simHost.queue_player_moves_str(ourPlayer, '9,10->10,10->10,9')
-        self.get_debug_render_bot(simHost, ourPlayer)
+        bot = self.get_debug_render_bot(simHost, ourPlayer)
+        bot.armyTracker.valid_general_positions_by_player[enemyGeneral.player].raw[enemyGeneral.tile_index] = True
+
 
         self.begin_capturing_logging()
         simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=10)

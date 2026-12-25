@@ -2689,5 +2689,42 @@ class AllInTests(TestBase):
         self.assertEqual([], committed_turns)
 
 
+    def test_should_all_in_and_hold_enemy_city_when_up_big_on_army(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_all_in_and_hold_enemy_city_when_up_big_on_army___tSfer4S5L---1--658.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_all_in_and_hold_enemy_city_when_up_big_on_army___tSfer4S5L---1--658.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 658, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=658)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 35 turns after turn 658
+        simHost.queue_player_moves_str(enemyGeneral.player, '5,12->4,12  0,9->0,12  6,13->5,13  5,14->5,13->4,13->4,12  2,13->2,12  4,7->4,9  5,7->5,8->4,8->4,9  0,15->1,15->1,12  0,12->0,11->1,11->1,10->9,10->9,11->10,11  6,10->6,9->8,9  10,11->11,11')  # replay moves: zzd_bot EK
+        # simHost.queue_player_moves_str(general.player, '15,11->15,9->13,9->13,10->12,10->12,11->9,11->9,10  12,13->10,13->10,11->9,11->9,10->8,10->8,9  16,6->16,7  18,9->18,10->16,10  16,7->16,8  15,10->16,10->16,8->14,8  8,9->8,10  15,7->15,8->13,8  8,10->7,10  13,8->13,9')  # replay line for Human.exe
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        initialEnemyCities = {c.coords for c in map.players[enemyGeneral.player].cities}
+        allInTurns = []
+
+        def record_all_in():
+            if BotStateQueries.is_all_in(bot) or WinCondition.ContestEnemyCity in bot.win_condition_analyzer.viable_win_conditions:
+                allInTurns.append(simHost.sim.turn)
+
+        simHost.run_between_turns(record_all_in)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=35)
+        self.assertNoFriendliesKilled(map, general)
+
+        self.assertGreater(len(allInTurns), 0, 'expected bot to go all-in / contest enemy cities when +95 army ahead and enemy just took 5th city')
+        heldEnemyCities = [coords for coords in initialEnemyCities if map.At(coords[0], coords[1]).player == general.player]
+        self.assertTrue(
+            winner == general.player or len(heldEnemyCities) > 0,
+            f'expected bot to kill enemy or capture and hold at least one enemy city from {sorted(initialEnemyCities)}, '
+            f'got winner={winner}, heldEnemyCities={heldEnemyCities}, ourCities={[str(c) for c in map.players[general.player].cities]}')
+
+
 # AllIn baseline history
 # 15f 27p 4ig 26-11-17 after all-in incident fixes

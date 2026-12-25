@@ -3356,11 +3356,10 @@ def _get_uncertainty_capture_rating(friendlyPlayers: typing.List[int], path: Til
     """
     # rating = max(0, path.value) ** 0.5
     if isinstance(path, InterceptionOptionInfo):
-        if path.requiredDelay <= 0:
-            # intercepts with no delay are high priority no matter what, and always more important than other intercepts of smaller tile amounts.
-            return 200 - path.length
-        # intercepts with delay MUST not be played this turn.
-        return -200 + path.length
+        if path.requiredDelay > 0:
+            # intercepts with delay MUST not be played this turn.
+            return -200 + path.length
+        return 0.0
 
     if isinstance(path, LaunchPlanOption):
         # A launch route originates on the general, so the generic gen/city-source

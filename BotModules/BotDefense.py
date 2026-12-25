@@ -1808,7 +1808,14 @@ class BotDefense:
                             # threats) return False, so counting only new builds logged "Analysis (0 threats)" and
                             # dropped tiles whose threats were all cached-but-valid. The call is still required for
                             # its side effect (building missing analyses); num now counts included threats.
-                            bot.army_interceptor.ensure_threat_army_analysis(threat)
+                            # The new ArmyInterceptor engine does not need the legacy ArmyAnalyzer for pure
+                            # Econ threats (it burned ~15ms of the INT budget on t708); general/city tails and
+                            # every non-Econ threat still get theirs eagerly. Consumers that do read
+                            # threat.armyAnalysis lazily ensure it themselves.
+                            if (threat.threatType != ThreatType.Econ
+                                    or threat.path.tail.tile.isGeneral
+                                    or threat.path.tail.tile.isCity):
+                                bot.army_interceptor.ensure_threat_army_analysis(threat)
                             num += 1
                         moveEvent.event_name = f'INT @{str(tile)} Analysis ({num} threats)'
                     if num > 0:
@@ -2023,6 +2030,8 @@ class BotDefense:
 
         threatDistMap = None
         for threat in threats:
+            if threat.armyAnalysis is None:
+                bot.army_interceptor.ensure_threat_army_analysis(threat)
             tail = threat.path.tail
             for i in range(force_turns_up_threat_path):
                 if tail is not None:
@@ -2308,6 +2317,8 @@ class BotDefense:
 
         @return:
         """
+        if threat.armyAnalysis is None:
+            bot.army_interceptor.ensure_threat_army_analysis(threat)
         gatherDepth = threat.path.length - 1
         distDict = threat.convert_to_dist_dict()
         tail = threat.path.tail
@@ -2357,6 +2368,9 @@ class BotDefense:
 
         if threat.threatType != ThreatType.Kill:
             return True
+
+        if threat.armyAnalysis is None:
+            bot.army_interceptor.ensure_threat_army_analysis(threat)
 
         if move.dest == threat.path.start.tile or (move.dest == threat.path.start.next.tile and len(threat.armyAnalysis.tileDistancesLookup[1]) == 1):
             return True
@@ -2904,6 +2918,8 @@ class BotDefense:
             printDebug: bool = False
     ) -> typing.Callable[[Tile, typing.Any], typing.Any]:
         """Return an ordering-only leaf priority func for an already-built defensive gather forest."""
+        if threat.armyAnalysis is None:
+            bot.army_interceptor.ensure_threat_army_analysis(threat)
         threatenedTileDistMap = threat.armyAnalysis.aMap
         threatDistMap = threat.armyAnalysis.bMap
         threatDist = threatenedTileDistMap.raw[threat.path.start.tile.tile_index]
@@ -2966,6 +2982,8 @@ class BotDefense:
             printDebug: bool = False
     ) -> typing.Callable[[Tile, typing.Any], typing.Any]:
         """Return an ordering-only leaf priority func for an already-built defensive gather forest."""
+        if threat.armyAnalysis is None:
+            bot.army_interceptor.ensure_threat_army_analysis(threat)
         threatenedTileDistMap = threat.armyAnalysis.aMap
         threatDistMap = threat.armyAnalysis.bMap
         threatDist = threatenedTileDistMap.raw[threat.path.start.tile.tile_index]
@@ -3101,6 +3119,9 @@ class BotDefense:
 
         if potThreat is None:
             return potNegs
+
+        if potThreat.armyAnalysis is None:
+            bot.army_interceptor.ensure_threat_army_analysis(potThreat)
 
         if targetTile is not None and targetTile in potThreat.armyAnalysis.shortestPathWay.tiles:
             return potNegs
@@ -4349,6 +4370,8 @@ class BotDefense:
 
     @staticmethod
     def set_defensive_blocks_against(bot: EklipZBot, threat: ThreatObj):
+        if threat.armyAnalysis is None:
+            bot.army_interceptor.ensure_threat_army_analysis(threat)
         for threatPathTile in threat.path.tileList:
             if threatPathTile.player != bot.player.index or threatPathTile.army < 3:
                 continue

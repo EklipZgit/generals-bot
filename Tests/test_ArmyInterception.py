@@ -2983,33 +2983,18 @@ setting bestInterceptTable[dist 1]:
         self.assertEqual(simHost.sim.sim_map.GetTile(10, 15).army, playerMap.GetTile(10, 15).army,
                          '10,15 is visible to the bot - its view must match the true map')
 
-        # Record each committed defense-intercept move (the 'def int move against' info line is
-        # emitted only when the intercept branch actually commits, not when it defers).
-        # The real stack marches 10,15->14,5 at our general over these turns, so the FIRST
-        # interception decision must come from the big end-of-round options - the 16,8 merge
-        # route or the 13,5 stack - never the short per-turn-value tap out of 14,8 that the
-        # live game wasted on a phantom threat. Subsequent commits are the same plan executing
-        # (the merged army walks 15,8->14,8->14,9...), so only the first commit is asserted.
-        interceptMoves = []
+        # Both a direct intercept and a banked fallback can submit the opening move.
+        # Assert the submitted source even when defense uses the banked fallback.
+        simHost.set_move_assertions([
+            ([(16, 8), (13, 5)], None),
+        ], general.player)
         # Also directly exercise the defense-intercept fallback selection: when the expansion
         # plan's selected_option is not an intercept, get_defense_path_option_from_options_if_available
         # walks intercept_options itself. The live bug lived there - it ranked options by
         # econValue/turns and picked the short tap. Force that path and assert its choice.
         fallbackChoices = []
 
-        def record_interception_moves():
-            # sim.moves holds this turn's just-decided queued move; moves_history[-1] would be
-            # the previous turn's executed move, which does not pair with this turn's info lines.
-            mv = simHost.sim.moves[general.player]
-            if mv is not None:
-                tookIntercept = False
-                for line in bot.viewInfo.infoLines:
-                    if 'def int move against' in line and 'DEFERRED' not in line:
-                        tookIntercept = True
-                        break
-                if tookIntercept:
-                    interceptMoves.append((simHost.sim.turn, mv.source.x, mv.source.y, mv.dest.x, mv.dest.y))
-
+        def record_fallback_choice():
             threat = bot.dangerAnalyzer.fastestThreat
             if threat is None or bot.expansion_plan is None:
                 return
@@ -3030,19 +3015,11 @@ setting bestInterceptTable[dist 1]:
             if interceptPath is not None:
                 fallbackChoices.append((simHost.sim.turn, interceptPath.start.tile.x, interceptPath.start.tile.y))
 
-        simHost.run_between_turns(record_interception_moves)
+        simHost.run_between_turns(record_fallback_choice)
 
         self.begin_capturing_logging()
         winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=13)
         self.assertNoFriendliesKilled(map, general)
-
-        self.assertGreater(len(interceptMoves), 0, 'expected at least one committed interception while the real stack marches 10,15->14,5')
-        turn, sourceX, sourceY, destX, destY = interceptMoves[0]
-        self.assertIn(
-            (sourceX, sourceY),
-            [(16, 8), (13, 5)],
-            f't{turn} first intercept move {sourceX},{sourceY}->{destX},{destY} should come from the '
-            f'16,8 merge route or the 13,5 stack (highest end-of-round value), not a short per-turn-value tap')
 
         self.assertGreater(len(fallbackChoices), 0, 'expected the fallback intercept-option selection to run against the marching stack threat')
         turn, fbX, fbY = fallbackChoices[0]
@@ -3374,6 +3351,98 @@ setting bestInterceptTable[dist 1]:
                                                            'and estimate that counter army appropriately to determine that 2 extra moves for 10 more army in the push is super worth it. '
                                                            'The crux there is that we need flow expansion to expect to have to sink extra army down mid so that it cant assume it can cap rest of round with the 35 on 7,15')
 
+    def test_should_not_intercept_when_capping_is_better(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/dont_split_leafmoves_that_dont_make_sense_to_split___OvhwvdaHB---0--75.txtmap'
+        trueMapFile = 'GameContinuationEntries/dont_split_leafmoves_that_dont_make_sense_to_split___OvhwvdaHB---0--75.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 75, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=75)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 30 turns after turn 75
+        # simHost.queue_player_moves_str(general.player, '10,4->10,5z  10,4->7,4->8,4->8,5->8,4  10,5->9,5  8,4->9,4->9,7->7,7->7,8->7,9z  7,8->6,8  12,2->11,2->11,0->8,0->8,2  7,8->6,8  8,1->7,1  9,3->8,3  8,2->7,2z  8,2->8,3')  # replay line for Human.exe
+        simHost.queue_player_moves_str(enemyGeneral.player, '4,7->4,6->5,6->5,2->8,2->8,3->7,3->7,4  2,7->4,7  none  4,7->4,5->3,5->3,4->4,4  2,7->4,7->4,8->6,8  none  7,10->8,10  6,10->6,11  4,10->4,11')  # replay moves: asdfgg
+        # Proof: keep the first split at home, then send the whole forward stack down the capture line.
+        # simHost.queue_player_moves_str(general.player, '10,4->10,5z  10,5->10,6->9,6->9,7->8,7')
+        enemyLine = [(9, 6), (10, 7), (9, 7), (10, 8), (8, 7), (9, 8)]
+        # simHost.set_move_assertions([
+        #     ((10, 4), (10, 5)),
+        #     (10, 6),
+        #     (None, enemyLine),
+        #     (None, enemyLine),
+        #     (None, enemyLine),
+        # ], general.player)
+        self.get_debug_render_bot(simHost, general.player)
+
+        self.begin_capturing_logging()
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=5)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertTileDifferentialGreaterThan(2, simHost, 'capture the enemy line instead of chasing the invading stack')
+
+    def test_should_gather_enough_to_intercept_and_recapture(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_gather_enough_to_intercept_and_recapture___9rCt3OpS_---1--875.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_gather_enough_to_intercept_and_recapture___9rCt3OpS_---1--875.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 875, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=875)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 16 turns after turn 875
+        simHost.queue_player_moves_str(enemyGeneral.player, '15,4->14,4->14,6->11,6->11,7->10,7->10,8->9,8->9,10->5,10')  # replay moves: zzd_bot EK
+        # simHost.queue_player_moves_str(general.player, '6,15->10,15->10,8->10,10  11,14->11,13  10,10->10,12')  # replay line for Human.exe
+        # Proof: gather toward the cut-off, then retake the enemy's trail with the surviving stack.
+        # simHost.queue_player_moves_str(general.player, '4,17->4,15->8,15->8,14->9,14->9,13->10,13->10,12->9,12->9,10')
+        simHost.set_move_assertions([
+            ((4, 17), (4, 16)), (4, 15),
+            (5, 15), (6, 15), (7, 15), (8, 15),
+            (8, 14), (9, 14), (9, 13), (10, 13),
+        ], player=general.player)
+        self.get_debug_render_bot(simHost, general.player)
+
+        self.begin_capturing_logging()
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=14)
+        self.assertNoFriendliesKilled(map, general)
+        recaptured = map.GetTile(9, 10)
+        self.assertEqual(general.player, recaptured.player, 'retake the southern attack trail by turn 889')
+        self.assertGreater(recaptured.army, 100, 'leave enough army to continue recapturing')
+
+    def test_should_delay_intercept_instead_of_chasing_upward(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_delay_intercept_instead_of_chasing_upward___9rCt3OpS_---1--885.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_delay_intercept_instead_of_chasing_upward___9rCt3OpS_---1--885.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 885, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=885)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 12 turns after turn 885
+        simHost.queue_player_moves_str(enemyGeneral.player, '9,8->9,10->3,10->3,12->5,12')  # replay moves: zzd_bot EK
+        # simHost.queue_player_moves_str(general.player, '10,9->10,8->10,10  11,14->11,13  10,10->10,12->9,12->9,11z  9,12->9,14  2,17->1,17  4,17->4,16')  # replay line for Human.exe
+        # Proof: hold the 103 until the attack direction is visible, then trade into the moving column.
+        # simHost.queue_player_moves_str(general.player, 'none  10,9->9,9')
+        simHost.set_move_assertions([None, ((10, 9), (9, 9))], player=general.player)
+        stack = map.GetTile(10, 9)
+
+        def assert_stack_waits_for_enemy() -> None:
+            if simHost.sim.turn == 885:
+                move = simHost.sim.moves[general.player]
+                self.assertTrue(
+                    move is None or move.source != stack,
+                    f'turn 885: hold the 10,9 stack until the enemy commits, got {move}',
+                )
+
+        simHost.run_between_turns(assert_stack_waits_for_enemy)
+        self.get_debug_render_bot(simHost, general.player)
+        self.begin_capturing_logging()
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=2)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertLessEqual(map.GetTile(9, 10).army, 35, 'the delayed attack should strip most of the invading army')
+
 # ArmyInterception baseline history
 # 22-12 with everything bad
 # 11f 19p - hacked defense intercept
@@ -3394,3 +3463,11 @@ setting bestInterceptTable[dist 1]:
 # 88f 131p 6s, 5 min 24s - with the claude fable 5 tweak to the something cone of allowedSearchRegion or whatever
 # 107f 133p 5ig 26-12-21 pre-change baseline before intercept wave/valuation rework (methods: 63f 63p 5ig, subtests: 44f 70p 0ig)
 # 116f 124p 5ig 26-12-21 after intercept wave/valuation rework (methods: 66f 60p 5ig, subtests: 50f 64p 0ig; 2a deadline split, 2b euclid-gate removal, max-blocked valuation, launch corridor subtraction; fixed 5, broke 8)
+# 100f 140p 6ig 26-12-24 before interception wave follow-up (master 558bf48)
+# 100f 140p 6ig 26-12-24 after wave caching, diagnostic cleanup, and t368 assertion correction
+# 103f 139p 5ig 26-12-24 before V2 intercept branch coverage trial
+# 110f 131p 6ig 26-12-24 with V2 50% intercept branch coverage trial
+# 108f 135p 6ig 26-12-24 after concrete contact, gather sources, and immediate hits
+# 109f 134p 6ig 26-12-24 with late speculative-contact gate trial
+# 108f 135p 6ig 26-12-24 with backward wave and late speculative-contact gate trial
+# 113f 130p 6ig 26-12-24 with expansion-only intercept valuation and queue-turn pricing trial

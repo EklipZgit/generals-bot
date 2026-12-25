@@ -272,6 +272,36 @@ class ArmyInterceptionV2UnitTests(TestBase):
             if entry.candidate is tied_candidate)
         self.assertLess(first_position, tied_position)
 
+    def test_should_only_certify_contact_on_the_concrete_branch(self) -> None:
+        """A possible east move must not certify a catch of the southbound path."""
+        map_file = (
+            'GameContinuationEntries/'
+            'should_delay_intercept_instead_of_chasing_upward___9rCt3OpS_---1--885.txtmap')
+        map, general, enemy_general = self.load_map_and_generals(
+            map_file, 885, fill_out_tiles=True)
+        interceptor = self.get_interceptor(
+            map, general, enemy_general, useDebugLogging=False)
+        route = Path.from_string(map, '10,9->10,8')
+        tracker = OpponentTracker(map)
+        tracker.analyze_turn(enemy_general.player)
+        turns_left = 15
+        for branch, expected in (
+            ('9,8->9,9->9,10->9,11->9,12->9,13->9,14->10,14->11,14', 1000),
+            ('9,8->10,8->10,9->10,10->10,11->10,12', 1),
+        ):
+            with self.subTest(branch=branch):
+                threat = self.build_threat(map, Path.from_string(map, branch))
+                # Hold the possible-position layer fixed while changing the concrete path.
+                threat.armyAnalysis.tileDistancesLookup[1] = [map.At(10, 8), map.At(9, 9)]
+                plan = ArmyInterception(interceptor._determine_threat_values([threat], turns_left), [])
+                region = interceptor.v2.build_allowed_search_region(plan)
+                reach = interceptor.v2.build_threat_reach_matrix(plan, turns_left, turns_left, {}, region)
+                context = interceptor.v2._build_native_eval_context(plan, reach, turns_left, tracker, None, [])
+                v1 = interceptor._get_result_of_executing_paths_to_intercept_point(plan, threat, route, turns_left)
+                v2 = interceptor.v2._native_collision_sim(context, context.threat_eval_data[0], route.tileList)
+                self.assertEqual(expected, v1.worst_case_intercept_turn)
+                self.assertEqual(expected, v2.worst_case_intercept_turn)
+
     def test_should_collect_city_army_after_round_end_before_general_intercept(
         self,
     ) -> None:

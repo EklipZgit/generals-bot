@@ -3396,3 +3396,29 @@ bot_target_player=1
         winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=27)
         self.assertNoFriendliesKilled(map, general)
 
+    def test_should_push_through_enemy_army_in_flank_corridor(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_push_through_enemy_army_in_flank_corridor___jHDEUAhRQ---1--441.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_push_through_enemy_army_in_flank_corridor___jHDEUAhRQ---1--441.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 441, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=441)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 4 turns after turn 441
+        simHost.queue_player_moves_str(enemyGeneral.player, '10,8->11,8->11,10')  # replay moves: dust
+        # simHost.queue_player_moves_str(general.player, '11,11->11,10->11,11->12,11->11,11')  # replay line for Human.exe
+        # proof: press through the corridor before turning into enemy land.
+        # simHost.queue_player_moves_str(general.player, '11,11->11,8->10,8')
+        self.get_debug_render_bot(simHost, general.player)
+        simHost.set_move_assertions([
+            ((11, 11), (11, 10)),
+            (11, 9),
+            (11, 8),
+            (10, 8),
+        ])
+
+        self.begin_capturing_logging()
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=4)
+        self.assertNoFriendliesKilled(map, general)

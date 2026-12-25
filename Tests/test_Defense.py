@@ -3982,46 +3982,6 @@ class DefenseTests(TestBase):
         simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=12)
         self.assertNoFriendliesKilled(map, general)
 
-
-# Defense baseline history (counts may include subtests in older entries)
-# 31f - 62p - 4skip
-
-# 36-69-5 as of tweaking chokes and honoring allowNonChoke
-# 31-74-5 reverted chokeWidth reduction to -2 from -1, which i'm like 100% sure is wrong but it makes the 'one too far' tests pass, lmao.
-# 50-55 if i switch to gathering to shortest pathway tiles with pathwidth offset
-# 34-71
-# 57-49 with chokewidth -1 instead of -2 and the choke defense changes in place
-# 53-53
-# 63f-26p-9skip after everything fucked by intercept
-# 44f-45p-5skip fixed assertion float rounding failures by casting to int lol
-# 59f 66p 5s with i think broken stuff as far as priority offset goes
-# 58f, 72p, 5s with fix to intercept overriding defense
-# 56f, 74p, 5s with another ^
-# 53f, 77p, 5s still more tweaks to ^
-# 58f, 72p, 5s LITERALLY THE SAME CODE AS ^
-# 77f, 64p, 5s after fucking with the intercept instead of chokewidth in distDict and changing the gather-leaf-defense-move-priority-order which needs to be fixed,
-#         see test test_should_wait_to_gather_tiles_that_are_in_the_shortest_pathway_for_last (?) above. TODO
-# 88f, 60p, 2s after hating my life. Intercept still fucking things up pretty sure
-# 97f, 54p, 5s after still hating my life, un-broke the threat dist stuff (but it may be wrong).
-# 94f, 57p, 5s
-# 82f, 74p, 5s after preventing gather
-# 91f, 68p, 4s after fixing iterative gather bug? lol? wtf?
-# 73f, 91p, 5s after idk things that have happened and adding 5 new tests. Also pruning the bad distDict entries that one would never want to gather to, I guess
-
-# 78f 92p with the flipThingy - 0 instead of - 1, hybrid int, new defense move prio (with root dist base)
-# 76f 94p ^ but with flipThingy = 1
-# 82f 88p ^ with intercept def hybrid fixed so it actually triggers
-# 85f 85p ^ but flipthingy 0 again
-# 82f 88p ^ reverted
-# 98f 74p threatDist and depthDist swapped
-# 87f 84p realDist moved first
-# 84f 124p 4ig nextTileDepthDist + bMap[nextTile] as priority heuristic for defense, plus some choke tweaks
-# 83f 146p 4ig idk been a million changes since then. New priority? Idfk.
-# 77f 151p 5ig idk still, probably just fixed map loader issues.
-# 81f 150p 5ig 26-07-07 idk
-
-# 65f 90p 5ig 26-12-04 after checking pruned general-defense deadlines before waiting
-
     def test_should_expand_defensively_instead_of_getting_self_killed(self):
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
         mapFile = 'GameContinuationEntries/should_expand_defensively_instead_of_getting_self_killed___gztsKwfEb---1--432.txtmap'
@@ -4111,3 +4071,47 @@ class DefenseTests(TestBase):
         self.begin_capturing_logging()
         simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=1)
         self.assertNoFriendliesKilled(map, general)
+
+# Defense baseline history (counts may include subtests in older entries)
+# 31f - 62p - 4skip
+
+# 36-69-5 as of tweaking chokes and honoring allowNonChoke
+# 31-74-5 reverted chokeWidth reduction to -2 from -1, which i'm like 100% sure is wrong but it makes the 'one too far' tests pass, lmao.
+# 50-55 if i switch to gathering to shortest pathway tiles with pathwidth offset
+# 34-71
+# 57-49 with chokewidth -1 instead of -2 and the choke defense changes in place
+# 53-53
+# 63f-26p-9skip after everything fucked by intercept
+# 44f-45p-5skip fixed assertion float rounding failures by casting to int lol
+# 59f 66p 5s with i think broken stuff as far as priority offset goes
+# 58f, 72p, 5s with fix to intercept overriding defense
+# 56f, 74p, 5s with another ^
+# 53f, 77p, 5s still more tweaks to ^
+# 58f, 72p, 5s LITERALLY THE SAME CODE AS ^
+# 77f, 64p, 5s after fucking with the intercept instead of chokewidth in distDict and changing the gather-leaf-defense-move-priority-order which needs to be fixed,
+#         see test test_should_wait_to_gather_tiles_that_are_in_the_shortest_pathway_for_last (?) above. TODO
+# 88f, 60p, 2s after hating my life. Intercept still fucking things up pretty sure
+# 97f, 54p, 5s after still hating my life, un-broke the threat dist stuff (but it may be wrong).
+# 94f, 57p, 5s
+# 82f, 74p, 5s after preventing gather
+# 91f, 68p, 4s after fixing iterative gather bug? lol? wtf?
+# 73f, 91p, 5s after idk things that have happened and adding 5 new tests. Also pruning the bad distDict entries that one would never want to gather to, I guess
+
+# 78f 92p with the flipThingy - 0 instead of - 1, hybrid int, new defense move prio (with root dist base)
+# 76f 94p ^ but with flipThingy = 1
+# 82f 88p ^ with intercept def hybrid fixed so it actually triggers
+# 85f 85p ^ but flipthingy 0 again
+# 82f 88p ^ reverted
+# 98f 74p threatDist and depthDist swapped
+# 87f 84p realDist moved first
+# 84f 124p 4ig nextTileDepthDist + bMap[nextTile] as priority heuristic for defense, plus some choke tweaks
+# 83f 146p 4ig idk been a million changes since then. New priority? Idfk.
+# 77f 151p 5ig idk still, probably just fixed map loader issues.
+# 81f 150p 5ig 26-07-07 idk
+
+# 65f 90p 5ig 26-12-04 after checking pruned general-defense deadlines before waiting
+# 94f 164p 5ig 26-12-24 before V2 intercept branch coverage trial
+# 93f 165p 5ig 26-12-24 with V2 50% intercept branch coverage trial
+# 96f 162p 5ig 26-12-24 after concrete contact, gather sources, and immediate hits
+# 99f 159p 5ig 26-12-24 with late speculative-contact gate trial
+# 104f 154p 5ig 26-12-24 with expansion-only intercept valuation and queue-turn pricing trial

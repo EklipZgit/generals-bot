@@ -104,6 +104,15 @@ friendly land, however, part of that recapture budget can instead represent
 tiles the inbound enemy is about to capture before the collision; an
 ownership-only contiguity bound must not zero those future recaptures.
 
+Interception value is the damage a plan removes from the enemy's best
+remaining play, not the damage it could block if they willingly fight.
+A branch worth at least half the best enemy v/t can invalidate a catch
+until the bot can show a timed response to it. Different continuations
+can count once the enemy direction is visible and there is still time to
+respond. Compare the credit that remains with captures we must give up to
+spend the same turns; arriving after the damage is done earns no credit
+for preventing it.
+
 Projected launch follow-up captures obey the same army-capacity rule. They are
 captures by the moving lead army, not free map-wide income: after the concrete
 route, each capture must leave one army behind and defeat the next defender.

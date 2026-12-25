@@ -294,6 +294,8 @@ class FlowTurnsEntry:
     """For gather entries, the island contributing the most movable army on this gather path."""
     primary_army_source_spent: float = 0.0
     """Movable army contributed by primary_army_source_island_id on this gather path."""
+    enemy_captures: int = 0
+    """How many of this entry's capture-path turns capture enemy tiles; freed-turn pricing never taxes them."""
 
 
 @dataclass(slots=True)
@@ -2348,6 +2350,7 @@ class ArmyFlowExpanderV2:
         included_friendly_nodes = []
         incomplete_friendly_island_id = None
         incomplete_friendly_tile_count = 0
+        current_enemy_captures = 0
 
         # Turn 0 represents the initial border state (no capture yet)
         lookup[0] = FlowTurnsEntry(
@@ -2431,6 +2434,12 @@ class ArmyFlowExpanderV2:
                         current_econ_value += priority_value
                     # Regular capture (enemy or neutral)
                     current_army_cost += self._get_tile_army(tile)
+                    # Tests/test_Expansion.py::ExpansionTests.test_should_cap_enemy_tiles_with_frontline_armies_instead_of_gathering_over_1s:
+                    # count each turn spent capturing enemy land (any non-neutral, non-friendly
+                    # team - target team or any enemy team in FFA) so freed-turn pricing never
+                    # taxes enemy-capture turns as excess/wasted turns.
+                    if island.team != -1 and island.team != self.team:
+                        current_enemy_captures += 1
 
                     if island.team == self.target_team:
                         # Enemy island capture
@@ -2485,7 +2494,8 @@ class ArmyFlowExpanderV2:
                     incomplete_friendly_island_id=incomplete_friendly_island_id,
                     incomplete_friendly_tile_count=incomplete_friendly_tile_count,
                     incomplete_target_island_id=island.unique_id if island.tile_count > i else None,
-                    incomplete_target_tile_count=island.tile_count - i
+                    incomplete_target_tile_count=island.tile_count - i,
+                    enemy_captures=current_enemy_captures
                 )
                 if OUTPUT_KNAPSACK_TEST_REPRO_LOGS or self._is_diag_border_pair(border_pair):
                     logbook.info(f"CAPTURES: {self._diag_border_pair_anchor(border_pair)}  (cur {self._diag_island_anchor(island)}) - Adding capture entry @{tile} for turn {current_turn} with econ value {current_econ_value:.2f}, army cost {current_army_cost}, "
@@ -3257,6 +3267,7 @@ class ArmyFlowExpanderV2:
                             incomplete_friendly_tile_count=capture_entry.incomplete_friendly_tile_count,
                             incomplete_target_island_id=capture_entry.incomplete_target_island_id,
                             incomplete_target_tile_count=capture_entry.incomplete_target_tile_count,
+                            enemy_captures=capture_entry.enemy_captures,
                         )
                         combined_value_density = (capture_econ_value / turns
                                                 if turns > 0 else 0.0)
@@ -3610,6 +3621,11 @@ class ArmyFlowExpanderV2:
     ) -> tuple[int | None, float]:
         """Return the dominant friendly army-pool key and movable spend for freed-turn pricing."""
         gather_flow_nodes = enriched.gather_entry.included_friendly_flow_nodes
+        # Tests/test_Expansion.py::ExpansionTests.test_should_cap_enemy_tiles_with_frontline_armies_instead_of_gathering_over_1s:
+        # a partial-spend capture (e.g. a 1-turn stub with required_army=2 off a 9-army tile)
+        # must report army_spent=2.0, not the whole gather pool 8.0, so it cannot serve as the
+        # full-deployment baseline that excuses a full-deploy capture plan's excess turns.
+        required_army = float(enriched.capture_entry.required_army)
         if gather_flow_nodes:
             # Tests/test_FlowExpansion.py::FlowExpansionTests.test_should_expand_sanely_till_end_of_round:
             # the deepest upstream node may only be a conduit 1/2 chain feeding the real
@@ -3617,7 +3633,7 @@ class ArmyFlowExpanderV2:
             # adding those inefficient upstream gathers cannot escape freed-turn pricing.
             if enriched.gather_entry.primary_army_source_island_id is not None:
                 return (enriched.gather_entry.primary_army_source_island_id,
-                        enriched.gather_entry.primary_army_source_spent)
+                        min(enriched.gather_entry.primary_army_source_spent, required_army))
 
             # Compatibility fallback for hand-built lookup entries in lightweight unit tests;
             # generated gather entries carry exact primary-source metadata from Phase 2.
@@ -3631,10 +3647,10 @@ class ArmyFlowExpanderV2:
                     best_island = flow_node.island
                     best_contribution = contribution
             if best_island is not None:
-                return best_island.unique_id, float(best_contribution)
+                return best_island.unique_id, min(float(best_contribution), required_army)
 
             island = gather_flow_nodes[-1].island
-            return island.unique_id, float(min(island.sum_army, enriched.gather_entry.gathered_army))
+            return island.unique_id, float(min(island.sum_army, enriched.gather_entry.gathered_army, enriched.capture_entry.required_army))
         island = self.island_builder.tile_islands_by_unique_id.get(friendly_island_id)
         if island is None:
             return None, 0.0
@@ -3886,6 +3902,7 @@ class ArmyFlowExpanderV2:
         # army can serve as each other's shortest-plan baseline.
         army_source_keys: list[int | None] = []
         army_spents: list[float] = []
+        enemy_captures_list: list[int] = []
         # Track which items are external options (index -> True)
         is_external_item: dict[int, bool] = {}
         # Tests/test_Expansion.py::ExpansionTests.test_should_bound_flow_expansion_work_at_round_start_in_large_ffa:
@@ -3990,7 +4007,7 @@ class ArmyFlowExpanderV2:
                         low_density_count += 1
                     if price_active:
                         key, spent = self._get_flow_entry_army_source(enriched, lookup_table.border_pair.friendly_island_id)
-                        pricing_baselines.append(GenericTilePlanOption(enriched, weight, frozenset(), econ, key, spent))
+                        pricing_baselines.append(GenericTilePlanOption(enriched, weight, frozenset(), econ, key, spent, enriched.capture_entry.enemy_captures))
                     continue
                 items.append(enriched)
                 groups.append(group_idx)
@@ -4026,6 +4043,7 @@ class ArmyFlowExpanderV2:
                     key, spent = None, 0.0
                 army_source_keys.append(key)
                 army_spents.append(spent)
+                enemy_captures_list.append(enriched.capture_entry.enemy_captures)
                 if diag_lookup:
                     logbook.warning(
                         f"FE_DIAG_MKCP_ITEM {self._diag_border_pair_anchor(lookup_table.border_pair)}: "
@@ -4060,7 +4078,7 @@ class ArmyFlowExpanderV2:
                         low_density_count += 1
                     if price_active and 0 <= weight <= turn_budget:
                         key, spent = self._get_external_option_army_source(ext_opt)
-                        pricing_baselines.append(GenericTilePlanOption(ext_opt, weight, frozenset(), econ, key, spent))
+                        pricing_baselines.append(GenericTilePlanOption(ext_opt, weight, frozenset(), econ, key, spent, sum(1 for tile in ext_opt.tile_set if tile.player != -1 and self.map.team_ids_by_player_index[tile.player] != self.team)))
                     continue
                 idx = len(items)
                 items.append(ext_opt)
@@ -4121,6 +4139,7 @@ class ArmyFlowExpanderV2:
                     key, spent = None, 0.0
                 army_source_keys.append(key)
                 army_spents.append(spent)
+                enemy_captures_list.append(sum(1 for tile in ext_opt.tile_set if tile.player != -1 and self.map.team_ids_by_player_index[tile.player] != self.team))
                 if self.log_debug:
                     logbook.warning(
                         f"FE_DIAG_MKCP_EXTERNAL group={ext_opt.group_id} weight={ext_opt.turns} "
@@ -4234,7 +4253,8 @@ class ArmyFlowExpanderV2:
                             tileSet=item_tile_sets[index],
                             econValue=econ_values[index],
                             army_source_key=army_source_keys[index],
-                            army_spent=army_spents[index])
+                            army_spent=army_spents[index],
+                            enemy_captures=enemy_captures_list[index])
                         for index, item in enumerate(items)
                     ]
                 self.last_knapsack_options_before_prune = len(tile_plan_options)

@@ -1,0 +1,61 @@
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+M                                       M    M    M              M              a1   a1
+                    M    M    M         M    M         a1   M              a1   a1   a1
+               M    M                             a1   a1   M              a1   a2   a2
+     M         M                   M         a1   a1   a1   a2   a2   C42  a2   a2   a2   M
+M    M                                       a1   a1   a2   a2   a2   a2   a2   M    a2   a2
+                              M         a1   a1   a2   M    a2   M    a2   M    M    a2   a2
+                              M    a1   a1   a1   M    M    a3   a2   a2   a2   a2   aG22 a2
+C42  M    C49       a1   a1   a1   a2   a1   a1   a1   a1   a11  a2   a2   a2   a3   M    M
+                    M         a1   M    a2   a2   a2   a2   a2   a2   M    a3   M    M
+M                   C42            M    a1   a1   a1   a2   a2   a2        M
+          M    M                        a1   C46       b2   b1   b2   C47            b2   C46
+                    M                   M         M         b2   b2        b2   b2   b2
+     M              M    M         M    M    M                   b2   M         C47  b2   b2
+                    C42                                     M    b2   M    M    b1   b1   b1
+               M    M                   b1   b1   M         b1   b12  b4   b12  b1   b1   b1
+     C42                 M    M              b2   M    b1   b1   b2   b2   b2   M    b1   b1
+               M    M         M    M    b2   b2   b1   b1   b2   b2   b2   b2   M    b1   b1
+     M         C49                                M    b1   b1   b2   M    b2   b2   b2   C42
+                                   M                   b2   b1   M    b2   b21  b2   b2
+                         M                   M         b2   M    b1   b1   bG9  b3   b1   b2
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+turn=173
+player_index=1
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=0
+mode=1v1
+aUsername=pattekmaxe
+aStars=42
+aScore=147
+aTiles=73
+aStandingArmy=74
+aCityCount=1
+aGeneral=17,6
+aDead=False
+aLeftGame=False
+aLeftGameTurn=-1
+aAggressionFactor=165.0
+aDelta25Tiles=15
+aDelta25Score=37
+aCityGainedTurn=0
+aCityLostTurn=0
+aLastSeenMoveTurn=146
+aKnowsKingLocation=False
+bUsername=Human.exe
+bStars=77
+bScore=149
+bTiles=62
+bStandingArmy=87
+bCityCount=1
+bGeneral=15,19
+bDead=False
+bLeftGame=True
+bLeftGameTurn=335
+bAggressionFactor=0
+bDelta25Tiles=13
+bDelta25Score=37
+bCityGainedTurn=0
+bCityLostTurn=0
+bLastSeenMoveTurn=173
+bKnowsKingLocation=False

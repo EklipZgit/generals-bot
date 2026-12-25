@@ -203,6 +203,64 @@ aG1  a3   b1   bG1
         self.assertEqual(big_island.unique_id, key)
         self.assertEqual(17.0, spent)
 
+    def test_army_source__caps_gather_pool_spend_by_capture_required_army(self):
+        """Tests/test_Expansion.py::ExpansionTests.test_should_cap_enemy_tiles_with_frontline_armies_instead_of_gathering_over_1s:
+        a partial-spend capture (required_army=2 off a 9-army pool) must report army_spent=2.0,
+        not the whole 8.0 gather pool, so it cannot baseline a full-deploy capture plan."""
+        mapData = """
+|    |    |    |
+aG1  a3   b1   bG1
+|    |    |    |
+        """
+        map, general, enemyGeneral = self.load_map_and_generals_from_string(mapData, 250, player_index=1, fill_out_tiles=True)
+        expander = ArmyFlowExpanderV2(map)
+
+        big_tile = Tile(10, 10, player=general.player, army=9, tileIndex=900)
+        big_island = TileIsland([big_tile], expander.team, overrideUniqueId=9100)
+        gather_nodes = (
+            IslandFlowNode(big_island, 0),
+        )
+        capture_entry = FlowTurnsEntry(
+            turns=1,
+            required_army=2,
+            econ_value=1.0,
+            army_remaining=0,
+            gathered_army=0,
+            included_friendly_flow_nodes=tuple(),
+            included_target_flow_nodes=tuple(),
+            incomplete_friendly_island_id=None,
+            incomplete_friendly_tile_count=0,
+            incomplete_target_island_id=None,
+            incomplete_target_tile_count=0,
+        )
+        gather_entry = FlowTurnsEntry(
+            turns=0,
+            required_army=0,
+            econ_value=0.0,
+            army_remaining=0,
+            gathered_army=8,
+            included_friendly_flow_nodes=gather_nodes,
+            included_target_flow_nodes=tuple(),
+            incomplete_friendly_island_id=None,
+            incomplete_friendly_tile_count=0,
+            incomplete_target_island_id=None,
+            incomplete_target_tile_count=0,
+            primary_army_source_island_id=big_island.unique_id,
+            primary_army_source_spent=8.0,
+        )
+        enriched = EnrichedFlowTurnsEntry(
+            capture_entry=capture_entry,
+            gather_entry=gather_entry,
+            gather_index=0,
+            turns=1,
+            combined_value_density=1.0,
+        )
+
+        key, spent = expander._get_flow_entry_army_source(enriched, friendly_island_id=-1)
+
+        self.assertEqual(big_island.unique_id, key)
+        self.assertEqual(2.0, spent)
+
     def test_army_source__move_list_path_uses_largest_run_start(self):
         """A small first move must not hide the main army used by a multi-run external."""
         mapData = """

@@ -1243,3 +1243,36 @@ class OpponentTrackerTests(TestBase):
         with self.subTest(turn=148):
             self.assertGreaterEqual(pool148, 0,
                                     f't148 reveal of bG14 must not manufacture negative fog army; got fog {fog148}, city {city148}')
+
+    def test_should_discount_inferred_city_gathering_across_round_bonus(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_discount_inferred_city_gathering_across_round_bonus___Aaoh4NvjX---0--849.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_discount_inferred_city_gathering_across_round_bonus___Aaoh4NvjX---0--849.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 849, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=849)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True, botInitOnly=True)
+        # replay moves for the 1 turns after turn 849
+        simHost.queue_player_moves_str(general.player, 'None')  # this accounting repro does not depend on the bot's move selection
+        # simHost.queue_player_moves_str(general.player, '8,6->8,5')  # replay line for Human.exe
+        simHost.queue_player_moves_str(enemyGeneral.player, '4,4->3,4')  # replay moves: zzd_bot EK
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        statsBefore = bot.opponent_tracker.get_current_cycle_stats_by_player(enemyGeneral.player)
+        fogArmyBefore = statsBefore.approximate_fog_army_available_total
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=1)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertIsNone(winner)
+
+        stats = bot.opponent_tracker.get_current_cycle_stats_by_player(enemyGeneral.player)
+        self.assertLess(stats.approximate_fog_army_available_total - fogArmyBefore, 100,
+                        'round rollover must not treat every inferred fog move as fully efficient city gathering')
+        self.assertLess(stats.approximate_fog_army_available_total, 250,
+                        'the discounted city carry must not re-inflate the legacy overcredited pre-rollover fog pool back toward its old maximum')
+        self.assertGreater(stats.approximate_fog_city_army, 80,
+                           'ungathered or still-traversing city army must remain in the city pool instead of being carried wholesale into mobile fog army')

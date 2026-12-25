@@ -666,6 +666,7 @@ class BotGatherOps:
                     return BotRepetition.move_half_on_repetition(bot, move, 6, 4)
                 else:
                     logbook.info("NO MOVE WAS RETURNED FOR timing_gather?????????????????????")
+
         else:
             bot.finishing_exploration = True
             bot.viewInfo.add_info_line("finishExp=True in timing_gather because outside cycle...?")

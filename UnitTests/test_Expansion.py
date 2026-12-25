@@ -305,7 +305,7 @@ bot_target_player=1
             playerMap.At(15, 11))
 
         remainingCycleTurns = 21
-        option = BotExpansionOps.build_first25_expansion_knapsack_option(
+        option = BotExpansionOps.build_first25_expansion_knapsack_options(
             bot, remainingCycleTurns, set(), timeLimit=0.2)
 
         self.assertIsNotNone(option)

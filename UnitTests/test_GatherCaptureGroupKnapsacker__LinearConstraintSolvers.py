@@ -351,6 +351,28 @@ class GatherCaptureGroupKnapsackerLinearConstraintSolverTests(unittest.TestCase)
         self.assertEqual(sorted(cp_sat_result.chosen_items), sorted(existing_solver_result.chosen_items))
         self.assertEqual(cp_sat_result.chosen_weight, existing_solver_result.chosen_weight)
 
+    def test_freed_turn_objective__does_not_tax_pure_enemy_capture_turns(self) -> None:
+        """Tests/test_Expansion.py::ExpansionTests.test_should_cap_enemy_tiles_with_frontline_armies_instead_of_gathering_over_1s:
+        enemy-capture turns are never excess turns, so a pure enemy capture pays zero penalty
+        no matter how long it is, while gather/march turns still pay against the pure-capture baseline."""
+        options = [
+            GenericTilePlanOption(item='pure-enemy-capture-4t', length=4, tileSet={self._tile(1)}, econValue=8.4, army_source_key=7, army_spent=8.0, enemy_captures=4),
+            GenericTilePlanOption(item='partial-enemy-capture-3t', length=3, tileSet={self._tile(2)}, econValue=5.0, army_source_key=7, army_spent=6.0, enemy_captures=3),
+            GenericTilePlanOption(item='heavy-enemy-capture-1t', length=1, tileSet={self._tile(3)}, econValue=2.0, army_source_key=7, army_spent=8.0, enemy_captures=1),
+            GenericTilePlanOption(item='gather-then-capture-12t', length=12, tileSet={self._tile(4)}, econValue=10.0, army_source_key=7, army_spent=8.0, enemy_captures=8),
+        ]
+
+        coefficients = _get_tile_plan_option_objective_values(options, value_multiple=100, freed_turn_price=0.45)
+
+        # The pure and partial enemy captures have zero non-enemy-capture turns, so no baseline
+        # can ever produce excess turns for them: coefficients are exactly their floored econ.
+        self.assertEqual(840, coefficients[0])
+        self.assertEqual(500, coefficients[1])
+        self.assertEqual(200, coefficients[2])
+        # The 12-turn plan has 4 non-enemy-capture (gather) turns against the 0 non-enemy-turn
+        # pure-capture baseline: excess 4 turns * 0.45 = 1.8 econ tax.
+        self.assertEqual(int(round((10.0 - 4 * 0.45) * 100)), coefficients[3])
+
 
 if __name__ == '__main__':
     unittest.main()

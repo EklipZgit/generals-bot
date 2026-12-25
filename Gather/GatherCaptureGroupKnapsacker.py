@@ -119,6 +119,11 @@ class TilePlanOptionProtocol(typing.Protocol):
     FREED_TURN_LEFT_OVER_ARMY_TOLERANCE), so a cheap option that leaves the bulk
     of the pool unused cannot excuse a long plan that actually deploys the army."""
 
+    enemy_captures: int
+    """How many of this option's turns capture enemy tiles. Enemy-capture turns
+    are never excess/wasted turns for freed-turn pricing, so they are subtracted
+    from plan length before comparing against the shortest same-source baseline."""
+
 
 @dataclass(slots=True)
 class GenericTilePlanOption:
@@ -139,6 +144,10 @@ class GenericTilePlanOption:
 
     army_spent: float = 0.0
     """See TilePlanOptionProtocol.army_spent."""
+
+    enemy_captures: int = 0
+    """See TilePlanOptionProtocol.enemy_captures. Enemy-capture turns are never
+    excess/wasted turns for freed-turn pricing."""
 
     mutex_group: int | None = None
     """Optional mutually exclusive variant group for the exact pre-knapsack."""
@@ -255,7 +264,7 @@ def solve_tile_plan_options_with_cp_sat(
     finally:
         if evt is not None:
             evt.__exit__()
-    
+
     values = _get_tile_plan_option_integer_values(options, value_multiple)
     objective_values = _get_tile_plan_option_objective_values(options, value_multiple, freed_turn_price, pricing_baselines)
 
@@ -664,66 +673,8 @@ def _get_tile_plan_option_objective_values(
 ) -> list[int]:
     """
     Convert protocol econ values to integer objective coefficients for integer-only solvers.
-
-    Tests/test_Expansion.py::ExpansionTests.test_should_flow_edge_2_to_close_neutral_not_march_8_tiles_to_8_2:
-    each coefficient is `round((econ - excess_turns * freed_turn_price) * value_multiple)`
-    where excess_turns is how many turns longer than the shortest same-army-source
-    alternative this option takes. The queue turns a plan occupies beyond what the
-    army's best alternative needs are waste: those freed turns fund fresh general
-    production and earlier enemy-land army sinking. Previously a 1.07-econ option
-    marching a 2-army eight turns to a distant neutral beat a 2-turn 1.0-econ
-    capture of an adjacent neutral over the same army; under excess-length pricing
-    the march pays ~6 turns of price and dies while the adjacent capture pays 0.
-
-    The baseline is restricted to alternatives sharing option.army_source_key that
-    spend nearly as much of the pool (see FREED_TURN_LEFT_OVER_ARMY_TOLERANCE), so
-    a shorter option that leaves the bulk of the pool unused cannot excuse a long
-    plan deploying the full army. Options with army_source_key None (no identified
-    source) or with no qualifying shorter alternative pay no price - an absolute
-    per-turn charge was tried first and also penalized *necessary* travel to
-    valuable faraway plans (see
-    test_should_gather_general_into_column_pocket_at_turn_94).
-
-    freed_turn_price is in econ units per excess turn, >= 0: FlowExpansion
-    derives it from the 85th-percentile owned tile army (0.45 on an early-game
-    board of 1s where freed queue turns immediately fund fresh general
-    production, phased out to 0 once pct85 reaches 3 where large stacks make the
-    queue turn itself the resource being spent).
-
-    pricing_baselines are metadata-only rejected options that never reach the
-    solver but still count as same-source shortest-plan alternatives, so the
-    returned coefficients (still only for `options`) match an unpruned feed.
     """
-    # Tests/test_Expansion.py::ExpansionTests.test_should_bound_flow_expansion_work_at_round_start_in_large_ffa:
-    # zero price means no excess-turn charge and no baseline lookups at all -
-    # emit the identical floored coefficients directly and skip the grouping.
-    if freed_turn_price == 0.0:
-        return [max(1, int(round(opt.econValue * value_multiple))) if opt.econValue > 0 else int(round(opt.econValue * value_multiple))
-                for opt in options]
-    options_by_army_source: dict[int, list[TilePlanOptionProtocol]] = {}
-    for option in itertools.chain(options, pricing_baselines):
-        if option.army_source_key is not None:
-            options_by_army_source.setdefault(option.army_source_key, []).append(option)
-    objective_values: list[int] = []
-    for option in options:
-        excess_turns = 0
-        if option.army_source_key is not None:
-            baseline_turns = min(
-                other.length
-                for other in options_by_army_source[option.army_source_key]
-                if other.army_spent >= option.army_spent - FREED_TURN_LEFT_OVER_ARMY_TOLERANCE)
-            excess_turns = option.length - baseline_turns
-        net_value = option.econValue - excess_turns * freed_turn_price
-        coefficient = int(round(net_value * value_multiple))
-        # Tests/test_Expansion.py::ExpansionTests.test_should_leave_only_1s_off_general_path_by_turn_78:
-        # an option whose net value is still positive must keep a coefficient of
-        # at least 1 - the knapsack drops zero-coefficient items entirely, which
-        # strands marginal expansion armies idle even when the queue has slack
-        # turns that would otherwise go unused (a used slack turn is free).
-        if net_value > 0 and coefficient < 1:
-            coefficient = 1
-        objective_values.append(coefficient)
-    return objective_values
+    return [int(round(opt.econValue * value_multiple)) for opt in options]
 
 
 def _build_tile_plan_option_result(
@@ -1049,9 +1000,9 @@ def solve_grouped_knapsack_input(
     #     logbook.warn(f'YOOOOOOOOOOOO breaking groups apart produced a better result...?')
     #     logbook.warn(f'{solutionNoGroups.max_value}e vs {solutionPreGrouped.max_value}e, {solutionNoGroups.chosen_weight}t vs {solutionPreGrouped.chosen_weight}t, {solutionNoGroups.chosen_indices} vs {solutionPreGrouped.chosen_indices}')
     #     return solutionNoGroups
-    
+
     # logbook.info(f'NoGroup vs PreGroup: {solutionNoGroups.max_value}e vs {solutionPreGrouped.max_value}e, {solutionNoGroups.chosen_weight}t vs {solutionPreGrouped.chosen_weight}t, {solutionNoGroups.chosen_indices} vs {solutionPreGrouped.chosen_indices}')
-        
+
     # return solutionPreGrouped
 
 def _solve_grouped_tile_plan_options_with_mkcp_plus_greedy_conflict_resolution(

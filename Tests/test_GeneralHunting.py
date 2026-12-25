@@ -565,3 +565,26 @@ class GeneralPredictionTests(TestBase):
         simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=4)
         self.assertNoFriendliesKilled(map, general)
         assert_no_wca_dive()
+
+    def test_should_dive_close_enemy_general_candidates_instead_of_intercepting(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_dive_close_enemy_general_candidates_instead_of_intercepting___OvhwvdaHB---0--136.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_dive_close_enemy_general_candidates_instead_of_intercepting___OvhwvdaHB---0--136.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 136, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=136)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 30 turns after turn 136
+        # simHost.queue_player_moves_str(general.player, '6,4->10,4->10,7->7,7->7,8->2,8->2,7')  # replay line for Human.exe
+        # proof
+        # simHost.queue_player_moves_str(general.player, '6,4->5,4->4,4->3,4->2,4->2,5->2,6->2,7')
+        simHost.queue_player_moves_str(enemyGeneral.player, '7,5->10,5->10,6->11,6->11,8->9,8->9,7->10,7->10,3  3,9->3,8  3,7->2,7')  # replay moves: asdfgg
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=8)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertOwned(general.player, enemyGeneral)

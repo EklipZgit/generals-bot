@@ -380,7 +380,7 @@ class BotExpansionOpsUnitTests(unittest.TestCase):
                 patch.object(BotExpansionOpsModule, "get_tile_army_mapmatrix", return_value=SimpleNamespace(raw=[])), \
                 patch.object(BotExpansionOpsModule.BotTimings, "get_remaining_move_time", return_value=1.0), \
                 patch.object(BotExpansionOpsModule.ExpandUtils, "get_round_plan_with_expansion", side_effect=get_round_plan_with_expansion), \
-                patch.object(BotExpansionOpsModule.BotExpansionOps, "build_first25_expansion_knapsack_option", return_value=None), \
+                patch.object(BotExpansionOpsModule.BotExpansionOps, "build_first25_expansion_knapsack_options", return_value=None), \
                 patch.object(BotExpansionOpsModule.BotExpansionOps, "_should_use_iterative_negative_expand", return_value=False):
             plan = BotExpansionOpsModule.BotExpansionOps.build_expansion_plan(
                 bot,
@@ -518,7 +518,7 @@ class BotExpansionOpsUnitTests(unittest.TestCase):
                 patch.object(BotExpansionOpsModule, "get_tile_army_mapmatrix", return_value=SimpleNamespace(raw=[0] * 64)), \
                 patch.object(BotExpansionOpsModule.BotTimings, "get_remaining_move_time", return_value=1.0), \
                 patch.object(BotExpansionOpsModule.ExpandUtils, "get_round_plan_with_expansion", side_effect=get_round_plan_with_expansion), \
-                patch.object(BotExpansionOpsModule.BotExpansionOps, "build_first25_expansion_knapsack_option", return_value=None), \
+                patch.object(BotExpansionOpsModule.BotExpansionOps, "build_first25_expansion_knapsack_options", return_value=None), \
                 patch.object(BotExpansionOpsModule.BotExpansionOps, "_should_use_iterative_negative_expand", return_value=False):
             plan = BotExpansionOpsModule.BotExpansionOps.build_expansion_plan(
                 bot,
@@ -653,7 +653,7 @@ class BotExpansionOpsUnitTests(unittest.TestCase):
                 patch.object(BotExpansionOpsModule, "get_tile_army_mapmatrix", return_value=SimpleNamespace(raw=[])), \
                 patch.object(BotExpansionOpsModule.BotTimings, "get_remaining_move_time", return_value=1.0), \
                 patch.object(BotExpansionOpsModule.ExpandUtils, "get_round_plan_with_expansion", side_effect=get_round_plan_with_expansion), \
-                patch.object(BotExpansionOpsModule.BotExpansionOps, "build_first25_expansion_knapsack_option", return_value=None), \
+                patch.object(BotExpansionOpsModule.BotExpansionOps, "build_first25_expansion_knapsack_options", return_value=None), \
                 patch.object(BotExpansionOpsModule.BotExpansionOps, "_should_use_iterative_negative_expand", return_value=False):
             plan = BotExpansionOpsModule.BotExpansionOps.build_expansion_plan(
                 bot,

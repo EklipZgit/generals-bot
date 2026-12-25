@@ -1,0 +1,59 @@
+|   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   
+            M                                   M
+            M                       C43 C46 a1  M   a1
+C43                         a1  a1  M   a1  a1  aG5 a1              M
+    M       M       a1  M   a1  a1  a1  a1  a1  a1  a1  a1  a1
+    M   b1  a0  a1  b15 a1  a9  a1  a1  a1  M   a1  M   a1  M       C49 M
+b1  b1  b1  a1  a1  b1  a1  b1          a9  M   a1  a1  a1      M
+b1  b1  b1  C46 b1  b1  b1  b1  M   b1  b0  a1  a1  M   M       M   M
+M   b1  bG4 b1  b1  M   b1  b1  b1  b1  b1  a1  M                       M
+C49 M   b1  b1          b1  b1  M           a1  b1                  C49 M
+        b1  b1  b1  b1  b1  b1      M       M       M   M
+            M   b1  b1  b1  b1                  M   M
+        M                                   M               M   M       M
+                                    M           M   M       M
+    M           M       C49             M   M       M           M   M
+M       M   M       M   M                   M   M                       M
+C45
+M                                       M                   M   C45
+                        M
+|   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   
+turn=79
+player_index=0
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=1
+mode=1v1
+aUsername=Human.exe
+aStars=77
+aScore=57
+aTiles=38
+aStandingArmy=19
+aCityCount=1
+aGeneral=12,2
+aDead=False
+aLeftGame=False
+aLeftGameTurn=-1
+aAggressionFactor=0
+aDelta25Tiles=31
+aDelta25Score=41
+aCityGainedTurn=0
+aCityLostTurn=0
+aLastSeenMoveTurn=79
+aKnowsKingLocation=False
+bUsername=asdfgg
+bStars=45
+bScore=56
+bTiles=40
+bStandingArmy=16
+bCityCount=1
+bGeneral=2,7
+bDead=False
+bLeftGame=False
+bLeftGameTurn=-1
+bAggressionFactor=82.0
+bDelta25Tiles=33
+bDelta25Score=40
+bCityGainedTurn=0
+bCityLostTurn=0
+bLastSeenMoveTurn=79
+bKnowsKingLocation=False

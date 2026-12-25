@@ -4264,24 +4264,49 @@ whoever has less extra troops will always get ahead
 
         self.assertTileDifferentialGreaterThan(16, simHost, 'should cap rest of round fam')
 
-    def test_should_not_be_flank_gathing_or_defense_moving_end_of_round_when_no_danger__50(self):
+    def test_dont_split_leafmoves_that_dont_make_sense_to_split(self):
         debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
-        mapFile = 'GameContinuationEntries/should_not_be_flank_gathing_or_defense_moving_end_of_round_when_no_danger__50___btiT01nNu---0--1350.txtmap'
-        trueMapFile = 'GameContinuationEntries/should_not_be_flank_gathing_or_defense_moving_end_of_round_when_no_danger__50___btiT01nNu---0--1350.truemap.txtmap'
-        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 1350, fill_out_tiles=True)
+        mapFile = 'GameContinuationEntries/dont_split_leafmoves_that_dont_make_sense_to_split___OvhwvdaHB---0--75.txtmap'
+        trueMapFile = 'GameContinuationEntries/dont_split_leafmoves_that_dont_make_sense_to_split___OvhwvdaHB---0--75.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 75, fill_out_tiles=True)
 
-        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=1350)
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=75)
 
         self.enable_search_time_limits_and_disable_debug_asserts()
         simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
-        # replay moves for the 50 turns after turn 1350
-        # simHost.queue_player_moves_str(general.player, '12,0->12,1  15,8->15,9->14,9  16,13->16,14  14,10->14,9->13,9->13,8  13,7->13,8->12,8->12,9->11,9  11,6->11,10  11,11->11,10  12,1->12,2  14,2->13,2  11,10->8,10->8,11  9,11->7,11  8,13->8,12->7,12  7,13->7,12  7,11->5,11->5,13  5,9->7,9->7,10->6,10  2,14->3,14  6,10->5,10->5,13->4,13  0,10->0,12  0,4->1,4  0,13->0,12  4,10->4,11  0,12->1,12  none  6,5->5,5  1,13->1,12')  # replay line for Human.exe
-        simHost.queue_player_moves_str(enemyGeneral.player, '14,14->14,15  15,12->15,14  17,14->16,14  15,14->15,15  17,15->14,15  13,13->13,14->14,14->14,17  15,18->14,18->14,17->12,17->12,18->8,18->8,16->6,16->6,15->5,15->5,13->6,13  4,11->5,11  6,13->5,13->5,10  none  2,16->2,14->3,14  4,12->5,12  2,5->1,5->1,4  1,11->0,11  3,11->4,11  none  3,5->5,5  14,13->16,13')  # replay moves: zzd_bot EK
+        # replay moves for the 30 turns after turn 75
+        # simHost.queue_player_moves_str(general.player, '10,4->10,5z  10,4->7,4->8,4->8,5->8,4  10,5->9,5  8,4->9,4->9,7->7,7->7,8->7,9z  7,8->6,8  12,2->11,2->11,0->8,0->8,2  7,8->6,8  8,1->7,1  9,3->8,3  8,2->7,2z  8,2->8,3')  # replay line for Human.exe
+        simHost.queue_player_moves_str(enemyGeneral.player, '4,7->4,6->5,6->5,2->8,2->8,3->7,3->7,4  2,7->4,7  none  4,7->4,5->3,5->3,4->4,4  2,7->4,7->4,8->6,8  none  7,10->8,10  6,10->6,11  4,10->4,11')  # replay moves: asdfgg
         bot = self.get_debug_render_bot(simHost, general.player)
         playerMap = simHost.get_player_map(general.player)
 
         self.begin_capturing_logging()
-        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=50)
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=5)
         self.assertNoFriendliesKilled(map, general)
 
-        self.skipTest("TODO add asserts for should_not_be_flank_gathing_or_defense_moving_end_of_round_when_no_danger__50")
+        self.skipTest("TODO add asserts for dont_split_leafmoves_that_dont_make_sense_to_split")
+
+    def test_play_non_launch_exp_moves_first_in_early_game(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/play_non_launch_exp_moves_first_in_early_game___OvhwvdaHB---0--70.txtmap'
+        trueMapFile = 'GameContinuationEntries/play_non_launch_exp_moves_first_in_early_game___OvhwvdaHB---0--70.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 70, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=70)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 30 turns after turn 70
+        # simHost.queue_player_moves_str(general.player, '10,3->10,4z  12,2->12,3->10,3->10,4->10,5z  10,4->7,4->8,4->8,5->8,4  10,5->9,5  8,4->9,4->9,7->7,7->7,8->7,9z  7,8->6,8  12,2->11,2->11,0->8,0->8,2')  # replay line for Human.exe
+        simHost.queue_player_moves_str(enemyGeneral.player, '7,8->6,8  7,6->7,5  6,6->6,7  2,7->4,7->4,6->5,6->5,2->8,2->8,3->7,3->7,4  2,7->4,7  none  4,7->4,5->3,5->3,4->4,4  2,7->4,7->4,8->6,8')  # replay moves: asdfgg
+
+        #proof
+        # simHost.queue_player_moves_str(general.player, '5,5->7,5')
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=2)
+        self.assertNoFriendliesKilled(map, general)
+
+        self.assertOwnedXY(7, 5)

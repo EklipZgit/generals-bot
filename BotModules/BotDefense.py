@@ -4094,6 +4094,11 @@ class BotDefense:
             # scoring by dist+revealed marched the ~20a interceptor at 12,6 up the corridor's
             # vacated rear (12,6->12,5->13,5->14,5->14,4) and left the crown thin. Small stacks
             # can still scout ahead; anything large enough to intercept stays parked.
+            movingArmy = leafMove.source.army - 1
+            if leafMove.move_half:
+                movingArmy = leafMove.source.army // 2
+            if bot.player.standingArmy / (bot.player.standingArmy - movingArmy) > 1.05:
+                continue
             if bot.likely_kill_push and leafMove.source.army > 8:
                 continue
 

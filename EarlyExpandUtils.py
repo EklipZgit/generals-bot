@@ -412,7 +412,9 @@ def optimize_first_25(
         cutoff_time: float | None = None,
         prune_cutoff: int = -1,
         cramped: bool = False,
-        shuffle_launches: bool = False
+        shuffle_launches: bool = False,
+        use_global_visited_set: bool = False,
+        override_start_turn: int | None = None,
 ) -> CityExpansionPlan:
     """
 
@@ -446,6 +448,9 @@ def optimize_first_25(
 
     mapTurnAtStart = map.turn
     genArmyAtStart = general.army
+    if override_start_turn:
+        mapTurnAtStart = override_start_turn
+        genArmyAtStart += (override_start_turn - map.turn) // 2
 
     maxResultPaths = None
     maxVal = None
@@ -460,16 +465,17 @@ def optimize_first_25(
             launchResult = _sub_optimize_remaining_cycle_expand_from_cities(
                 map,
                 general,
-                general.army,
+                genArmyAtStart,
                 distToGenMap,
                 tile_minimization_maps,
-                turn=map.turn,
-                max_allow_wasted_moves=-20,  # force no wasted moves for this attempt
+                turn=mapTurnAtStart,
+                max_allow_wasted_moves=0,  # force no wasted moves for this attempt
                 debug_view_info=debug_view_info,
                 visited_set=alreadyOwned,
                 prune_below=maxTiles,
                 skip_tiles=skipTiles,
-                cutoff_time=0.01,
+                use_global_visited_set=use_global_visited_set,
+                cutoff_time=time.perf_counter() + 0.01,
                 no_log=no_log)
 
             launchVal = __evaluate_plan_value(map, general, genArmyAtStart, map.turn, launchResult, dist_to_gen_map=distToGenMap, tile_weight_map=evaluation_tile_minimization_map, already_owned=alreadyOwned, no_log=no_log)
@@ -520,7 +526,7 @@ def optimize_first_25(
 
     if len(alreadyOwned) > 1:
         logbook.info(f'DUE TO NUM VISITED {len(alreadyOwned)}, USING NON-PRE-ARRANGED WASTED COUNTS')
-        return optimize_city_expand(alreadyOwned, cutoff_time, debug_view_info, distToGenMap, genArmyAtStart, general, map, mapTurnAtStart, no_log, prune_cutoff, shuffle_launches, skipTiles, tile_minimization_maps)
+        return optimize_city_expand(alreadyOwned, cutoff_time, debug_view_info, distToGenMap, genArmyAtStart, general, map, mapTurnAtStart, no_log, prune_cutoff, shuffle_launches, skipTiles, tile_minimization_maps, use_global_visited_set=use_global_visited_set)
 
     timeLimit = 3.0
     if cutoff_time:
@@ -559,6 +565,7 @@ def optimize_first_25(
             visited_set=alreadyOwned,
             prune_below=maxTiles,
             skip_tiles=skipTiles,
+            use_global_visited_set=use_global_visited_set,
             cutoff_time=perCutoff,
             no_log=no_log)
         for _ in range(mapTurnAtStart, launchTurn):
@@ -595,7 +602,8 @@ def optimize_first_25(
     return CityExpansionPlan(maxTiles, maxResultPaths, launchTurn, general)
 
 
-def optimize_city_expand(alreadyOwned, cutoff_time, debug_view_info, distToGenMap, genArmyAtStart, general, map, mapTurnAtStart, no_log, prune_cutoff, shuffle_launches, skipTiles, tile_minimization_maps):
+def optimize_city_expand(alreadyOwned, cutoff_time, debug_view_info, distToGenMap, genArmyAtStart, general, map, mapTurnAtStart, no_log, prune_cutoff, shuffle_launches, skipTiles, tile_minimization_maps,
+                         use_global_visited_set: bool = False):
     turnInCycle = mapTurnAtStart % 50
     turnsLeft = 50 - turnInCycle
     allowWasted = 3
@@ -627,6 +635,7 @@ def optimize_city_expand(alreadyOwned, cutoff_time, debug_view_info, distToGenMa
         dont_force_first=True,
         debug_view_info=debug_view_info,
         try_bi_directional_first_launch=True,
+        use_global_visited_set=use_global_visited_set,
         skip_tiles=skipTiles,
         cutoff_time=cutoff_time,
         no_log=no_log)
@@ -653,6 +662,7 @@ def _sub_optimize_first_25_specific_wasted(
         dont_force_first: bool = False,
         debug_view_info: typing.Union[None, ViewInfo] = None,
         try_random_skips: bool = False,
+        use_global_visited_set: bool = False,
         segment_index: int = 0,
         no_log: bool = not DEBUG_ASSERTS
     ) -> typing.Tuple[typing.Tuple[int, int, int, int], typing.List[Path | None]]:
@@ -708,6 +718,7 @@ def _sub_optimize_first_25_specific_wasted(
                 visited_set=visited_set,
                 skip_tiles=skipToUse,
                 debug_view_info=debug_view_info,
+                use_global_visited_set=use_global_visited_set,
                 cutoff_time=cutoff_time,
                 no_log=no_log)
 
@@ -770,6 +781,7 @@ def _sub_optimize_first_25_specific_wasted(
             shuffle_launches=shuffle_launches,
             try_random_skips=try_random_skips,
             debug_view_info=debug_view_info,
+            use_global_visited_set=use_global_visited_set,
             segment_index=segment_index + 1,
             no_log=no_log)
         maxValue = __evaluate_plan_value(map, general, curAttemptGenArmy, curTurn, maxOptimized, dist_to_gen_map=dist_to_gen_map, tile_weight_map=_get_tile_minimization_map_for_segment(tile_weight_maps, segment_index), already_owned=visited_set, no_log=no_log)
@@ -799,6 +811,7 @@ def _sub_optimize_first_25_specific_wasted(
                 skip_tiles=skip_tiles,
                 shuffle_launches=shuffle_launches,
                 debug_view_info=debug_view_info,
+                use_global_visited_set=use_global_visited_set,
                 segment_index=segment_index + 1,
                 no_log=no_log)
             oneWaitVal = __evaluate_plan_value(map, general, curAttemptGenArmy, curTurn, withOneWait, dist_to_gen_map=dist_to_gen_map, tile_weight_map=_get_tile_minimization_map_for_segment(tile_weight_maps, segment_index), already_owned=visited_set, no_log=no_log)
@@ -840,6 +853,7 @@ def _sub_optimize_remaining_cycle_expand_from_cities(
         debug_view_info: typing.Union[None, ViewInfo] = None,
         try_bi_directional_first_launch: bool = False,
         try_random_skips: bool = False,
+        use_global_visited_set: bool = False,
         segment_index: int = 0,
         no_log: bool = not DEBUG_ASSERTS,
     ) -> typing.List[Path | None]:
@@ -1013,6 +1027,7 @@ def _sub_optimize_remaining_cycle_expand_from_cities(
             try_random_skips=addlLevelsRandSkips,
             debug_view_info=debug_view_info,
             cutoff_time=newCutoff,
+            use_global_visited_set=use_global_visited_set,
             segment_index=segment_index,
             no_log=no_log
         )
@@ -1059,6 +1074,7 @@ def _sub_optimize_remaining_cycle_expand_from_cities(
                             try_random_skips=addlLevelsRandSkips,
                             debug_view_info=debug_view_info,
                             cutoff_time=newCutoff,
+                            use_global_visited_set=use_global_visited_set,
                             segment_index=segment_index,
                             no_log=no_log
                         )
@@ -1104,6 +1120,7 @@ def _sub_optimize_remaining_cycle_expand_from_cities(
                         dont_force_first=dont_force_first,
                         debug_view_info=debug_view_info,
                         cutoff_time=newCutoff,
+                        use_global_visited_set=use_global_visited_set,
                         segment_index=segment_index,
                         no_log=no_log
                     )
@@ -1381,6 +1398,7 @@ def _sub_optimize_first_25_specific_wasted__reverse(
         shuffle_launches: bool = False,
         dont_force_first: bool = False,
         debug_view_info: typing.Union[None, ViewInfo] = None,
+        use_global_visited_set: bool = False,
         try_random_skips: bool = False,
         no_log: bool = not DEBUG_ASSERTS
     ) -> typing.Tuple[typing.Tuple[int, int, int, int], typing.List[Path | None]]:
@@ -1560,6 +1578,7 @@ def _sub_optimize_remaining_cycle_expand_from_cities__reverse(
         dont_force_first: bool = False,
         debug_view_info: typing.Union[None, ViewInfo] = None,
         try_bi_directional_first_launch: bool = False,
+        use_global_visited_set: bool = False,
         try_random_skips: bool = False,
         no_log: bool = not DEBUG_ASSERTS,
     ) -> typing.List[Path | None]:
@@ -1728,6 +1747,7 @@ def _sub_optimize_remaining_cycle_expand_from_cities__reverse(
             shuffle_launches=shuffle_launches,
             dont_force_first=dont_force_first,
             try_random_skips=addlLevelsRandSkips,
+            use_global_visited_set=use_global_visited_set,
             debug_view_info=debug_view_info,
             cutoff_time=newCutoff,
             no_log=no_log

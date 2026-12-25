@@ -3324,3 +3324,75 @@ bot_target_player=1
         self.assertNoFriendliesKilled(map, general)
         self.assertTileDifferentialGreaterThan(0, simHost, 'if you dont waste moves...')
 
+
+    def test_should_cap_enemy_tiles_with_frontline_armies_instead_of_gathering_over_1s(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_cap_enemy_tiles_with_frontline_armies_instead_of_gathering_over_1s___OvhwvdaHB---0--79.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_cap_enemy_tiles_with_frontline_armies_instead_of_gathering_over_1s___OvhwvdaHB---0--79.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 79, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=79)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 8 turns after turn 79
+        # simHost.queue_player_moves_str(general.player, '7,4->8,4->8,5->8,4  10,5->9,5  8,4->9,4->9,7')  # replay line for Human.exe
+        simHost.queue_player_moves_str(enemyGeneral.player, '5,4->5,2->8,2->8,3->7,3->7,4')  # replay moves: asdfgg
+        # proof, achieves +11 tile differential against the opponent moves lmao
+        # simHost.queue_player_moves_str(general.player, '7,4->7,6->5,6  10,5->10,7->8,7  12,2->11,2->11,0->8,0->8,1->8,2z  8,1->7,1')
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        movedSources: set[tuple[int, int]] = set()
+        capturedEnemyTurns: list[int] = []
+
+        def assert_enemy_tile_captured_each_turn():
+            if simHost.sim.turn >= 87:
+                return
+            move = simHost.sim.moves[general.player]
+            self.assertIsNotNone(move, f'turn {simHost.sim.turn}: expected enemy-tile capture move, got None')
+            src = map.GetTile(move.source.x, move.source.y)
+            dest = map.GetTile(move.dest.x, move.dest.y)
+            movingArmy = src.army // 2 if move.move_half else src.army - 1
+            self.assertEqual(
+                enemyGeneral.player,
+                dest.player,
+                f'turn {simHost.sim.turn}: expected move capturing enemy tile, got {move} (dest owner={dest.player}, army={dest.army})',
+            )
+            self.assertGreater(
+                movingArmy,
+                dest.army,
+                f'turn {simHost.sim.turn}: move {move} does not capture enemy tile (moving={movingArmy} vs dest={dest.army})',
+            )
+            movedSources.add((src.x, src.y))
+            capturedEnemyTurns.append(simHost.sim.turn)
+
+        simHost.run_between_turns(assert_enemy_tile_captured_each_turn)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=21) # 8
+        self.assertNoFriendliesKilled(map, general)
+        self.assertEqual(8, len(capturedEnemyTurns), 'expected 8 consecutive enemy-tile capture turns')
+        self.assertIn((7, 4), movedSources, '7,4 army should be spent capturing enemy tiles')
+        self.assertIn((10, 5), movedSources, '10,5 army should be spent capturing enemy tiles')
+
+    def test_should_not_launch_without_general_army_what_the_fuck(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_launch_without_general_army_what_the_fuck___0ALdDweGz---1--173.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_launch_without_general_army_what_the_fuck___0ALdDweGz---1--173.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 173, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=173)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 27 turns after turn 173
+        simHost.queue_player_moves_str(enemyGeneral.player, '12,5->12,12->11,12->11,15  none  11,15->11,16->10,16  17,6->14,6->14,7  16,7->14,7  11,8->12,8  14,7->13,7  13,6->13,7  13,3->13,2  13,9->14,9  11,9->11,10  17,2->18,2')  # replay moves: pattekmaxe
+        # simHost.queue_player_moves_str(general.player, '16,19->15,19  15,18->15,14->13,14->13,12->12,12->12,8->13,8->13,7->14,7  none  13,16->11,16  8,16->10,16  15,11->14,11  17,10->16,10  18,19->18,18  13,11->13,9')  # replay line for Human.exe
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=27)
+        self.assertNoFriendliesKilled(map, general)
+

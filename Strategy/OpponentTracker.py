@@ -25,6 +25,11 @@ ENABLE_DEBUG_ASSERTS = False
 SAFE_PLAYERS_CAP = 20
 """Must always be at least one more than the max game size"""
 UNRESOLVED_EMERGENCE_HISTORY_ROUNDS_TO_SERIALIZE = 10
+FOG_GATHER_RETRACE_CYCLE_LENGTH = 4
+FOG_GATHER_HIGH_VALUE_MOVES_PER_RETRACE_CYCLE = 3
+FOG_CITY_RETRACE_CYCLE_LENGTH = 3
+FOG_CITY_HIGH_VALUE_MOVES_PER_RETRACE_CYCLE = 2
+FOG_CITY_COUNT_FOR_FULL_MANAGEMENT_SLIPPAGE = 5
 
 
 class FogGatherQueue(object):
@@ -238,6 +243,37 @@ class FogGatherQueue(object):
             reduced += reduction
 
         return reduced
+
+    def increase_excess_by_raising_smallest_tiles(self, amount: int) -> int:
+        """
+        Raise the smallest queued tiles and return the raw excess amount added.
+
+        This is the inverse of reduce_excess_by_lowering_largest_tiles for score-validation
+        corrections: when the mobile fog estimate was overcredited, the missing raw army is most
+        likely still spread across ungathered hidden tiles rather than being immediately available
+        on the largest tiles the opponent would have gathered first.
+
+        @param amount: Maximum raw queue excess to add.
+        @return: Amount of raw queue excess actually added.
+        """
+        if amount <= 0 or self.length == 0:
+            return 0
+
+        added = 0
+        while added < amount:
+            tileSize = 0
+            for size in range(1, len(self._gather_amts)):
+                if self._gather_amts[size] > 0:
+                    tileSize = size
+                    break
+            if tileSize <= 0:
+                break
+
+            self.remove_queued_gather_for_exact_unchecked(tileSize)
+            self.append(tileSize + 1)
+            added += 1
+
+        return added
 
     def as_tile_list(self, includeOnesAndZeros: bool = False) -> typing.List[int]:
         """Returns a list of gatherable tile amounts in order from largest to smallest."""
@@ -686,18 +722,6 @@ class OpponentTracker(object):
     def _start_team_score_next_cycle_and_record_efficiencies(self, curTurnTeamScore: TeamStats, team: int, teamStats: CycleStatsData | None):
         # do the final pass on the current cycle data and then start a new cycle.
         self.team_score_data_history[team][self.map.turn] = curTurnTeamScore
-        probableLeftoverUngatheredTileArmyAmts = 0
-        if teamStats is not None:
-            self.team_cycle_stats_history[team][self.map.turn] = teamStats.clone()
-            if self.map.turn > 99:
-                oldTotal = teamStats.approximate_fog_army_available_total
-                toReduceTo = round(0.96 * teamStats.approximate_fog_army_available_total + 0.49)
-                diff = oldTotal - toReduceTo
-                if diff > 0:
-                    probableLeftoverUngatheredTileArmyAmts = diff
-                    teamStats.approximate_fog_army_available_total = toReduceTo
-                    self.view_info.add_info_line(f'Updated team {team} approx fog army from {oldTotal} to {teamStats.approximate_fog_army_available_total} (true total {teamStats.approximate_fog_army_available_total_true})')
-
         expectedEfficiency = 0.9
         expectedTrueEfficiency = 0.85
         expectedAttackTurn = 40
@@ -721,6 +745,18 @@ class OpponentTracker(object):
                 expectedAttackTurn = sumAttackTurn / numIncluded
                 expectedEfficiency = sumEfficiency / numIncluded
                 expectedTrueEfficiency = sumTrueEfficiency / numIncluded
+
+        probableLeftoverUngatheredTileArmyAmts = 0
+        if teamStats is not None:
+            self.team_cycle_stats_history[team][self.map.turn] = teamStats.clone()
+            if self.map.turn > 99:
+                oldTotal = teamStats.approximate_fog_army_available_total
+                toReduceTo = round(0.96 * teamStats.approximate_fog_army_available_total + 0.49)
+                diff = oldTotal - toReduceTo
+                if diff > 0:
+                    probableLeftoverUngatheredTileArmyAmts = diff
+                    teamStats.approximate_fog_army_available_total = toReduceTo
+                    self.view_info.add_info_line(f'Updated team {team} approx fog army from {oldTotal} to {teamStats.approximate_fog_army_available_total} (true total {teamStats.approximate_fog_army_available_total_true})')
 
         attackHist.append(TeamAttackData(
             team,
@@ -1571,9 +1607,23 @@ class OpponentTracker(object):
             # Tests/test_OpponentTracker.py::OpponentTrackerTests.test_should_preserve_fog_army_across_ffa_round_bonus
             # move the already-gatherable fog-city army earned by the old cycle's
             # gather moves out of the city pool and into both available fog-army
-            # pools, conserving the raw+city total exactly. Runs after efficiency
-            # recording so the carried city army is not subjected to the
-            # raw-land inefficiency heuristic.
+            # pools, conserving the raw+city total exactly.
+            # Tests/test_OpponentTracker.py::OpponentTrackerTests.test_should_discount_inferred_city_gathering_across_round_bonus:
+            # city gathering suffers the same opponent-specific retraversal/materialization
+            # slippage as land gathering. Discount the carry before transferring it so the
+            # unmobilized portion remains in the city pool instead of inflating immediately
+            # available fog army for the entire next round.
+            if gatheredFogCityArmy > 0:
+                latestAttackData = self.team_attack_cycle_timings[team][-1]
+                observedEfficiency = min(latestAttackData.expected_efficiency, latestAttackData.expected_true_efficiency)
+                # A one-city opponent can usually interleave that city's gather with normal
+                # expansion. Management slippage ramps in as simultaneous fog cities compete
+                # for the same move budget; at five or more cities the observed move-efficiency
+                # discount applies fully.
+                cityCount = max(1, currentCycleStats.fog_city_count)
+                managementScale = min(1.0, (cityCount - 1) / max(1, FOG_CITY_COUNT_FOR_FULL_MANAGEMENT_SLIPPAGE - 1))
+                cityCarryEfficiency = 1.0 - (1.0 - observedEfficiency) * managementScale
+                gatheredFogCityArmy = int(gatheredFogCityArmy * cityCarryEfficiency + 0.5)
             if gatheredFogCityArmy > 0:
                 currentCycleStats.approximate_fog_city_army -= gatheredFogCityArmy
                 currentCycleStats.approximate_fog_army_available_total += gatheredFogCityArmy
@@ -1871,8 +1921,18 @@ class OpponentTracker(object):
                 playerToGatherFromQueue = pIdx
 
         gatherQueueSource = self.get_player_gather_queue(playerToGatherFromQueue)
-        gatherVal = gatherQueueSource.pop_next_highest(leaveOne=False)
-        if gatherVal:
+        # UnitTests/test_OpponentTracker.py::OpponentTrackerAccountingUnitTests.test_should_model_retraversal_moves_as_low_value_fog_gathers:
+        # some inferred friendly-fog moves are an existing stack retraversing its own 2s/3s,
+        # not a perfect first-time gather of the largest hidden tile. Model a deterministic
+        # high-value/low-value cadence; otherwise every repeated move manufactures
+        # maximum mobile fog army while the large tiles that were actually left behind vanish
+        # from the queue.
+        isLowValueRetraceMove = currentCycleStats.moves_spent_gathering_fog_tiles % FOG_GATHER_RETRACE_CYCLE_LENGTH == FOG_GATHER_HIGH_VALUE_MOVES_PER_RETRACE_CYCLE
+        if isLowValueRetraceMove and gatherQueueSource.cur_max_tile_size > 2:
+            gatherVal = gatherQueueSource.remove_queued_gather_closest_to_amount(2, leaveOne=False)
+        else:
+            gatherVal = gatherQueueSource.pop_next_highest(leaveOne=False)
+        if gatherVal and gatherVal > 0:
             gatherQueueDest = self.get_player_gather_queue(player.index)
             gatherQueueDest.append(1)
 
@@ -2472,17 +2532,29 @@ class OpponentTracker(object):
             return 0
 
         armyPerFogCity = fogCityOriginalAmount // fogCityCount
+        if armyPerFogCity <= 0:
+            return 0
 
+        # UnitTests/test_OpponentTracker.py::OpponentTrackerAccountingUnitTests.test_should_return_full_city_pull_amount_without_double_counting_it:
+        # this helper owns removing city army and returning the amount pulled; callers own adding
+        # that amount to mobile fog pools. The old loop both mutated the mobile pool here and fell
+        # off without returning it, so fixing the missing return without removing the mutation
+        # would double-count every full-city pull.
+        pulled = 0
+        remainingDeficit = amount
         for i in range(fogCityCount):
-            if currentCycleStats.approximate_fog_army_available_total >= 0:
+            if remainingDeficit <= 0 or currentCycleStats.approximate_fog_city_army <= 0:
                 break
 
             logbook.info(
                 f'FogCheck: team[{currentCycleStats.team}] approximate_fog_army_available_total {currentCycleStats.approximate_fog_army_available_total} <= 0 (true was {currentCycleStats.approximate_fog_army_available_total_true}), pulling from fog cities which each are estimated at armyPerFogCity {armyPerFogCity}')
 
-            currentCycleStats.approximate_fog_army_available_total += armyPerFogCity
-            currentCycleStats.approximate_fog_army_available_total_true += armyPerFogCity
-            currentCycleStats.approximate_fog_city_army -= armyPerFogCity
+            pullAmount = min(armyPerFogCity, currentCycleStats.approximate_fog_city_army)
+            pulled += pullAmount
+            remainingDeficit -= armyPerFogCity
+            currentCycleStats.approximate_fog_city_army -= pullAmount
+
+        return pulled
 
     def get_all_player_fog_tile_count_dict(self) -> typing.Dict[int, typing.Dict[int, int]]:
         gatherValueCountsByPlayer = {}
@@ -2665,12 +2737,17 @@ class OpponentTracker(object):
         currentCycleStats.approximate_fog_army_available_total -= emergence
         currentCycleStats.approximate_fog_army_available_total_true -= emergence
 
-        while currentCycleStats.approximate_fog_army_available_total < 0 and currentCycleStats.approximate_fog_city_army > 1:
+        # UnitTests/test_OpponentTracker.py::OpponentTrackerAccountingUnitTests.test_should_pull_only_emergence_deficit_from_fog_cities:
+        # an emergence that overdraws gathered fog army has only proven that the deficit came
+        # from cities. Pulling half the entire city pool mobilizes large amounts of unproven
+        # city army and leaves the fog pool inflated for many later turns.
+        if currentCycleStats.approximate_fog_army_available_total < 0 and currentCycleStats.approximate_fog_city_army > 0:
+            deficit = 0 - currentCycleStats.approximate_fog_army_available_total
             logbook.info(
                 f'  E+: {repr(tile)} - p{player} team[{currentCycleStats.team}] emergence {emergence} brought approximate_fog_army_available_total {currentCycleStats.approximate_fog_army_available_total} below 0, using city values')
-            currentCycleStats.approximate_fog_army_available_total += currentCycleStats.approximate_fog_city_army // 2
-            currentCycleStats.approximate_fog_army_available_total_true += currentCycleStats.approximate_fog_city_army // 2
-            currentCycleStats.approximate_fog_city_army -= currentCycleStats.approximate_fog_city_army // 2
+            pulled = self._internal_pull_team_fog_army_from_fog_cities(currentCycleStats, deficit, pullFullCityWorth=False)
+            currentCycleStats.approximate_fog_army_available_total += pulled
+            currentCycleStats.approximate_fog_army_available_total_true += pulled
 
         if fullFogReset:
             if currentCycleStats.approximate_fog_army_available_total + currentCycleStats.approximate_fog_city_army - 6 * teamScores.cityCount > teamTotalFogEmergenceEstAvailable * 0.1:
@@ -3072,8 +3149,13 @@ class OpponentTracker(object):
         if stats is None:
             return False
 
+        # Tests/test_Expansion.py::ExpansionTests.test_should_cap_enemy_tiles_with_frontline_armies_instead_of_gathering_over_1s:
+        # approximate_army_gathered_this_cycle is already decremented on fog captures/annihilation,
+        # while army_annihilated_visible and army_annihilated_fog are positive totals of army spent
+        # fighting this cycle. Subtracting them inverted the sign and made did_player_already_attack_this_round
+        # return False after the opponent emerged and fought, triggering spurious FE fog overrides.
         gathered = stats.approximate_army_gathered_this_cycle
-        gathered -= stats.army_annihilated_visible + stats.army_annihilated_fog
+        gathered += stats.army_annihilated_visible + stats.army_annihilated_fog
 
         if stats._approximate_fog_army_available_total + stats.approximate_fog_city_army // 2 <= gathered: # gathered // 2 ?
             return True
@@ -3111,8 +3193,28 @@ class OpponentTracker(object):
                 sumWithFog += curTurnScores.cityCount
                 currentCycleStats.approximate_fog_city_army = curTurnScores.cityCount
             else:
-                currentCycleStats.approximate_fog_army_available_total += badDiff
-                sumWithFog += badDiff
+                # Tests/test_OpponentTracker.py::OpponentTrackerTests.test_should_discount_inferred_city_gathering_across_round_bonus:
+                # low score-conservation corrections are usually ungathered hidden tile army that
+                # the perfect-gather assumption overcredited to mobile fog army. Restore that
+                # excess to the gather queue first instead of manufacturing immediately usable
+                # fog army; only queue representation failure should spill into the mobile pool.
+                remainingBadDiff = badDiff
+                for player in currentCycleStats.players:
+                    if remainingBadDiff <= 0:
+                        break
+
+                    gatherQueue = self.get_player_gather_queue(player)
+                    queueIncrease = gatherQueue.increase_excess_by_raising_smallest_tiles(remainingBadDiff)
+                    if queueIncrease <= 0:
+                        continue
+
+                    sumArmy += queueIncrease
+                    sumWithFog += queueIncrease
+                    remainingBadDiff -= queueIncrease
+
+                if remainingBadDiff > 0:
+                    currentCycleStats.approximate_fog_army_available_total += remainingBadDiff
+                    sumWithFog += remainingBadDiff
                 # sumWithFog = curTurnScores.score
 
             if self.view_info:
@@ -3301,7 +3403,14 @@ class OpponentTracker(object):
         :return: The number of cities that we expect the player could have consumed this round based on fog gather moves.
         """
         stats = self.get_current_cycle_stats_by_player(player)
-        cityPotentialCount = round(max(stats.moves_spent_gathering_fog_tiles, stats.moves_spent_gathering_fog_tiles + inTurns) / self.approximate_per_city_gather_distance)
+        gatherMoveCount = max(stats.moves_spent_gathering_fog_tiles, stats.moves_spent_gathering_fog_tiles + inTurns)
+        # UnitTests/test_OpponentTracker.py::OpponentTrackerAccountingUnitTests.test_should_not_count_retraversal_moves_as_new_city_gathering_capacity:
+        # the same inferred fog moves are already used to account for land gathering. Only the
+        # high-value portion of the deterministic gather cadence represents capacity to start
+        # gathering additional cities; low-value retraversal moves mostly move existing stacks
+        # through 2s/3s and must not make every city look fully gathered at each round rollover.
+        effectiveCityGatherMoveCount = gatherMoveCount * FOG_CITY_HIGH_VALUE_MOVES_PER_RETRACE_CYCLE / FOG_CITY_RETRACE_CYCLE_LENGTH
+        cityPotentialCount = round(effectiveCityGatherMoveCount / self.approximate_per_city_gather_distance)
         return max(0, min(stats.fog_city_count, cityPotentialCount))
 
     def get_fog_city_risk_in_turns_by_cycle_behavior(self, player, inTurns: int = 0, cityLimit: int = -1):

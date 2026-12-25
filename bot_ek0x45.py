@@ -925,7 +925,7 @@ class EklipZBot(object):
             self.initialize_from_map_for_first_time(self._map)
 
         if self.trigger_player_capture_re_eval:
-            BotEventHandlers.reevaluate_after_player_capture(self, )
+            BotEventHandlers.reevaluate_after_player_capture(self)
             self.trigger_player_capture_re_eval = False
 
         self._minAllowableArmy = -1
@@ -1013,11 +1013,17 @@ class EklipZBot(object):
             # city pool (live hXSsFBphG t141: -20 became a fake 20-army emergence).
             if emergedAmount < 0 and tile.delta.fromTile is not None:
                 continue
+            # Tests/test_OpponentTracker.py::OpponentTrackerTests.test_should_not_subtract_army_for_2_tiles_after_round_end_wtf__no_cap
+            # ArmyTracker likewise rejects negative deltas on newly revealed tiles when no tracked
+            # fog army exists: they correct speculative fog beliefs rather than marking a real
+            # departure. OpponentTracker must not also abs() them into fake emergences.
+            if emergedAmount < 0 and tile.delta.gainedSight and tile not in self.armyTracker.armies:
+                continue
             if emergedAmount > 0 or not self._map.is_player_on_team_with(tile.delta.oldOwner, tile.player):  # otherwise, this is just the player moving into fog generally.
                 self.opponent_tracker.notify_emerged_army(tile, emergingPlayer, emergedAmount)
 
         # with self.perf_timer.begin_move_event('ArmyTracker bisector'):
-        #     self.gather_kill_priorities = BotTargeting.find_fog_bisection_targets(self, )
+        #     self.gather_kill_priorities = BotTargeting.find_fog_bisection_targets(self)
 
         # if self._map.turn >= 3 and self.board_analysis.should_rescan:
         # I think reachable tiles isn't built till turn 2? so chokes aren't built properly turn 1
@@ -1287,7 +1293,7 @@ class EklipZBot(object):
         # restart the attack several turns behind.
         preservedFfaPath = self.curPath if BotFfaEndgame.is_forced_all_in(self) else None
         if self.timings and self.timings.get_turn_in_cycle(self._map.turn) == 0:
-            BotTimings.timing_cycle_ended(self, )
+            BotTimings.timing_cycle_ended(self)
             if preservedFfaPath is not None and self.curPath is None:
                 self.curPath = preservedFfaPath
                 self.viewInfo.add_info_line(
@@ -1641,7 +1647,7 @@ class EklipZBot(object):
             threat = self.dangerAnalyzer.fastestThreat
 
         if self.dangerAnalyzer.fastestAllyThreat is not None and (threat is None or self.dangerAnalyzer.fastestAllyThreat.turns < threat.turns):
-            if BotDefense.determine_should_defend_ally(self, ):
+            if BotDefense.determine_should_defend_ally(self):
                 threat = self.dangerAnalyzer.fastestAllyThreat
 
         if self.dangerAnalyzer.fastestCityThreat is not None and threat is None:
@@ -2084,13 +2090,13 @@ class EklipZBot(object):
             self.probe_hunt = None
 
         if self._map.turn < 100 and not ffaKillGatherCommitted and not generalSafetyReserving:
-            isNoExpansionGame = ((len(self._map.swamps) > 0 or len(self._map.deserts) > 0) and BotExpansionOps.get_unexpandable_ratio(self, ) > 0.7)
+            isNoExpansionGame = ((len(self._map.swamps) > 0 or len(self._map.deserts) > 0) and BotExpansionOps.get_unexpandable_ratio(self) > 0.7)
             if isNoExpansionGame or self._map.is_low_cost_city_game:
                 # # assume we must take cities instead, then.
                 # if self._map.walled_city_base_value is None or self._map.walled_city_base_value > 10:
                 #     self._map.set_walled_cities(10)
                 if self._map.turn < 30:
-                    qkPath, shouldWait = BotCityOps._check_should_wait_city_capture(self, )
+                    qkPath, shouldWait = BotCityOps._check_should_wait_city_capture(self)
                     if qkPath is not None:
                         self.info(f'f15 QUICK KILL CITY {qkPath}')
                         return qkPath.get_first_move()
@@ -2346,12 +2352,12 @@ class EklipZBot(object):
                     minTurns=minTurns,
                     maxTurns=maxTurns,
                     gatherMatrix=BotExpansionOps.get_far_gather_priority_matrix(self, defenseCriticalTileSet),
-                    captureMatrix=BotExpansionOps.get_expansion_weight_matrix(self, ),
+                    captureMatrix=BotExpansionOps.get_expansion_weight_matrix(self),
                     negativeTiles=defenseCriticalTileSet,
                     prioritizeCaptureHighArmyTiles=True,
                     useTrueValueGathered=False,
                     includeGatherPriorityAsEconValues=True,
-                    timeLimit=min(0.05, BotTimings.get_remaining_move_time(self, ))
+                    timeLimit=min(0.05, BotTimings.get_remaining_move_time(self))
                 )
 
                 if gcp is None:
@@ -2360,7 +2366,7 @@ class EklipZBot(object):
                     self.info(f'FAILED pcst FORCE_FAR_GATHERS min {minTurns}t max {maxTurns}t ideal {roughTurns}t, actual {gcp}')
                     self.info(f'FAILED pcst FORCE_FAR_GATHERS min {minTurns}t max {maxTurns}t ideal {roughTurns}t, actual {gcp}')
                     useTrueVal = False
-                    gathMat = BotGatherOps.get_gather_tiebreak_matrix(self, )
+                    gathMat = BotGatherOps.get_gather_tiebreak_matrix(self)
                     move, valGathered, turnsUsed, gatherNodes = BotGatherOps.get_gather_to_target_tiles(
                         self,
                         targets,
@@ -2420,7 +2426,7 @@ class EklipZBot(object):
         BotPathingUtils.check_cur_path(self)
 
         # needs to happen before defend_economy because defend_economy uses the properties set by this method.
-        BotDefense.check_fog_risk(self, )
+        BotDefense.check_fog_risk(self)
 
         # if ahead on economy, but not %30 ahead on army we should play defensively
         self.defend_economy = BotDefense.should_defend_economy(self, defenseCriticalTileSet)
@@ -2701,7 +2707,7 @@ class EklipZBot(object):
 
         needToKillTiles = list()
         if not self.timings.disallowEnemyGather and not self.is_all_in_losing:
-            needToKillTiles = BotCombatOps.find_key_enemy_vision_tiles(self, )
+            needToKillTiles = BotCombatOps.find_key_enemy_vision_tiles(self)
             for tile in needToKillTiles:
                 self.viewInfo.add_targeted_tile(tile, TargetStyle.RED)
 
@@ -2891,14 +2897,19 @@ class EklipZBot(object):
                     return BotExpansionOps.commit_launch(self, selectedOption, launchMove)
 
         if not BotStateQueries.is_all_in(self):
-            with self.perf_timer.begin_move_event(f'No move found leafMove'):
-                leafMove = BotExpansionOps.find_leaf_move(self, self.captureLeafMoves)
+            if self.expansion_plan and self.expansion_plan.all_paths:
+                for path in self.expansion_plan.all_paths:
+                    if not path.start.tile.isGeneral:
+                        self.info(f'NO MOVE quickexpand fallback: {path}')
+                        return path.get_first_move()
+
+            leafMove = BotExpansionOps.find_leaf_move(self, self.captureLeafMoves)
             if leafMove is not None:
                 self.info(f"No move found leafMove? {str(leafMove)}")
                 return leafMove
 
         self.curPathPrio = -1
-        if BotTimings.get_remaining_move_time(self, ) > 0.01:
+        if BotTimings.get_remaining_move_time(self) > 0.01:
             with self.perf_timer.begin_move_event('FOUND NO MOVES GATH'):
                 self.info(f'No move found main gather')
                 targets = []
@@ -2931,7 +2942,6 @@ class EklipZBot(object):
 
         if move is None:
             self.info("Found-no-moves-gather found no move, random expansion move?")
-
 
         elif BotPathingUtils.is_move_safe_valid(self, move):
             self.info(f"Found-no-moves-gather found {value}v/{turns}t gather, using {move}")
@@ -3076,7 +3086,8 @@ class EklipZBot(object):
                         self.leafMoves.append(mv)
                         if tile.army > 1 and tile.army - 1 > nextTile.army:
                             self.captureLeafMoves.append(mv)
-                            if tile.army > 2 and tile.army // 2 > nextTile.army:
+                            half = tile.army // 2
+                            if tile.army > 2 and half > nextTile.army and SearchUtils.any_where(tile.movable, lambda t: t != nextTile and t.army < tile.army - half and (not self._map.is_tile_friendly(t) and not t.isObstacle and not t.isSwamp and (not t.isDesert or t.player >= 0))):
                                 mv.move_half = True
                 if tile.army > largePlayerTileThreshold:
                     self.largePlayerTiles.append(tile)

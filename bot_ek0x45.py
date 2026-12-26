@@ -2812,17 +2812,20 @@ class EklipZBot(object):
                 self.info(f"quickExpand leafMove {move}")
                 return move
 
-        expMove = BotExpansionOps._get_expansion_plan_quick_capture_move(self, offenseNegativeTileSet)
-        if expMove:
-            self.info(f"quickCap move {expMove}")
-            return expMove
-
+        # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_pre_gather_core_armies_and_hold_all_cities_against_fog_push:
+        # core gathers run before quickCap while eligible quick-cap source tiles are protected
+        # as gather negatives when safe, so the gather no longer spends them first.
         with self.perf_timer.begin_move_event(f'MAIN GATHER OUTER, negs {[str(t) for t in offenseNegativeTileSet]}'):
             gathMove = BotGatherOps.try_find_gather_move(self, threat, offenseNegativeTileSet, self.captureLeafMoves, needToKillTiles)
 
         if gathMove is not None:
             # already logged / perf countered internally
             return gathMove
+
+        expMove = BotExpansionOps._get_expansion_plan_quick_capture_move(self, offenseNegativeTileSet)
+        if expMove:
+            self.info(f"quickCap move {expMove}")
+            return expMove
 
         isFfaAfkScenario = self._map.remainingCycleTurns > 14 and BotStateQueries.is_still_ffa_and_non_dominant(self) and self._map.cycleTurn < self.timings.launchTiming and not self._map.is_walled_city_game
         if isFfaAfkScenario:

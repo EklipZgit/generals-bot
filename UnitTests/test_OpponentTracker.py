@@ -129,6 +129,24 @@ class OpponentTrackerUnitTests(unittest.TestCase):
         self.assertFalse(opponent_tracker.did_player_already_attack_this_round(1))
 
 
+    def test_should_report_not_yet_attacked_when_unemerged_fog_gather_and_cities_remain(self):
+        """M-6B1aDlJ t710 (Tests/test_BotBehavior.py::BotBehaviorTests.test_should_pre_gather_core_armies_and_hold_all_cities_against_fog_push):
+        fog-gathered army that has not emerged is pre-attack gathering, not committed attack
+        army, so a big unemerged fog mass plus fog cities must read as not-yet-attacked even
+        with a leftover visible stack and a small border skirmish on the books."""
+        # gathered 35 - unemerged 31 + annihilated 10 + visible leftover stack 32 = 46 committed;
+        # unemerged 31 + fogCity 90//2 = 76 > 46 -> not yet attacked.
+        big_leftover = type('TileStub', (), {'visible': True, 'isCity': False, 'isGeneral': False, 'army': 33})()
+        opponent_tracker = self._build_attack_check_tracker(35, 10, 0, 31, 90)
+        opponent_tracker.map.players = [None, type('PlayerStub', (), {'tiles': [big_leftover]})()]
+        opponent_tracker.assumed_player_average_tile_values = [0.0, 1.0]
+        self.assertFalse(opponent_tracker.did_player_already_attack_this_round(1))
+
+        # gathered 50 - unemerged 50 + annihilated 3 = 3 committed;
+        # unemerged 50 + fogCity 0//2 = 50 > 3 -> not yet attacked.
+        opponent_tracker = self._build_attack_check_tracker(50, 3, 0, 50, 0)
+        self.assertFalse(opponent_tracker.did_player_already_attack_this_round(1))
+
 class OpponentTrackerAccountingUnitTests(TestBase):
     def test_should_pull_only_emergence_deficit_from_fog_cities(self):
         mapFile = 'GameContinuationEntries/should_load_map_data___P0YO4V4u8---0--111.txtmap'

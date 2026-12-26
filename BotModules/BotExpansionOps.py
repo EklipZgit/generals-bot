@@ -3929,22 +3929,33 @@ class BotExpansionOps:
         return move
 
     @staticmethod
-    def _get_expansion_plan_quick_capture_move(bot: EklipZBot, defenseCriticalTileSet: typing.Set[Tile]) -> Move | None:
+    def _get_eligible_quick_capture_paths(bot: EklipZBot, defenseCriticalTileSet: typing.Set[Tile]) -> typing.List[typing.Tuple[float, TilePlanInterface]]:
+        """Collect every expansion quick-capture path passing the quick-capture eligibility
+        checks as (scoreVt, path) pairs with scoreVt > 1.1, sorted descending deterministically.
+
+        Tests/test_BotBehavior.py::BotBehaviorTests.test_should_pre_gather_core_armies_and_hold_all_cities_against_fog_push:
+        extracted from _get_expansion_plan_quick_capture_move so
+        get_quick_capture_protected_source_tiles can reserve the same eligible quick-cap
+        sources as gather negatives instead of the gather spending them first.
+        """
         if not bot.behavior_allow_pre_gather_greedy_leaves:
-            return None
+            return []
 
         if bot.currently_forcing_out_of_play_gathers:
-            return None
+            return []
 
         if (
                 (bot._map.remainingPlayers != 2 and not bot._map.is_2v2)
                 or bot.approximate_greedy_turns_avail <= 0
         ):
-            return None
+            return []
+
+        if bot.expansion_plan is None:
+            return []
 
         if (bot.opponent_tracker.winning_on_economy(byRatio=1.35, cityValue=5, offset=bot.behavior_pre_gather_greedy_leaves_offset)):
             bot.viewInfo.add_info_line(f'Skipping expansion quick capture due to massively winning on tiles')
-            return None
+            return []
 
         negativeTiles = defenseCriticalTileSet.copy()
         # UnitTests/test_fix_botexpansion_crashes.py::BotExpansionOpsCrashRegressionTests.test_quick_capture_move_handles_missing_gather_path:
@@ -3953,9 +3964,6 @@ class BotExpansionOps:
         # when there is no gather path there are no gather tiles to exclude from quick captures.
         if bot.target_player_gather_path is not None and not bot.timings.in_launch_timing(bot._map.turn):
             negativeTiles.update(bot.target_player_gather_path.tileList)
-
-        move = None
-        maxPath: TilePlanInterface | None = None
 
         highValueSet = set()
 
@@ -3978,7 +3986,7 @@ class BotExpansionOps:
                 highValueSet.add(tile)
                 continue
 
-        maxScoreVt = -1
+        eligible: typing.List[typing.Tuple[float, TilePlanInterface]] = []
         for path in bot.expansion_plan.all_paths:
             # Launch routes execute only through the timed commit path, never as a
             # bare quick-capture first-move. First25 expansion plans likewise commit
@@ -4014,19 +4022,44 @@ class BotExpansionOps:
             # same length-0-options root cause as the FE log line: a single-tile path has
             # length 0, so divide by max(length, 1) instead of crashing the quick-capture scan.
             scoreVt = path.econValue / max(path.length, 1)
-            if maxPath is None or maxScoreVt < scoreVt:
-                maxPath = path
-                maxScoreVt = scoreVt
+            if scoreVt > 1.1:
+                eligible.append((scoreVt, path))
 
-        if maxPath is not None and maxScoreVt > 1.1:
-            move = maxPath.get_first_move()
-        #     if bot.timings.in_gather_split(bot._map.turn) and bot.timings.splitTurns < bot.timings.launchTiming:
-        #         bot.timings.splitTurns += 1
-        #         bot.info(f'greedy exp move {move} (vt {maxScoreVt:.2f}), inc gather {bot.timings.splitTurns - 1}->{bot.timings.splitTurns}')
-        #     else:
-        #         bot.info(f'greedy exp move {move} (vt {maxScoreVt:.2f})')
+        eligible.sort(key=lambda pair: (-pair[0], -pair[1].econValue, pair[1].length, pair[1].get_first_move().source.tile_index, pair[1].get_first_move().dest.tile_index))
+        return eligible
 
-        return move
+    @staticmethod
+    def get_quick_capture_protected_source_tiles(bot: EklipZBot, defenseCriticalTileSet: typing.Set[Tile]) -> typing.Set[Tile]:
+        """Source tiles of eligible quick-capture paths that fit inside the remaining greedy
+        turn budget, in descending value-density order, so the main gather can protect them
+        as negatives instead of spending their army before the quick capture fires.
+
+        Tests/test_BotBehavior.py::BotBehaviorTests.test_should_pre_gather_core_armies_and_hold_all_cities_against_fog_push:
+        automatically empty whenever quick captures are impossible (defend_economy zeroes
+        approximate_greedy_turns_avail, currently_forcing_out_of_play_gathers, no expansion
+        plan, etc.), so protection never fires when the quick capture could not.
+        """
+        protected: typing.Set[Tile] = set()
+        reservedTurns = 0
+        for scoreVt, path in BotExpansionOps._get_eligible_quick_capture_paths(bot, defenseCriticalTileSet):
+            firstMove = path.get_first_move()
+            if firstMove is None or firstMove.source in protected:
+                continue
+            if reservedTurns + path.length <= bot.approximate_greedy_turns_avail:
+                protected.add(firstMove.source)
+                reservedTurns += path.length
+        return protected
+
+    @staticmethod
+    def _get_expansion_plan_quick_capture_move(bot: EklipZBot, defenseCriticalTileSet: typing.Set[Tile]) -> Move | None:
+        # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_pre_gather_core_armies_and_hold_all_cities_against_fog_push:
+        # the picker is a thin wrapper over the shared eligibility scan; gather-negative
+        # protection uses the same ordering so the protected source is the move that would fire.
+        eligible = BotExpansionOps._get_eligible_quick_capture_paths(bot, defenseCriticalTileSet)
+        if len(eligible) > 0:
+            return eligible[0][1].get_first_move()
+        return None
+
 
     @staticmethod
     def _get_avoid_other_players_expansion_matrix(bot: EklipZBot) -> MapMatrixInterface[float]:

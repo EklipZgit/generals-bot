@@ -541,12 +541,6 @@ class BotCityOps:
         if gatherNodes is None:
             return None
 
-        unprunedGatherNodes = GatherTreeNode.clone_nodes(gatherNodes)
-        hasConvoyInvestment = False
-        for node in GatherTreeNode.iterate_tree_nodes(unprunedGatherNodes):
-            if node.tile.player == bot.general.player and node.tile.army > 2 and node.tile.delta.fromTile is not None:
-                hasConvoyInvestment = True
-                break
         prunedTurns, prunedValue, prunedGatherNodes = Gather.prune_mst_to_army_with_values(
             gatherNodes,
             survivalThreshold + 1,
@@ -558,19 +552,13 @@ class BotCityOps:
             skipCityIncrementTiles={targetCity},
             preferPrune=bot.expansion_plan.preferred_tiles if bot.expansion_plan is not None else None,
             viewInfo=bot.viewInfo if bot.info_render_gather_values else None)
+        # Tests/test_OffensiveMicro.py::OffensiveMicroTests.test_should_hold_contested_cities_that_are_about_to_be_recaptured_by_playing_forcing_moves:
+        # A recently moved army does not make an understrength gather a city capture.
         if prunedValue < survivalThreshold:
-            if threat.turns > 1 or not hasConvoyInvestment:
-                logbook.info(
-                    f'RECAPTURE_OPTION_REJECT city={targetCity} reason=insufficient_increment_adjusted_gather '
-                    f'prunedValue={prunedValue} required={survivalThreshold} turns={prunedTurns}')
-                return None
-            # Tests/test_Defense.py::DefenseTests.test_should_commit_to_dead_city_recapture_gather_with_city_increment:
-            # on the capture turn the increment-adjusted static prune can amputate the trailing
-            # convoy that is already in motion even though that convoy is exactly what makes the
-            # post-capture capture planner viable next turn. Keep the bounded unpruned gather for
-            # this one-turn ownership-transition evaluation so the same army remains visible to
-            # move selection instead of being orphaned by a model artifact.
-            prunedGatherNodes = unprunedGatherNodes
+            logbook.info(
+                f'RECAPTURE_OPTION_REJECT city={targetCity} reason=insufficient_increment_adjusted_gather '
+                f'prunedValue={prunedValue} required={survivalThreshold} turns={prunedTurns}')
+            return None
 
         nodeLookup = {node.tile: node for node in GatherTreeNode.iterate_tree_nodes(prunedGatherNodes)}
 

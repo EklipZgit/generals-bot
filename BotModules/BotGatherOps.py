@@ -142,7 +142,10 @@ class BotGatherOps:
             if city in bot.win_condition_analyzer.contestable_cities and bot.win_condition_analyzer.was_city_recently_contested(city, capture_cutoff_ago_turns=cutoff):
                 bot.viewInfo.add_info_line(f'Bypassing econ defense due to recently contested city')
                 return bot.quick_kill_city_plan_option.get_first_move()
-            if bot.quick_kill_city_plan_option.length < 6:
+            # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_pre_gather_core_armies_and_hold_all_cities_against_fog_push:
+            # the short city quick kill may not bypass econ defense while a positive fog-risk
+            # deficit says the enemy deathball outmasses us; the city is not worth the cities.
+            if bot.quick_kill_city_plan_option.length < 6 and (not bot.defend_economy or BM.BotDefense.BotDefense.get_approximate_fog_risk_deficit(bot) <= 0):
                 bot.viewInfo.add_info_line(f'Bypassing econ defense due to short city quick kill')
                 return bot.quick_kill_city_plan_option.get_first_move()
 
@@ -315,6 +318,14 @@ class BotGatherOps:
                 gatherNegatives,
                 is_need_to_kill_gather=usingNeedToKill)
 
+            # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_pre_gather_core_armies_and_hold_all_cities_against_fog_push:
+            # eligible quick-capture source tiles are gather negatives when safe, so the core
+            # pre-gather (now running before quickCap) does not spend the army the quick cap needs.
+            if not bot.defend_economy and not BotStateQueries.is_all_in(bot) and not bot.likely_kill_push:
+                quickCapProtected = BM.BotExpansionOps.BotExpansionOps.get_quick_capture_protected_source_tiles(bot, defenseCriticalTileSet)
+                if len(quickCapProtected) > 0:
+                    gatherNegatives = gatherNegatives.union(quickCapProtected)
+
             if bot.currently_forcing_out_of_play_gathers or bot.defend_economy:
                 if bot.currently_forcing_out_of_play_gathers:
                     gathString += " +out of play"
@@ -338,7 +349,11 @@ class BotGatherOps:
             distancePriorities = bot.board_analysis.intergeneral_analysis.bMap
             deficit = BM.BotDefense.BotDefense.get_approximate_fog_risk_deficit(bot)
             remainingCycleTurns = bot._map.remainingCycleTurns
-            if bot.defend_economy and deficit - bot.shortest_path_to_target_player.length > bot._map.cycleTurn:
+            # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_pre_gather_core_armies_and_hold_all_cities_against_fog_push:
+            # the deficit capped at cityLimit=3 minus the path length drops below cycleTurn
+            # long before the fog push arrives; an active likely_kill_push must keep the
+            # full-round defensive gather block (and its own kill-push target logic) engaged.
+            if bot.defend_economy and (bot.likely_kill_push or deficit - bot.shortest_path_to_target_player.length > bot._map.cycleTurn):
                 turnInCycle = bot.timings.get_turn_in_cycle(bot._map.turn)
                 centralDefensePoint = bot.board_analysis.central_defense_point
                 centralDefenseDistance = bot.distance_from_general(centralDefensePoint)
@@ -350,7 +365,11 @@ class BotGatherOps:
 
                 gatherTargets = bot.defensive_spanning_tree.copy()
                 path = BotPathingUtils.get_path_to_targets(bot, gatherTargets, fromTile=bot.win_condition_analyzer.best_target_player_attack_target, preferEnemy=not bot.all_in_city_behind and not bot.is_all_in_losing, avoidUsingExpandables=False)
-                gatherTargets.update(path.tileList)
+                # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_pre_gather_core_armies_and_hold_all_cities_against_fog_push:
+                # get_path_to_targets returns None when no route reaches the targets (same crash
+                # class as the guard above); None means nothing to add, not an error.
+                if path is not None:
+                    gatherTargets.update(path.tileList)
                 if bot.likely_kill_push and bot.enemy_attack_path is not None:
                     # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_defend_against_obvious_incoming_all_in:
                     # enemy_attack_path runs enemy fog -> our general (tail = our general); the
@@ -384,7 +403,11 @@ class BotGatherOps:
                         gathString = " +RISKPATH" + gathString
                 if tgTurns < 10:
                     tgTurns = 10
-                    pruneToValuePerTurn = True
+                    # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_pre_gather_core_armies_and_hold_all_cities_against_fog_push:
+                    # under an active likely_kill_push we are short of the incoming push; pruning the
+                    # defensive gather down to 80% (4*value//5) discards far gathered branches like 10,5(24a).
+                    if not bot.likely_kill_push:
+                        pruneToValuePerTurn = True
 
                 tgTurns += bot.distance_from_general(centralDefensePoint)
 
@@ -537,7 +560,13 @@ class BotGatherOps:
 
         # When not defending economy and not likely kill push, order cities/generals late in the already-built gather forest.
         # When defending economy or likely kill push, do NOT deprioritize them in leaf ordering.
-        delayCities = not bot.defend_economy and not (bot.likely_kill_push and len(bot._map.players[bot._map.player_index].cities) > 1)
+        # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_pre_gather_core_armies_and_hold_all_cities_against_fog_push:
+        # early defensive pre-gathers inside the split with no visible threat must still
+        # delay city tiles in leaf ordering so the core armies feed the gather first.
+        inEarlyPreGather = turnCycleOffset < bot.timings.splitTurns and bot.dangerAnalyzer.fastestThreat is None
+        delayCities = (not bot.defend_economy or inEarlyPreGather) and not (
+            bot.likely_kill_push and len(bot._map.players[bot._map.player_index].cities) > 1 and not inEarlyPreGather
+        )
         # Tests/test_Gather.py::test_should_continue_gather_branch_after_initial_leaf_move_4_turns:
         # every use of this selector inside gather evaluation must be built against the forest
         # whose leaves are being ordered, so pass a factory rather than a forestless closure.
@@ -1154,6 +1183,10 @@ class BotGatherOps:
 
         if not foundContinuationTile:
             return set()
+        # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_pre_gather_core_armies_and_hold_all_cities_against_fog_push:
+        # re-emptying the tile just moved last turn (eg a city that regenerated to 2 army) is not
+        # continuing the branch; the continuation is the downstream leaves beyond it.
+        continuationLeafTileIndices.discard(bot.last_leaf_gather_move.source.tile_index)
         return continuationLeafTileIndices
 
     @staticmethod

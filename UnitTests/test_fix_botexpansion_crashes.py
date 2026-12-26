@@ -615,5 +615,63 @@ class BotExpansionOpsCrashRegressionTests(unittest.TestCase):
         bot = self._make_quick_capture_bot([ok_path], [enemyA])
         self.assertIsNotNone(BotExpansionOpsModule.BotExpansionOps._get_expansion_plan_quick_capture_move(bot, set()))
 
+    def _make_protected_tiles_quick_cap_paths(self):
+        """Two eligible quick-cap paths with distinct friendly sources plus a general-sourced one."""
+        enemy = _StubTile(tile_index=50, x=10, y=5, player=1, army=1, isNeutral=False)
+        srcBest = _StubTile(tile_index=51, x=8, y=5, player=0, army=9, isNeutral=False)
+        srcSecond = _StubTile(tile_index=52, x=7, y=5, player=0, army=8, isNeutral=False)
+        generalTile = _StubTile(tile_index=53, x=6, y=5, player=0, army=30, isGeneral=True, isNeutral=False)
+
+        class _ProtectedCapPath(_StubPath):
+            def __init__(self, tile_list, first_move, **kwargs):
+                super().__init__(tile_list, **kwargs)
+                self._first_move = first_move
+
+            def get_first_move(self):
+                return self._first_move
+
+            def get_move_list(self):
+                return [self._first_move]
+
+        best = _ProtectedCapPath(
+            [srcBest, enemy], SimpleNamespace(source=srcBest, dest=enemy), length=10, econ_value=24.0)
+        second = _ProtectedCapPath(
+            [srcSecond, enemy], SimpleNamespace(source=srcSecond, dest=enemy), length=10, econ_value=12.0)
+        general_path = _ProtectedCapPath(
+            [generalTile, enemy], SimpleNamespace(source=generalTile, dest=enemy), length=1, econ_value=100.0)
+        return enemy, srcBest, srcSecond, best, second, general_path
+
+    def test_quick_capture_protected_source_tiles_respects_budget_and_exclusions(self):
+        """Tests/test_BotBehavior.py::BotBehaviorTests.test_should_pre_gather_core_armies_and_hold_all_cities_against_fog_push:
+        eligible >1.1 v/t quick-cap sources are protected in descending value density up to
+        approximate_greedy_turns_avail; never general-sourced, never when greedy turns or the
+        expansion plan are missing, never paths crossing defenseCriticalTileSet."""
+        enemy, srcBest, srcSecond, best, second, general_path = self._make_protected_tiles_quick_cap_paths()
+
+        bot = self._make_quick_capture_bot([general_path, second, best], [enemy])
+        protected = BotExpansionOpsModule.BotExpansionOps.get_quick_capture_protected_source_tiles(bot, set())
+        # both fit the greedy-30 budget (10 + 10 <= 30); general-sourced path never protected.
+        self.assertEqual({srcBest, srcSecond}, protected)
+
+        # tighter budget: best (2.4 v/t) reserves first, second no longer fits (10 + 10 > 15).
+        bot = self._make_quick_capture_bot([second, best], [enemy])
+        bot.approximate_greedy_turns_avail = 15
+        protected = BotExpansionOpsModule.BotExpansionOps.get_quick_capture_protected_source_tiles(bot, set())
+        self.assertEqual({srcBest}, protected)
+
+        # no greedy turns -> empty
+        bot = self._make_quick_capture_bot([best], [enemy])
+        bot.approximate_greedy_turns_avail = 0
+        self.assertEqual(set(), BotExpansionOpsModule.BotExpansionOps.get_quick_capture_protected_source_tiles(bot, set()))
+
+        # no expansion plan -> empty
+        bot = self._make_quick_capture_bot([best], [enemy])
+        bot.expansion_plan = None
+        self.assertEqual(set(), BotExpansionOpsModule.BotExpansionOps.get_quick_capture_protected_source_tiles(bot, set()))
+
+        # path intersecting defenseCriticalTileSet is ineligible, so its source is not protected
+        bot = self._make_quick_capture_bot([best], [enemy])
+        self.assertEqual(set(), BotExpansionOpsModule.BotExpansionOps.get_quick_capture_protected_source_tiles(bot, {enemy}))
+
 if __name__ == '__main__':
     unittest.main()

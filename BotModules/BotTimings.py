@@ -80,11 +80,16 @@ class BotTimings:
         defensiveTiles.update(bot.defensive_spanning_tree)
 
         # We also need to include our largest attacking tile if it is close to the enemy general
+        # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_pre_gather_core_armies_and_hold_all_cities_against_fog_push:
+        # only count the large tile when it is genuinely in a position to base race (near the
+        # enemy general relative to the launch distance); the t710 core 33-stack deep in our
+        # own territory is defensive army, not a race threat, and counting it zeroed greedT.
         for largeTile in bot.largePlayerTiles:
             if largeTile not in defensiveTiles:
-                # TODO only if in a position to base race...?
-                defensiveTiles.add(largeTile)
-                break
+                if (bot.board_analysis.intergeneral_analysis is not None
+                        and bot.board_analysis.intergeneral_analysis.bMap.raw[largeTile.tile_index] <= min(8, bot.shortest_path_to_target_player.length // 2)):
+                    defensiveTiles.add(largeTile)
+                    break
 
         frArmy = BotCombatQueries.sum_friendly_army_near_or_on_tiles(bot, defensiveTiles, distance=0, player=bot.general.player)
         enArmyOffset = 0

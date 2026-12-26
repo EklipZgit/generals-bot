@@ -456,6 +456,12 @@ class BotDefense:
 
         realThreats = []
         anyRealThreat = False
+        # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_pre_gather_core_armies_and_hold_all_cities_against_fog_push:
+        # killing a threat stack at a closer city also neutralizes that same stack's threat to the
+        # general behind it, so tiles critical to one threat's defense must only be gather negatives
+        # for threats from a different source tile, not for the same stack's other threats.
+        baseDefenseCriticalTileSet: typing.Set[Tile] = outputDefenseCriticalTileSet.copy()
+        defenseCriticalByThreatSource: typing.Dict[Tile, typing.Set[Tile]] = {}
         for threatIdx, threat in enumerate(threats):
             interceptMove, interceptPath, intOption, interceptDelayed = interceptChecks[threatIdx]
             if interceptDelayed:
@@ -506,14 +512,21 @@ class BotDefense:
                     for tile in additionalNegatives:
                         bot.viewInfo.add_targeted_tile(tile, TargetStyle.WHITE, radiusReduction=9)
                     outputDefenseCriticalTileSet.update(additionalNegatives)
+                    baseDefenseCriticalTileSet.update(additionalNegatives)
                     timeLimit = 0.05
                     if not threat.path.tail.tile.isGeneral:
                         timeLimit = 0.015
+                    otherThreatCriticalTiles: typing.Set[Tile] = {
+                        t
+                        for src, tiles in defenseCriticalByThreatSource.items()
+                        if src != threat.path.start.tile
+                        for t in tiles
+                    }
                     move, valueGathered, turnsUsed, gatherNodes = BotDefense.get_gather_to_threat_path(
                         bot,
                         threat,
                         requiredContribution=survivalThreshold,
-                        additionalNegatives=additionalNegatives | outputDefenseCriticalTileSet,
+                        additionalNegatives=additionalNegatives | baseDefenseCriticalTileSet | otherThreatCriticalTiles,
                         addlTurns=0,
                         timeLimit=timeLimit)
 
@@ -597,7 +610,9 @@ class BotDefense:
                             else:
                                 leavesGreaterThanBlockDistance = GatherTreeNode.get_tree_leaves_further_than_distance(pruned, threat.armyAnalysis.aMap, saveTurns - flipThingy - 1)
                                 if len(leavesGreaterThanBlockDistance) > 0:
-                                    outputDefenseCriticalTileSet.update([n.tile for n in leavesGreaterThanBlockDistance])
+                                    blockDistanceTiles = [n.tile for n in leavesGreaterThanBlockDistance]
+                                    outputDefenseCriticalTileSet.update(blockDistanceTiles)
+                                    defenseCriticalByThreatSource.setdefault(threat.path.start.tile, set()).update(blockDistanceTiles)
 
                             if sumPrunedTurns >= threat.turns or anyLeafIsSameDistAsThreat:
                                 # Tests/test_CityContestation.py::test_should_retake_lost_city_instead_of_idling
@@ -710,6 +725,7 @@ class BotDefense:
                                         else:
                                             logbook.info(f'    outputDefenseCriticalTileSet adding {str(tn.tile)}')
                                             outputDefenseCriticalTileSet.add(tn.tile)
+                                            defenseCriticalByThreatSource.setdefault(threat.path.start.tile, set()).add(tn.tile)
 
                                     GatherTreeNode.foreach_tree_node(pruned, addPrunedDefenseToDefenseNegatives)
 
@@ -3864,8 +3880,10 @@ class BotDefense:
         teams = bot._map.team_ids_by_player_index
         team = teams[bot.player.index]
         altWorth = sum(t.army for t in bot.defensive_spanning_tree if teams[t.player] == team)
-        pushRiskTurns = cycleTurnsLeft - bot.shortest_path_to_target_player.length
-        pushRiskTurns = 0
+        # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_pre_gather_core_armies_and_hold_all_cities_against_fog_push:
+        # the fog push needs cycleTurnsLeft - path length turns to arrive; zeroing this
+        # hid the t710 deathball risk entirely and let city quick-caps bypass the defense.
+        pushRiskTurns = max(0, cycleTurnsLeft - bot.shortest_path_to_target_player.length)
 
         if bot.targetPlayer != -1:
             fogRisk = bot.opponent_tracker.get_approximate_fog_army_risk(bot.targetPlayer, inTurns=pushRiskTurns, cityLimit=3)
@@ -4005,16 +4023,17 @@ class BotDefense:
         halfDist = bot.shortest_path_to_target_player.length - bot.shortest_path_to_target_player.length // 2
 
         oppArmy = bot.opponent_tracker.get_approximate_fog_army_risk(bot.targetPlayer, logContext='check_should_def_eco_on_cycle_behav')
-        enGathered = 0
-        enData = bot.opponent_tracker.get_current_cycle_stats_by_player(bot.targetPlayer)
-        if enData:
-            enGathered = enData.approximate_army_gathered_this_cycle
-        if oppArmy < enGathered:
-            bot.viewInfo.add_info_line(f'Skipping defense play because fogRisk {oppArmy} < en gathered {enGathered}.')
-            return False
 
         threatPath = bot.target_player_gather_path
 
+        # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_pre_gather_core_armies_and_hold_all_cities_against_fog_push:
+        # the visible enemy attack path army must inflate oppArmy before the enGathered early-out;
+        # once the deathball emerged from fog the raw fog risk collapsed (155 -> 30) and the
+        # 'fogRisk < en gathered' early return disengaged all defensive play on t739-747 while the
+        # visible 190-army stack walked the city row.
+        enPath = None
+        enemyAttackPathVal = 0
+        enemyAttackPathEnOrFogTiles = 0.0
         if bot.enemy_attack_path is not None:
             enPath = bot.enemy_attack_path.get_subsegment(halfDist + 2, end=True)
 
@@ -4030,12 +4049,26 @@ class BotDefense:
                 bot.viewInfo.add_info_line(f'dangerPath with army {enemyAttackPathVal}, increasing oppArmy risk by that.')
                 oppArmy += enemyAttackPathVal
 
-            if enemyAttackPathEnOrFogTiles > halfDist // 2:
-                bot.viewInfo.add_info_line(f'likely_kill_push: danger enTileCount weighted {enemyAttackPathEnOrFogTiles:.1f}>halfDist/2 {halfDist//2}, triggering defensive play.')
-                bot.info(f'LKP=T pathTileEvidence={enemyAttackPathEnOrFogTiles:.1f}>{halfDist//2}(halfDist//2) opp={oppArmy} pathArmy={enemyAttackPathVal} path={bot.enemy_attack_path}')
-                bot.likely_kill_push = True
+        enGathered = 0
+        enData = bot.opponent_tracker.get_current_cycle_stats_by_player(bot.targetPlayer)
+        if enData:
+            enGathered = enData.approximate_army_gathered_this_cycle
+        if oppArmy < enGathered:
+            bot.viewInfo.add_info_line(f'Skipping defense play because fogRisk {oppArmy} < en gathered {enGathered}.')
+            return False
 
-        sketchDist = bot.board_analysis.within_flank_danger_play_area_threshold
+        # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_pre_gather_core_armies_and_hold_all_cities_against_fog_push:
+        # this stays below the enGathered early return so an early return never leaves likely_kill_push = True.
+        if bot.enemy_attack_path is not None and enemyAttackPathEnOrFogTiles > halfDist // 2:
+            bot.viewInfo.add_info_line(f'likely_kill_push: danger enTileCount weighted {enemyAttackPathEnOrFogTiles:.1f}>halfDist/2 {halfDist//2}, triggering defensive play.')
+            bot.info(f'LKP=T pathTileEvidence={enemyAttackPathEnOrFogTiles:.1f}>{halfDist//2}(halfDist//2) opp={oppArmy} pathArmy={enemyAttackPathVal} path={bot.enemy_attack_path}')
+            bot.likely_kill_push = True
+
+        # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_pre_gather_core_armies_and_hold_all_cities_against_fog_push:
+        # within_flank_danger_play_area_threshold is a two-general ellipse sum (33 on this map);
+        # with no inbound flank path it made turnsLeft <= max(halfDist, sketchDist) bypass
+        # likely_kill_push defense for almost the entire cycle (t711-738).
+        sketchDist = 0
         if bot.sketchiest_potential_inbound_flank_path is not None:
             sketchDist = bot._map.get_distance_between(bot.general, bot.sketchiest_potential_inbound_flank_path.tail.tile)
 
@@ -4052,7 +4085,12 @@ class BotDefense:
                 # requests the separate LKP gather when the round plan can't help.
                 bot.likely_kill_push = False
                 return False
-        if not bot.opponent_tracker.winning_on_economy(byRatio=1.01, offset=0 - bot.shortest_path_to_target_player.length):
+        # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_pre_gather_core_armies_and_hold_all_cities_against_fog_push:
+        # an active likely_kill_push means the enemy is already coming; applying the
+        # -path-length econ offset demanded a +24 tile lead before defending, so a +16
+        # tile / +25 army lead still bypassed defense into the t739 deathball.
+        econOffset = 0 if bot.likely_kill_push else (0 - bot.shortest_path_to_target_player.length)
+        if not bot.opponent_tracker.winning_on_economy(byRatio=1.01, offset=econOffset):
             # Tests/test_Expansion.py::ExpansionTests.test_should_flow_toward_enemy_chain_not_gather_off_attack_line:
             # defending economy while behind on economy is self-defeating: the economic turtle mode exists to
             # protect a lead, and engaging it from a deficit cedes the round-end tile swing we need to equalize
@@ -4066,10 +4104,21 @@ class BotDefense:
                 bot.likely_kill_push = False
             return False
 
-        if bot.timings.get_turns_left_in_cycle(bot._map.turn) <= max(halfDist, sketchDist):
+        # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_pre_gather_core_armies_and_hold_all_cities_against_fog_push:
+        # halfDist measures the inter-general distance, but a visible attack stack already most of
+        # the way down its path is much closer to our cities/general than halfDist; using halfDist
+        # here made the end-of-round bypass treat an imminent visible push as too late to defend.
+        endRoundMinDist = halfDist
+        if bot.enemy_attack_path is not None and enemyAttackPathVal > 5:
+            visAttackTiles = [t for t in enPath.tileList if bot._map.is_tile_on_team_with(t, bot.targetPlayer) and t.visible and t.army > 1]
+            if visAttackTiles:
+                defendedAssets = [bot.general] + list(bot._map.players[bot.general.player].cities)
+                endRoundMinDist = min(halfDist, min(bot._map.get_distance_between(vt, a) for vt in visAttackTiles for a in defendedAssets))
+
+        if bot.timings.get_turns_left_in_cycle(bot._map.turn) <= max(endRoundMinDist, sketchDist):
             if bot.likely_kill_push:
                 bot.viewInfo.add_info_line(f'bypassing likely_kill_push defense due to near end-of-round')
-                bot.info(f'LKP bypass endRound turnsLeft={bot.timings.get_turns_left_in_cycle(bot._map.turn)} min={max(halfDist, sketchDist)}')
+                bot.info(f'LKP bypass endRound turnsLeft={bot.timings.get_turns_left_in_cycle(bot._map.turn)} min={max(endRoundMinDist, sketchDist)}')
                 # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_not_gather_against_likely_kill_threat_when_must_attack_especially_when_up_on_gathered_army:
                 # If the cycle is too close to ending to defend the predicted path, this is not an actionable kill-push state for downstream gather targeting.
                 bot.likely_kill_push = False

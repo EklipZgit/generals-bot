@@ -3192,8 +3192,14 @@ class OpponentTracker(object):
                     for t in teamPlayer.tiles:
                         if t.visible and not t.isCity and not t.isGeneral and t.army > tileCutoff:
                             visible_army_large += t.army - 1
-        gathered = (
+        # Tests/test_BotBehavior.py::BotBehaviorTests.test_should_pre_gather_core_armies_and_hold_all_cities_against_fog_push:
+        # army gathered in fog that has not emerged yet is pre-attack gathering, not committed
+        # attack army: the t710 deathball gathered ~35 in fog while only ~31 remained unemerged,
+        # so the raw comparison counted the same army twice and reported a phantom attack.
+        unemerged_fog_army = max(0, stats._approximate_fog_army_available_total)
+        committed_attack_army = (
             stats.approximate_army_gathered_this_cycle
+            - unemerged_fog_army
             + stats.army_annihilated_visible
             + stats.army_annihilated_fog
             + visible_army_large
@@ -3201,10 +3207,10 @@ class OpponentTracker(object):
             # and increments this counter whenever a fog neutral capture draws from gathered army,
             # so adding it back prevents gathered drifting negative as the opponent expands in fog
             # (which flipped this check back to False mid-launch on y03CneSyk t81).
-            + getattr(stats, 'number_assumed_two_expansions_that_may_be_fog_distance', 0)
+            + stats.number_assumed_two_expansions_that_may_be_fog_distance
         )
 
-        if stats._approximate_fog_army_available_total + stats.approximate_fog_city_army // 2 <= gathered: # gathered // 2 ?
+        if unemerged_fog_army + stats.approximate_fog_city_army // 2 <= committed_attack_army: # gathered // 2 ?
             return True
         return False
 

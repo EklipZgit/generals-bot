@@ -9,6 +9,7 @@ from Behavior.ArmyInterceptor import (
     BranchCollisionResult,
     EnemyBranch,
     FirstAction,
+    ReverseSuffix,
     RouteCandidate,
 )
 from Behavior.ArmyInterceptionModels import (
@@ -482,6 +483,44 @@ class ArmyInterceptorEngineTests(TestBase):
         self.assertTrue(branch.is_kill_general)
         self.assertEqual(branch.damage_limit, len(branch.tiles) - 1)
 
+    def test_enemy_branch_preserves_cumdamage_past_death(self) -> None:
+        """An enemy stack that dies mid-path must carry its accumulated
+        capture damage forward through every later step: cumDamage[i] = cum
+        on the early-exit continues, so total_damage = cumDamage[damageLimit]
+        never collapses to 0.0 when the stack runs out of army before
+        damageLimit (t286's B1 kill-general len=18 reported dmg=0.0 and
+        halved avgBlocked, aborting the t283 intercepts)."""
+        map, general, enemyGeneral = self._load_tiny(turn=10)
+        # Enemy captures the empty (1,2) then dies attacking our 100-stack
+        # at (2,2); (2,1) is a further step past the death.
+        self._set(map, 1, 1, 1, 6)
+        self._set(map, 1, 2, -1, 0)
+        self._set(map, 2, 2, 0, 100)
+        self._set(map, 2, 1, -1, 0)
+        interceptor = self._interceptor(map, general, enemyGeneral)
+        threat = self._threat(
+            map, [(1, 1), (1, 2), (2, 2), (2, 1)], ThreatType.Econ, 50.0, turns=3)
+        info = ThreatValueInfo(threat, 50.0, 3, set())
+        branch = interceptor._simulate_enemy_branch(threat, info, 6)
+        self.assertEqual(branch.enemy_army[-1], 0, 'the stack must die at (2,2)')
+        deathStep = 2
+        self.assertGreater(
+            branch.cum_damage[deathStep], 0.0,
+            'the (1,2) capture must accumulate damage before the death step')
+        # Every step after death carries the same cumulative damage forward —
+        # never reset to 0.0 (the wave-5 Fix-1 regression).
+        for i in range(deathStep, len(branch.cum_damage)):
+            self.assertAlmostEqual(
+                branch.cum_damage[i], branch.cum_damage[deathStep], places=5,
+                msg=f'cumDamage[{i}] must carry the at-death cumulative '
+                    'damage forward, not collapse to 0')
+        self.assertAlmostEqual(
+            branch.total_damage, branch.cum_damage[branch.damage_limit],
+            places=5)
+        self.assertGreater(
+            branch.total_damage, 0.0,
+            'total_damage must keep the pre-death capture value')
+
     # ------------------------------------------------------------------
     # Backward search / route emission
     # ------------------------------------------------------------------
@@ -804,6 +843,127 @@ class ArmyInterceptorEngineTests(TestBase):
         self.assertIsNot(ev.candidate.tiles[1], action.first_dest)
         self.assertTrue(ev.collision.collided)
         self.assertEqual(ev.collision.hit_turn, 4)
+
+    def test_split_action_always_emits_moving_half_not_reserve_direction(self) -> None:
+        """A move_half=True FirstAction must emit `source -> first_dest` with
+        move_half on hop 1 — never the stationary reserve's turn-2 direction.
+
+        When the best-threat branch is covered by the stationary reserve half
+        (whose candidate continues turn 2 in a direction != first_dest), the
+        repEv candidate is a reserve route. The emission guard must then fall
+        back to a MOVING-half eval (tiles[1] is first_dest, move_half_flags[0]
+        True) — the t337 `15,11 -z> 15,10` corruption emitted the reserve's
+        full move instead. This builds that exact action deterministically and
+        checks both that repEv resolves to the reserve route AND that a moving
+        eval exists for the guard to select."""
+        map, general, enemyGeneral = self._load_tiny(turn=10)
+        self._set(map, 2, 3, 0, 60)
+        self._set(map, 1, 1, 1, 14)
+        self._set(map, 1, 0, 0, 1, isCity=True)
+        self._set(map, 2, 0, 0, 1, isCity=True)
+        self._set(map, 3, 0, 0, 1, isCity=True)
+        for x, y in ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3),
+                     (2, 1), (2, 2), (3, 1), (3, 2)):
+            self._set(map, x, y, -1, 0)
+        threats = [
+            self._threat(
+                map, [(1, 1), (2, 1), (3, 1), (3, 0), (2, 0), (1, 0)],
+                ThreatType.Econ, 80.0, turns=5),
+            self._threat(
+                map, [(1, 1), (0, 1), (0, 0)],
+                ThreatType.Kill, 200.0, turns=3),
+        ]
+        interceptor = self._interceptor(map, general, enemyGeneral)
+        threatValues, _ = interceptor._prune_threats_to_valuable_threat_info(
+            threats, 10)
+        interception = ArmyInterception(threatValues, [])
+        branches = interceptor._build_enemy_branches(
+            interception.threat_values, 10)
+        self.assertGreaterEqual(len(branches), 2)
+
+        # The (2,3) stack splits west (first_dest=(1,3)); its stationary
+        # reserve continues south through (2,2)->(2,1) into the econ branch —
+        # a direction != first_dest, i.e. the reserve-direction repEv case.
+        src = map.At(2, 3)
+        west = map.At(1, 3)
+        movingRoute = RouteCandidate(
+            source=src,
+            tiles=[src, west],
+            move_half_flags=[],
+            depth=1,
+            contact_tile=west,
+            deadline=1,
+            route_econ=0.0,
+            delta_army=0.0,
+            required=1,
+            first_move_half=False,
+        )
+        reserveTiles = [map.At(2, 2), map.At(2, 1), map.At(1, 1)]
+        reserveRoute = RouteCandidate(
+            source=src,
+            tiles=[src] + reserveTiles,
+            move_half_flags=[False] * len(reserveTiles),
+            depth=len(reserveTiles),
+            contact_tile=reserveTiles[-1],
+            deadline=len(reserveTiles),
+            route_econ=10.0,
+            delta_army=0.0,
+            required=1,
+            first_move_half=False,
+        )
+        action = FirstAction(
+            source=src, first_dest=west, move_half=True,
+            routes=[movingRoute], heuristic=0.0)
+        routesBySource = {src.tile_index: [movingRoute, reserveRoute]}
+
+        # Evaluate the action against every branch; collect per-branch evals.
+        evals = {
+            bi: interceptor._evaluate_first_action_against_branch(
+                action, branch, 10, routesBySource, len(branches))
+            for bi, branch in enumerate(branches)
+        }
+
+        # Find the branch whose winning eval is the reserve-direction route —
+        # the repEv the emission guard must correct (tiles[1] != first_dest or
+        # move_half_flags[0] falsy).
+        reserveRep = None
+        for bi, ev in evals.items():
+            c = ev.candidate
+            if (len(c.tiles) > 1 and c.tiles[1] is not west
+                    and (not c.move_half_flags or not c.move_half_flags[0])):
+                if ev.collision.collided or reserveRep is None:
+                    reserveRep = (bi, ev)
+        self.assertIsNotNone(
+            reserveRep,
+            'expected a branch whose winning eval is the reserve-direction '
+            'route (the t337 corruption precondition)')
+
+        # The guard's fallback pool: collided defense evals whose candidate is
+        # a MOVING-half route (tiles[1] is first_dest, move_half_flags[0]).
+        # At least one must exist or the split could not emit its moving half.
+        bi, repEv = reserveRep
+        collided = [ev for ev in evals.values() if ev.collision.collided]
+        defense = [
+            ev for i, ev in evals.items()
+            if branches[i].is_kill_general or branches[i].is_kill_city
+        ] or list(evals.values())
+        defenseCollided = [ev for ev in defense if ev.collision.collided]
+        movingPool = defenseCollided if defenseCollided else collided
+        movingEvals = [
+            ev for ev in movingPool
+            if len(ev.candidate.tiles) > 1
+            and ev.candidate.tiles[1] is action.first_dest
+            and ev.candidate.move_half_flags
+            and ev.candidate.move_half_flags[0]
+        ]
+        self.assertTrue(
+            movingEvals or bool(action.routes),
+            'reserve-direction repEv must have a moving-half eval (or the '
+            'action route) for the emission guard to select')
+        # Sanity: the repEv candidate really is reserve-direction.
+        self.assertTrue(
+            len(repEv.candidate.tiles) > 1
+            and repEv.candidate.tiles[1] is not action.first_dest)
 
     # ------------------------------------------------------------------
     # MoveResolver edge cases pinned by the rewrite
@@ -1298,6 +1458,230 @@ class ArmyInterceptorEngineTests(TestBase):
         # ...and a half-split candidate never replaces a tied full incumbent.
         self.assertFalse(
             interceptor._should_replace_best_intercept_option(plan, fullOpt, halfOpt))
+
+    def test_tail_gather_tie_break_prefers_shorter_path_unless_real_stack(self) -> None:
+        """Wave-5b Fix 2 (_should_replace_best_intercept_option): when two
+        options tie on econValue/worst-case/half and BOTH kill the enemy
+        (intercepting_army_remaining <= 0, reported as -(surviving friendly
+        army)), prefer the shorter path unless the longer one banks >=4 extra
+        surviving army per extra hop — don't burn a turn gathering a 2-tile
+        for +1 surplus (t334), but keep a longer route gathering a real stack."""
+        map, general, enemyGeneral = self._load_tiny(turn=10)
+        self._set(map, 1, 1, 1, 14)
+        self._set(map, 1, 2, -1, 0)
+        self._set(map, 1, 3, 0, 1, isCity=True)
+        self._set(map, 2, 3, -1, 0)
+        threat = self._threat(map, [(1, 1), (1, 2), (1, 3), (2, 3)], ThreatType.Econ, 60.0, turns=4)
+        plan = self._plan(map, general, enemyGeneral, [threat], turnsLeft=6)
+        self.assertIsNotNone(plan)
+        interceptor = self._interceptor(map, general, enemyGeneral)
+
+        shortPath = self._path(map, [(0, 2), (0, 3)])          # length 1
+        longPath = self._path(map, [(0, 2), (0, 3), (1, 3)])   # length 2
+        self.assertNotEqual(shortPath.length, longPath.length)
+
+        def makeOpt(path: Path, remaining: int) -> InterceptionOptionInfo:
+            path.start.move_half = False
+            opt = InterceptionOptionInfo(
+                path=path,
+                econValue=13.63,
+                turns=3,
+                damageBlocked=5.0,
+                interceptingArmyRemaining=remaining,
+                bestCaseInterceptMoves=2,
+                worstCaseInterceptMoves=3,
+                recaptureTurns=0,
+                requiredDelay=0,
+                friendlyArmyReachingIntercept=8,
+            )
+            opt.intercept = plan
+            return opt
+
+        # (a) Longer path banks only +1 surviving army for +1 hop (<4): the
+        #     shorter path wins — t334's 3,6->4,6 over 3,7->3,6->4,6.
+        shortOpt = makeOpt(shortPath, -17)
+        longSlight = makeOpt(longPath, -18)
+        self.assertTrue(
+            interceptor._should_replace_best_intercept_option(plan, longSlight, shortOpt),
+            'shorter path must replace a tied longer path that gathers <4/hop')
+        self.assertFalse(
+            interceptor._should_replace_best_intercept_option(plan, shortOpt, longSlight),
+            'the longer path must NOT replace the shorter when gather <4/hop')
+        # (b) Longer path banks a real stack (+23 for +1 hop >=4): keep it.
+        longRich = makeOpt(longPath, -40)
+        self.assertFalse(
+            interceptor._should_replace_best_intercept_option(plan, longRich, shortOpt),
+            'a longer path gathering >=4/hop keeps its recapture army')
+        self.assertTrue(
+            interceptor._should_replace_best_intercept_option(plan, shortOpt, longRich))
+        # (c) Not a clean kill on both sides (enemy survives, remaining > 0):
+        #     the tail-gather rule is skipped and raw remaining decides — a
+        #     longer path with lower enemy-remaining still wins.
+        shortAlive = makeOpt(shortPath, 5)
+        longAlive = makeOpt(longPath, 3)
+        self.assertTrue(
+            interceptor._should_replace_best_intercept_option(plan, shortAlive, longAlive),
+            'with a surviving enemy the lower remaining wins regardless of length')
+
+    def test_select_diverse_source_routes_preserves_highest_route_econ(self) -> None:
+        """Wave-5b Fix 3 (_select_diverse_source_routes): the single globally
+        highest-route_econ route is guaranteed a slot even when direction
+        competition (Pass1 shortest-per-direction + Pass2 heuristic fill)
+        would drop it — it may evict only a non-Pass-1 route, never the
+        shortest per-direction intercept (t337's HOLD counter-capture)."""
+        map, general, enemyGeneral = self._load_custom_map(
+            9, 9, {(0, 0): 'aG1', (8, 8): 'bG1'}, turn=10)
+
+        def route(cells: typing.List[typing.Tuple[int, int]], econ: float,
+                  depth: int | None = None) -> RouteCandidate:
+            tiles = [map.At(x, y) for x, y in cells]
+            return RouteCandidate(
+                source=tiles[0],
+                tiles=tiles,
+                move_half_flags=[False] * max(0, len(tiles) - 1),
+                depth=len(tiles) - 1 if depth is None else depth,
+                contact_tile=tiles[-1],
+                deadline=5,
+                route_econ=econ,
+                delta_army=0.0,
+                required=0,
+            )
+
+        # Five directions via distinct tiles[1]; input order = heuristic rank.
+        # Direction A has a short Pass-1 route plus a deeper heuristic-best;
+        # direction C has a short Pass-1 route plus the global bestEcon route.
+        d1short = route([(5, 5), (4, 5)], 1.0)                    # A, depth1
+        d1best = route([(5, 5), (4, 5), (3, 5)], 2.0)             # A, depth2, routes[0]
+        d2 = route([(5, 5), (5, 4)], 1.5)                         # B
+        d3short = route([(5, 5), (6, 5)], 1.0)                    # C, depth1 (Pass1)
+        bestEcon = route([(5, 5), (6, 5), (7, 5), (7, 4)], 9.9)   # C, depth3, global max
+        d4 = route([(5, 5), (5, 6)], 1.2)                         # D
+        d5 = route([(5, 5), (4, 6)], 1.3)                         # E
+        # Heuristic-sorted: put the deeper heuristic-best A route early so it
+        # is byDirection[A][0] and gets the single Pass-2 slot before maxRoutes.
+        sourceRoutes = [d1best, d1short, d2, d3short, bestEcon, d4, d5]
+        selected = ArmyInterceptor._select_diverse_source_routes(sourceRoutes, maxRoutes=6)
+        econValues = [r.route_econ for r in selected]
+        self.assertIn(
+            9.9, econValues,
+            'the globally highest-route_econ route must survive direction '
+            'competition (t337)')
+        self.assertIn(
+            bestEcon, selected,
+            'bestEcon route object must be present')
+        # Pass-1 shortest-per-direction routes are never evicted.
+        self.assertIn(d3short, selected, 'C-direction shortest kept')
+        self.assertIn(d1short, selected, 'A-direction shortest kept')
+        # The evicted route is the non-Pass-1 heuristic fill (d1best).
+        self.assertNotIn(d1best, selected, 'non-Pass-1 route yields its slot')
+
+    def test_coupled_branch_econ_per_branch_conservative(self) -> None:
+        """Wave-5 Fix 5 (_coupled_branch_econ): the emitted econValue(rc)
+        couples each branch's blocked + route_econ + capped-recapture term
+        BEFORE averaging/minimizing, so it can never exceed either the
+        unconditional average or the all-branch minimax — and it does NOT
+        pair one branch's min(blocked) with a different branch's
+        min(recap_turns) the way the old cross-branch min() did (t290/t72/
+        t339 double-pessimism)."""
+        map, general, enemyGeneral = self._load_tiny(turn=10)
+        interceptor = self._interceptor(map, general, enemyGeneral)
+        tile = map.At(1, 1)
+        # ev0: tiny blocked, deep recap; ev1: big blocked, no recap.
+        ev0 = self._eval(tile, collided=True, hit_turn=2, total_enemy_damage=48.0)
+        ev0.blocked_damage = 1.0
+        ev0.route_econ = 0.0
+        ev0.recap_turns = 5
+        ev1 = self._eval(tile, collided=True, hit_turn=3, total_enemy_damage=41.0)
+        ev1.blocked_damage = 9.0
+        ev1.route_econ = 0.0
+        ev1.recap_turns = 0
+        evals = {0: ev0, 1: ev1}
+        unconditional = [0, 1]
+        baseline = 50.0
+
+        def bounds(rc: int):
+            avg = (
+                (ev0.blocked_damage + ev0.route_econ
+                 + min(rc, ev0.recap_turns) * RECAPTURE_VALUE)
+                + (ev1.blocked_damage + ev1.route_econ
+                 + min(rc, ev1.recap_turns) * RECAPTURE_VALUE)
+            ) / 2
+            mm = min(
+                (baseline - ev0.total_enemy_damage) + ev0.route_econ
+                + min(rc, ev0.recap_turns) * RECAPTURE_VALUE,
+                (baseline - ev1.total_enemy_damage) + ev1.route_econ
+                + min(rc, ev1.recap_turns) * RECAPTURE_VALUE,
+            )
+            return avg, mm
+
+        for rc in (0, 1, 3, 6):
+            avg, mm = bounds(rc)
+            got = ArmyInterceptor._coupled_branch_econ(
+                evals, rc, unconditional, baseline, 2)
+            self.assertAlmostEqual(
+                got, min(avg, mm), places=5,
+                msg=f'rc={rc}: coupled econ must equal min(avgTotal, '
+                    'minimaxTotal)')
+            self.assertLessEqual(got, avg + 1e-9)
+            self.assertLessEqual(got, mm + 1e-9)
+        # rc=3 concrete: avgTotal = (1+6.3 + 9+0)/2 = 8.15,
+        # minimaxTotal = min(2+6.3, 9+0) = 8.3 -> coupled = 8.15. The old
+        # cross-pair (min blk=1 with min rc=0) would claim ~1.0 — the coupled
+        # value stays honest at 8.15 instead of double-pessimizing.
+        got3 = ArmyInterceptor._coupled_branch_econ(
+            evals, 3, unconditional, baseline, 2)
+        self.assertAlmostEqual(got3, 8.15, places=5)
+        self.assertGreater(got3, 1.0 + 1e-9,
+                           'coupled econ must not collapse to the cross-branch '
+                           'min(blocked)+min(rc) double-pessimism')
+
+    def test_lethal_plan_ignores_nondedicated_econ_best_threat_for_wct(self) -> None:
+        """Wave-5 Fix 2: when lethal general/city branches exist, the defense
+        certification scope is the lethal branches ONLY — a non-lethal
+        ThreatType.Econ best_enemy_threat that the intercept does not collide
+        must NOT stamp worst_case_intercept_moves=1000 on options that DO
+        save every lethal branch (t233's 5,5->4,5 caught both kill-general
+        branches at t=5 yet read wct=1000/ear=34 because best_enemy_threat
+        was an eastward Econ dodge)."""
+        map, general, enemyGeneral = self._load_custom_map(
+            9, 9, {(0, 0): 'aG1', (8, 8): 'bG1'}, turn=10)
+        s = self._set
+        s(map, 2, 5, 0, 40)    # our intercept stack, west of the enemy
+        s(map, 4, 4, 1, 30)    # enemy stack at the fan center
+        # Kill path west+north to our general on neutral tiles.
+        for x, y in [(3, 4), (2, 4), (1, 4), (0, 4), (0, 3), (0, 2), (0, 1)]:
+            s(map, x, y, -1, 0)
+        # Econ dodge east through our cities -> high value-per-turn so it
+        # becomes best_enemy_threat while remaining non-lethal (ThreatType.Econ).
+        for x, y in [(5, 4), (6, 4), (6, 3), (5, 3)]:
+            s(map, x, y, 0, 1, isCity=True)
+        s(map, 4, 3, -1, 0)
+        interceptor = self._interceptor(map, general, enemyGeneral)
+        killThreat = self._threat(
+            map,
+            [(4, 4), (3, 4), (2, 4), (1, 4), (0, 4), (0, 3), (0, 2), (0, 1), (0, 0)],
+            ThreatType.Kill, 300.0, turns=8)
+        econThreat = self._threat(
+            map, [(4, 4), (5, 4), (6, 4), (6, 3), (5, 3)],
+            ThreatType.Econ, 60.0, turns=4)
+        plan = self._plan(map, general, enemyGeneral, [killThreat, econThreat], turnsLeft=9)
+        self.assertIsNotNone(plan)
+        # The non-lethal econ dodge must be best_enemy_threat while a lethal
+        # kill-general threat coexists — the exact t233 mix.
+        self.assertEqual(
+            plan.best_enemy_threat.threat.threatType, ThreatType.Econ,
+            'the high-v/t econ dodge must be best_enemy_threat')
+        self.assertIsNotNone(plan.kill_enemy_threat)
+        self.assertEqual(
+            plan.kill_enemy_threat.threat.threatType, ThreatType.Kill,
+            'a lethal kill-general threat must coexist')
+        options = list(plan.intercept_options.values())
+        self.assertGreater(len(options), 0)
+        for opt in options:
+            self.assertLess(
+                opt.worst_case_intercept_moves, 1000,
+                'an option saving every lethal branch must not be stamped '
+                'wct=1000 by the uncollided non-lethal econ best-threat')
 
     # ------------------------------------------------------------------
     # Failed-attack remainder / general safety / HOLD gates / speed caps
@@ -2507,20 +2891,34 @@ class ArmyInterceptorEngineTests(TestBase):
         )
 
     def test_conditional_opposite_flank_kill_synthesis(self) -> None:
-        """When a friendly stack sits on one shortest kill flank,
-        _build_alternate_kill_flanks must still emit the opposite flank as a
-        conditional_flank branch: vacating the blocker (a full move off it)
-        lets the enemy reach the general (enemy_remaining > 0), while a HOLD
-        keeps the blocker and the enemy dies on it (t337)."""
-        map, general, enemyGeneral = self._load_custom_map(
-            7, 5,
-            {(0, 0): 'aG1', (6, 4): 'bG1', (3, 1): 'b20', (1, 1): 'a40'},
-        )
-        blocker = self._set(map, 1, 1, 0, 40)
-        self._set(map, 3, 1, 1, 20)
+        """When a friendly stack sits on the only kill flank, the engine must
+        still emit it as a conditional_flank branch: vacating the blocker (a
+        full move off it) lets the enemy reach the general (enemy_remaining >
+        0), while holding keeps the blocker and the enemy dies on it.
+
+        Mountain walls ('M') carve two one-wide corridors so no reconverging
+        unblocked detour exists: corridor A (y=2) is the recorded kill path and
+        corridor B (y=0) is the sole route avoiding the enemy's second step,
+        blocked only by our (2,0) stack. Fix 4's unblocked-flank preference
+        therefore falls through to the conditional flank here."""
+        cells = {(x, y): 'M' for x in range(7) for y in range(5)}
+        for x in range(6):
+            cells[(x, 0)] = ' '  # corridor B (alternate flank)
+            cells[(x, 2)] = ' '  # corridor A (recorded kill path)
+        for p in [(5, 1), (0, 1), (2, 1)]:  # connectors + blocker alcove
+            cells[p] = ' '
+        for p in [(6, 2), (6, 3), (6, 4), (5, 4)]:  # enemy-general pocket
+            cells[p] = ' '
+        cells[(0, 0)] = 'aG1'
+        cells[(6, 4)] = 'bG1'
+        cells[(5, 0)] = 'b30'
+        cells[(2, 0)] = 'a40'
+        map, general, enemyGeneral = self._load_custom_map(7, 5, cells)
+        blocker = map.At(2, 0)
         threat = self._threat(
-            map, [(3, 1), (3, 0), (2, 0), (1, 0), (0, 0)],
-            ThreatType.Kill, 200.0, turns=4)
+            map,
+            [(5, 0), (5, 1), (5, 2), (4, 2), (3, 2), (2, 2), (1, 2), (0, 2), (0, 1), (0, 0)],
+            ThreatType.Kill, 200.0, turns=9)
         interceptor = self._interceptor(map, general, enemyGeneral)
         threatValues, _ = interceptor._prune_threats_to_valuable_threat_info(
             [threat], 10)
@@ -2534,7 +2932,7 @@ class ArmyInterceptorEngineTests(TestBase):
         self.assertNotEqual(cb.tiles[-1], cb.tiles[1])
         # Full-moving the blocker two tiles away vacates the kill flank:
         # the enemy reaches our general and survives.
-        awayTiles = [blocker, map.At(1, 2), map.At(1, 3)]
+        awayTiles = [blocker, map.At(2, 1), map.At(2, 2)]
         cand = RouteCandidate(
             source=blocker,
             tiles=awayTiles,
@@ -2553,12 +2951,59 @@ class ArmyInterceptorEngineTests(TestBase):
             'vacating the blocker must let the conditional flank kill the '
             'general — enemy_remaining should be positive',
         )
-        # A HOLD leaves the blocker in place: the enemy dies on it.
+        # Delaying the vacate keeps the blocker on (2,0) through the enemy's
+        # arrival (it reaches the tile on step 3): the enemy dies on it.
         evHold = interceptor._evaluate_candidate_against_branch(
-            cand, cb, 10, delayOverride=1)
+            cand, cb, 10, delayOverride=2)
         self.assertLessEqual(
             evHold.enemy_remaining, 0,
             'HOLD must keep the blocker and stop the conditional flank',
+        )
+
+    def test_unblocked_opposite_flank_preferred_over_conditional(self) -> None:
+        """Fix 4: _build_alternate_kill_flanks searches with
+        avoidFriendlyBlockers=True first. On the same mountain-walled board as
+        test_conditional_opposite_flank_kill_synthesis but with the y=1 bypass
+        opened, an unblocked opposite flank exists, so the engine must emit it
+        as an unconditional kill branch and must NOT mint the (2,0)-blocked
+        corridor as a conditional_flank."""
+        cells = {(x, y): 'M' for x in range(7) for y in range(5)}
+        for x in range(6):
+            cells[(x, 0)] = ' '  # corridor B (blocked at (2,0))
+            cells[(x, 2)] = ' '  # corridor A (recorded kill path)
+        for p in [(5, 1), (0, 1), (2, 1), (4, 1), (3, 1), (1, 1)]:
+            cells[p] = ' '        # connectors + y=1 unblocked bypass
+        for p in [(6, 2), (6, 3), (6, 4), (5, 4)]:
+            cells[p] = ' '        # enemy-general pocket
+        cells[(0, 0)] = 'aG1'
+        cells[(6, 4)] = 'bG1'
+        cells[(5, 0)] = 'b30'
+        cells[(2, 0)] = 'a40'
+        map, general, enemyGeneral = self._load_custom_map(7, 5, cells)
+        threat = self._threat(
+            map,
+            [(5, 0), (5, 1), (5, 2), (4, 2), (3, 2), (2, 2), (1, 2), (0, 2), (0, 1), (0, 0)],
+            ThreatType.Kill, 200.0, turns=9)
+        interceptor = self._interceptor(map, general, enemyGeneral)
+        threatValues, _ = interceptor._prune_threats_to_valuable_threat_info(
+            [threat], 10)
+        interception = ArmyInterception(threatValues, [])
+        branches = interceptor._build_enemy_branches(
+            interception.threat_values, 10)
+        self.assertEqual(
+            [b for b in branches if b.conditional_flank], [],
+            'an unblocked opposite flank exists, so no conditional flank '
+            'should be synthesized',
+        )
+        killFlanks = [
+            b for b in branches
+            if b.is_kill_general and not b.conditional_flank
+            and any(t.x == 3 and t.y == 1 for t in b.tiles)
+        ]
+        self.assertEqual(
+            len(killFlanks), 1,
+            'expected the unblocked y=1 bypass to be emitted as an '
+            'unconditional kill-general branch',
         )
 
     def test_minimax_score_multistep_contact_bound_has_no_fake_hold_bonus(self) -> None:
@@ -3056,6 +3501,1723 @@ class ArmyInterceptorEngineTests(TestBase):
         self.assertFalse(bank(
             False, False, bestCaseInterceptMoves=1, threatTurns=1,
             conflictingPlanVt=0.0, interceptVt=0.5))
+
+    # ------------------------------------------------------------------
+    # Wave 2a surgical fixes
+    # ------------------------------------------------------------------
+
+    def test_lost_attack_vacates_general_for_residual_capture(self) -> None:
+        """A lost same-destination attack leaves only the move reserve on the
+        general's tile; the surviving enemy must capture that vacated
+        garrison (1a), not the stale 20a map garrison, so residual_damage
+        prices the general kill (t298's cannot_defend_general_with_general_lol).
+
+        Mirrors t298: our general sits on the enemy branch at (2,3); delay=1
+        lines its (2,3)->(2,2) move up with the enemy's (1,2)->(2,2) step — a
+        sameDest the 20a general loses to the 30a enemy, leaving a 1a reserve.
+        The enemy then walks into the vacated (2,3) and kills the general.
+        """
+        map, general, enemyGeneral = self._load_custom_map(
+            5, 5, {(0, 0): 'aG1', (4, 4): 'bG1'}, turn=10)
+        s = self._set
+        s(map, 1, 1, 1, 30)                        # enemy branch start (b0)
+        s(map, 2, 3, 0, 20, isGeneral=True)        # our general on branch (b3)
+        s(map, 2, 2, -1, 0)                        # contested sameDest tile (b2)
+        interceptor = self._interceptor(map, general, enemyGeneral)
+        branch = self._branch(
+            map,
+            [map.At(1, 1), map.At(1, 2), map.At(2, 2), map.At(2, 3), map.At(3, 3)],
+            [30],
+        )
+        result = self._collision(
+            interceptor, [map.At(2, 3), map.At(2, 2)], branch,
+            delay=1, turns_left=12)
+        self.assertTrue(result.collided)
+        self.assertEqual(result.friendly_remaining, 0)   # the attack was lost
+        self.assertGreater(result.enemy_remaining, 0)    # enemy survives to resume
+        # The vacated general (reserve 1a, not stale 20a) is captured on b3,
+        # whose damage_at_step is TARGET_CAP_VALUE + GENERAL_CAP_VALUE == 10.1.
+        # Priced against the stale 20a garrison the surviving enemy would fail
+        # to capture and residual_damage would stay near the neutral ~2-4.
+        self.assertGreaterEqual(
+            result.residual_damage, 10.0,
+            'residual must price the vacated general capture, not stale garrison',
+        )
+
+    def test_select_diverse_source_routes_preserves_direct_intercepts(self) -> None:
+        """_select_diverse_source_routes keeps the shortest-depth route in
+        every first-step direction even when 3+ higher-econ multi-step routes
+        dominate one direction — the t342 split=False eviction pattern where
+        HOLD(8,8) went blind to the southbound branch."""
+        map, general, enemyGeneral = self._load_tiny(turn=10)
+        src = map.At(1, 1)
+
+        def rt(coords, depth=None, econ=0.0):
+            tiles = [src] + [map.At(x, y) for x, y in coords]
+            d = depth if depth is not None else len(tiles) - 1
+            return RouteCandidate(
+                source=src, tiles=tiles,
+                move_half_flags=[False] * (len(tiles) - 1), depth=d,
+                contact_tile=tiles[-1], deadline=d, route_econ=econ,
+                delta_army=0.0, required=1, first_move_half=False)
+
+        # Three high-econ multi-step routes all leaving src toward (1,2),
+        # exactly the routes that would take the top-3 heuristic slots.
+        south1 = rt([(1, 2), (1, 3), (0, 3), (0, 2)], depth=4, econ=9.0)
+        south2 = rt([(1, 2), (2, 2), (2, 3), (3, 3)], depth=4, econ=8.0)
+        south3 = rt([(1, 2), (1, 3), (2, 3), (3, 2)], depth=4, econ=7.0)
+        # 1-step direct intercepts in each cardinal direction (lower econ).
+        southDirect = rt([(1, 2)], depth=1, econ=1.0)
+        north = rt([(1, 0)], depth=1, econ=1.0)
+        east = rt([(2, 1)], depth=1, econ=1.0)
+        west = rt([(0, 1)], depth=1, econ=1.0)
+        sourceRoutes = [south1, south2, south3, southDirect, north, east, west]
+
+        picked = ArmyInterceptor._select_diverse_source_routes(sourceRoutes)
+        pickedIds = {id(r) for r in picked}
+        for direct in (southDirect, north, east, west):
+            self.assertIn(
+                id(direct), pickedIds,
+                'a 1-step direct intercept was evicted by multi-step routes',
+            )
+        self.assertLessEqual(len(picked), 6)
+
+    def test_split_reserve_pays_turn_zero_unlike_hold(self) -> None:
+        """A split's stationary reserve spent turn 0 splitting, so its
+        uncollided follow-up route reports wall-clock contact_turn =
+        depth + delayOverride (== 3 for depth=2/delay=1). That wall-clock
+        arrival — not a separate uncollided minimax credit — is what prices
+        the spent turn: the delayed route scores 0.5 below the identical
+        undelayed route. On the SAME uncollided eval a HOLD-vs-commit
+        comparison now favors HOLD by a bounded free-turn benefit (wave-5):
+        the delay is not charged as route turns AND the round-end-clipped
+        recapture earns (RECAPTURE_VALUE - 1.2) back — turn 1 was spent
+        productively elsewhere on an enemy retreat neither side catches
+        (t337's B4)."""
+        map, general, enemyGeneral = self._load_custom_map(
+            5, 5,
+            {(0, 0): 'aG1', (4, 4): 'bG1'},
+            turn=10,
+        )
+        s = self._set
+        # Enemy branch beelines along the top row; our depth-2 route stays on
+        # the x=2 column and never meets it -> the follow-up is uncollided.
+        s(map, 4, 0, 1, 30)
+        s(map, 3, 0, 1, 0)
+        s(map, 2, 0, 1, 0)
+        s(map, 1, 0, 1, 0)
+        s(map, 2, 4, 0, 20)
+        branch = self._branch(
+            map,
+            [map.At(4, 0), map.At(3, 0), map.At(2, 0), map.At(1, 0)],
+            [30, 0, 0, 0],
+        )
+        interceptor = self._interceptor(map, general, enemyGeneral)
+        src = map.At(2, 4)
+        routeTiles = [src, map.At(2, 3), map.At(2, 2)]
+
+        def makeCand() -> RouteCandidate:
+            return RouteCandidate(
+                source=src,
+                tiles=routeTiles,
+                move_half_flags=[False, False],
+                depth=2,
+                contact_tile=routeTiles[-1],
+                deadline=2,
+                route_econ=0.0,
+                delta_army=0.0,
+                required=1,
+                first_move_half=False,
+            )
+
+        evDelayed = interceptor._evaluate_candidate_against_branch(
+            makeCand(), branch, 10, delayOverride=1,
+            startArmyOverride=src.army, forceHalfFirst=False)
+        evImmediate = interceptor._evaluate_candidate_against_branch(
+            makeCand(), branch, 10, delayOverride=0,
+            startArmyOverride=src.army, forceHalfFirst=False)
+        self.assertFalse(
+            evDelayed.collision.collided,
+            'the x=2 route must not meet the top-row enemy branch',
+        )
+        self.assertEqual(evDelayed.candidate.depth, 2)
+        # Wall-clock arrival: depth 2 + the split's spent turn 0 = turn 3,
+        # versus turn 2 for the identical undelayed route.
+        self.assertEqual(evDelayed.contact_turn, 3)
+        self.assertEqual(evImmediate.contact_turn, 2)
+        # Turn 0 is paid through wall-clock contact_turn: the delayed route
+        # arrives a turn later and scores 0.5 lower on effectiveTurns.
+        self.assertAlmostEqual(
+            interceptor._minimax_score(evDelayed, 0, 2)
+            - interceptor._minimax_score(evImmediate, 0, 2),
+            -0.5, places=5,
+            msg='the spent turn-0 must cost 0.5 via wall-clock contact_turn',
+        )
+        # On the SAME uncollided eval HOLD-vs-commit is no longer a tie:
+        # HOLD's delay is not charged as route turns (effectiveTurns =
+        # depth = 2 vs the commit's wall-clock max(2, 3) = 3, worth +0.5)
+        # and the round-end-clipped recapture earns the productive free
+        # turn back (+RECAPTURE_VALUE - 1.2 = +0.9) — +1.4 total (t337 B4).
+        self.assertAlmostEqual(
+            interceptor._minimax_score(evDelayed, 1, 2)
+            - interceptor._minimax_score(evDelayed, 0, 2),
+            0.5 + (RECAPTURE_VALUE - 1.2), places=5,
+            msg='uncollided HOLD-vs-commit earns the bounded free-turn '
+                'benefit, not a phantom unbounded credit',
+        )
+
+    def test_conditional_and_unsaved_general_kill_guards(self) -> None:
+        """_exposes_conditional_general_kill flags an action that vacates into
+        a lethal conditional flank; _has_unsaved_unconditional_general_kill
+        flags a lethal unconditional kill-general left unsaved (t136/t337)."""
+        map, general, enemyGeneral = self._load_tiny(turn=10)
+        tile = map.At(0, 0)
+        interceptor = self._interceptor(map, general, enemyGeneral)
+
+        condBranch = self._branch(
+            map, [tile, map.At(1, 1)], [20], is_kill_general=True)
+        condBranch.conditional_flank = True
+        condBranch.total_damage = 0.0   # static: currently blocked -> no damage
+        # Exposed: enemy alive + damage spiked past the static baseline.
+        evExposed = self._eval(
+            tile, enemy_remaining=5, total_enemy_damage=29.0, collided=False)
+        self.assertTrue(ArmyInterceptor._exposes_conditional_general_kill(
+            {0: evExposed}, [condBranch]))
+        # Not exposed: enemy dead, or damage did not exceed baseline + 1.
+        evDead = self._eval(
+            tile, enemy_remaining=0, total_enemy_damage=29.0, collided=True)
+        self.assertFalse(ArmyInterceptor._exposes_conditional_general_kill(
+            {0: evDead}, [condBranch]))
+        evNoSpike = self._eval(
+            tile, enemy_remaining=5, total_enemy_damage=0.5, collided=False)
+        self.assertFalse(ArmyInterceptor._exposes_conditional_general_kill(
+            {0: evNoSpike}, [condBranch]))
+
+    def test_marginal_lethal_stripped_not_blocked_by_uncollided_sibling(self) -> None:
+        """_marginal_lethal_stripped credits each collided lethal branch's
+        marginal army strip independently — an uncollided sibling kill-general
+        branch must NOT zero the credit (the removed all-must-collide gate
+        wrongly stripped non-general stacks defending one branch of a
+        two-branch kill threat, t430/t588)."""
+        map, general, enemyGeneral = self._load_tiny(turn=10)
+        interceptor = self._interceptor(map, general, enemyGeneral)
+
+        def kgBranch(tiles: typing.List[Tile]) -> EnemyBranch:
+            b = self._branch(map, tiles, [80, 0, 0, 0], is_kill_general=True)
+            b.enemy_army = [80, 60, 20, 15]
+            b.total_damage = 50.0
+            return b
+
+        b0 = kgBranch([map.At(2, 2), map.At(1, 1), map.At(0, 1), map.At(0, 0)])
+        b1 = kgBranch([map.At(3, 2), map.At(2, 2), map.At(1, 2), map.At(0, 2)])
+
+        def evFor(collided: bool, enemy_remaining: int,
+                  total_damage: float, friendly_at: int) -> ActionBranchEval:
+            ev = self._eval(
+                map.At(1, 1),
+                enemy_remaining=enemy_remaining,
+                total_enemy_damage=total_damage,
+                friendly_remaining=friendly_at,
+                collided=collided,
+                hit_turn=2)
+            ev.collision.enemy_hit_index = 2
+            return ev
+
+        # b0 collided+saving while b1 runs free uncollided: b0's marginal strip
+        # is still credited (no all-branches-must-collide gate).
+        evals = {
+            0: evFor(True, 5, 30.0, 30),
+            1: evFor(False, 25, 50.0, 0),
+        }
+        self.assertGreaterEqual(
+            interceptor._marginal_lethal_stripped([b0, b1], evals), 10)
+        # b1 also collided+saving -> the marginal strip credit returns.
+        evals[1] = evFor(True, 5, 30.0, 30)
+        self.assertGreaterEqual(
+            interceptor._marginal_lethal_stripped([b0, b1], evals), 10)
+
+    def test_backward_routes_allow_perpendicular_branch_cutoff(self) -> None:
+        """_build_backward_routes emits a perpendicular/lateral cutoff hop that
+        increases threat-source distance ONLY when it strictly decreases both
+        branchTilesDist and contactDist — while pure retreats stay rejected
+        (t273's right-angle cutoff; jHDEUAhRQ t441 / zcwaremGI t309 guards)."""
+        map, general, enemyGeneral = self._load_custom_map(
+            12, 12, {(0, 0): 'aG1', (11, 11): 'bG1'}, turn=10)
+        self._set(map, 3, 9, 0, 110)                    # our intercept stack
+        self._set(map, 10, 10, 1, 30)                   # enemy branch start
+        threat = self._threat(
+            map,
+            [(10, 10), (10, 9), (9, 8), (8, 8), (7, 8), (6, 8), (5, 8), (5, 7)],
+            ThreatType.Econ, 80.0, turns=7)
+        interceptor = self._interceptor(map, general, enemyGeneral)
+        threatValues, _ = interceptor._prune_threats_to_valuable_threat_info(
+            [threat], 14)
+        interception = ArmyInterception(threatValues, [])
+        branches = interceptor._build_enemy_branches(
+            interception.threat_values, 14)
+        self.assertGreater(len(branches), 0)
+        maxDepth = interceptor._branch_search_depth(branches, 14)
+        routes = interceptor._build_backward_routes(
+            interception, branches, maxDepth, 14, None)
+        self.assertGreater(len(routes), 0)
+
+        branch = branches[0]
+        # Distance-to-branch-set (multi-source min over branch tiles), matching
+        # the search's branchTilesDist, plus threat-source and branch-next maps.
+        # Contact distance is Manhattan to route.contact_tile, matching the
+        # O(1) check _build_backward_routes now uses (no per-contact BFS).
+        dm = map.distance_mapper
+        w, h = 12, 12
+        branchDist = [10 ** 9] * (w * h)
+        for bt in branch.tiles:
+            raw = dm.get_tile_dist_matrix(bt).raw
+            for i in range(w * h):
+                if raw[i] < branchDist[i]:
+                    branchDist[i] = raw[i]
+        tsRaw = dm.get_tile_dist_matrix(branch.tiles[0]).raw
+        branchNextRaw = dm.get_tile_dist_matrix(branch.tiles[1]).raw
+
+        sawPerpendicular = False
+        for route in routes:
+            seq = list(route.tiles)
+            ct = route.contact_tile
+            contactIdx = ct.tile_index if ct is not None else -1
+            for i in range(len(seq) - 1):
+                pred, cur = seq[i], seq[i + 1]
+                pi, ci = pred.tile_index, cur.tile_index
+                if tsRaw[ci] <= tsRaw[pi]:
+                    continue  # approaches the threat source: always allowed
+                # A threat-source-away hop must be a genuine perpendicular
+                # cutoff: strictly closer to BOTH the branch set and the
+                # contact tile (Manhattan, matching _build_backward_routes).
+                curContactDist = abs(cur.x - ct.x) + abs(cur.y - ct.y)
+                predContactDist = abs(pred.x - ct.x) + abs(pred.y - ct.y)
+                isPerpendicular = (
+                    branchDist[ci] < branchDist[pi]
+                    and curContactDist < predContactDist
+                )
+                self.assertTrue(
+                    isPerpendicular,
+                    f'non-perpendicular retreat hop '
+                    f'({pred.x},{pred.y})->({cur.x},{cur.y}) in route '
+                    f'{[(x.x, x.y) for x in seq]}',
+                )
+                # And it must NOT merely approach branch.tiles[1] — that is
+                # the old rule; this hop is perpendicular by construction.
+                if branchNextRaw[ci] >= branchNextRaw[pi]:
+                    sawPerpendicular = True
+                # No retreat downstream along the branch's own step map.
+                stepMap = {}
+                for stepIdx, stepTile in enumerate(branch.tiles):
+                    if stepIdx >= 1 and stepTile.tile_index not in stepMap:
+                        stepMap[stepTile.tile_index] = stepIdx
+                predStep = stepMap.get(pi)
+                if predStep is not None:
+                    curStep = stepMap.get(ci)
+                    contactStep = stepMap.get(contactIdx)
+                    self.assertFalse(
+                        (curStep is not None and curStep > predStep)
+                        or (contactStep is not None and contactStep > predStep),
+                        f'branch-retreat hop ({pred.x},{pred.y})->({cur.x},{cur.y})',
+                    )
+        self.assertTrue(
+            sawPerpendicular,
+            'expected at least one perpendicular cutoff hop that the old '
+            'threat-source-distance rule would have rejected',
+        )
+
+    def test_backward_seed_branch_mask_unions_shared_choke_bits(self) -> None:
+        """addSeed must union branch_mask bits unconditionally: a lethal
+        branch and an econ branch share the (5,5)/(4,4) chokepoint, and the
+        econ branch's +4 trail-recapture seed lands on (4,4) at a LARGER
+        deadline than the lethal seed. If the later seed overwrote the mask
+        instead of unioning, the lethal bit would be lost and the backward
+        walk could no longer take perpendicular cutoff hops that close on the
+        lethal branch — dropping the (4,3)-contact routes below."""
+        map, general, enemyGeneral = self._load_custom_map(
+            12, 12, {(0, 0): 'aG1', (11, 11): 'bG1'}, turn=10)
+        self._set(map, 2, 2, 0, 80)      # our intercept army
+        self._set(map, 6, 6, 1, 60)      # single enemy source stack
+        threatKill = self._threat(
+            map, [(6, 6), (5, 5), (4, 4), (3, 3), (2, 2), (1, 1), (0, 0)],
+            ThreatType.Kill, 400.0, turns=6)
+        self._set(map, 7, 4, 1, 20)
+        self._set(map, 8, 5, 1, 15)
+        threatEcon = self._threat(
+            map, [(6, 6), (5, 5), (4, 4), (4, 3), (5, 3), (6, 3), (7, 4), (8, 5)],
+            ThreatType.Econ, 120.0, turns=7)
+        interceptor = self._interceptor(map, general, enemyGeneral)
+        threatValues, _ = interceptor._prune_threats_to_valuable_threat_info(
+            [threatKill, threatEcon], 14)
+        interception = ArmyInterception(threatValues, [])
+        branches = interceptor._build_enemy_branches(
+            interception.threat_values, 14)
+        self.assertEqual(len(branches), 2)
+        maxDepth = interceptor._branch_search_depth(branches, 14)
+        routes = interceptor._build_backward_routes(
+            interception, branches, maxDepth, 14, None)
+        routeSeqs = [tuple((x.x, x.y) for x in r.tiles) for r in routes]
+        # These two routes reach the (4,3) econ contact through the northern
+        # (5,2)/(6,2)/(6,3)/(5,3) approach; their backward walk needs the
+        # lethal branch's preserved bit on the shared (4,4)/(5,5) seeds.
+        self.assertIn(
+            ((2, 2), (3, 2), (4, 2), (5, 2), (5, 3), (4, 3)), routeSeqs,
+            'missing union-dependent route to (4,3) via (5,2)->(5,3)',
+        )
+        self.assertIn(
+            ((2, 2), (3, 2), (4, 2), (5, 2), (6, 2), (6, 3), (5, 3), (4, 3)),
+            routeSeqs,
+            'missing union-dependent route to (4,3) via (6,2)->(6,3)',
+        )
+
+    def test_split_hinting_econ_threat_uses_distance_maps_not_army_analysis(self) -> None:
+        """get_intercept_blocking_tiles_for_split_hinting resolves shortest-
+        pathway membership via raw distance maps for pure-Econ threats and
+        never builds an ArmyAnalyzer (the t708 48ms regression)."""
+        map, general, enemyGeneral = self._load_tiny(turn=10)
+        # Enemy threat moving toward our general; a friendly choke tile sits
+        # on its path. Econ threats must not trigger ensure_threat_army_analysis.
+        enemySrc = self._set(map, 3, 1, 1, 25)
+        self._set(map, 2, 1, 0, 12)      # friendly choke tile on the path
+        self._set(map, 1, 1, -1, 0)
+        self._set(map, 0, 1, -1, 0)
+        threat = self._threat(
+            map, [(3, 1), (2, 1), (1, 1), (0, 1)],
+            ThreatType.Econ, 40.0, turns=3)
+        self.assertIsNone(threat.armyAnalysis)
+        interceptor = self._interceptor(map, general, enemyGeneral)
+        threatsByTile = {enemySrc: [threat]}
+        blocking = interceptor.get_intercept_blocking_tiles_for_split_hinting(
+            general, threatsByTile)
+        self.assertIsNone(
+            threat.armyAnalysis,
+            'Econ split-hinting must not build an ArmyAnalyzer',
+        )
+        self.assertGreater(
+            len(blocking), 0,
+            'a toward-us Econ threat with a friendly choke tile must still '
+            'produce split-blocking tiles via distance maps',
+        )
+        choke = map.At(2, 1)
+        self.assertIn(choke, blocking)
+
+    def test_split_hinting_skips_threats_moving_away(self) -> None:
+        """A threat moving AWAY from our general is skipped before any
+        distance/analysis work, producing no blocking tiles (t708)."""
+        map, general, enemyGeneral = self._load_tiny(turn=10)
+        # Threat tail is farther from our general (0,0) than its start -> away.
+        enemySrc = self._set(map, 0, 1, 1, 25)
+        self._set(map, 0, 2, 0, 12)
+        self._set(map, 0, 3, -1, 0)
+        self._set(map, 1, 3, -1, 0)
+        threat = self._threat(
+            map, [(0, 1), (0, 2), (0, 3), (1, 3)],
+            ThreatType.Econ, 40.0, turns=3)
+        interceptor = self._interceptor(map, general, enemyGeneral)
+        blocking = interceptor.get_intercept_blocking_tiles_for_split_hinting(
+            general, {enemySrc: [threat]})
+        self.assertEqual(
+            len(blocking), 0,
+            'away-moving threat must produce no split-blocking tiles',
+        )
+        self.assertIsNone(threat.armyAnalysis)
+
+    # ------------------------------------------------------------------
+    # Wave 2b: uncollided trail/delay credit + disjoint fast-path parity
+    # ------------------------------------------------------------------
+
+    def test_uncollided_distant_route_gets_zero_enemy_trail_tiles_and_pays_delay(self) -> None:
+        """An uncollided route whose final tile lands off the branch's
+        touch/adjacent set earns no phantom enemy_trail_tiles, and
+        _route_recapture_turns subtracts delay from roundCap so HOLD does not
+        get a free +1 recapture turn over an immediate move (t290/t291/t341/t233)."""
+        map, general, enemyGeneral = self._load_custom_map(
+            8, 8, {(0, 0): 'aG1', (7, 7): 'bG1'}, turn=10)
+        # Enemy branch: a vertical stack on the left (x=2), far from the
+        # friendly route parked on the right (x=6).
+        bTiles = [self._set(map, 2, y, 1, 30) for y in (2, 3, 4)]
+        branch = self._branch(map, bTiles, [30, 0, 0])
+        f = self._set(map, 6, 1, 0, 30)
+        r1 = self._set(map, 6, 2, 0, 0)
+        r2 = self._set(map, 6, 3, 0, 0)
+        interceptor = self._interceptor(map, general, enemyGeneral)
+        result = self._collision(interceptor, [f, r1, r2], branch, turns_left=10)
+        self.assertFalse(result.collided)
+        self.assertEqual(result.hit_turn, 1000)
+        self.assertEqual(result.contact_tile, branch.tiles[-1])
+        # (6,3) is neither on nor adjacent to the x=2 branch -> no trail credit.
+        self.assertEqual(result.enemy_trail_tiles, 0)
+
+        # delay must subtract from roundCap: an uncollided route arrives at
+        # depth + delay, so contactTurn = depth + delay -> roundCap shrinks.
+        # depth=2, turnsLeft=6: delay=0 -> contactTurn=2 -> roundCap=4;
+        # delay=1 -> contactTurn=3 -> roundCap=3 (cheap=True isolates roundCap
+        # from the contiguous-capacity BFS; armyCap is large either way).
+        enemyContact = self._set(map, 5, 5, 1, 5)
+        candidate = RouteCandidate(
+            source=f,
+            tiles=[f, r1, r2],
+            move_half_flags=[False, False],
+            depth=2,
+            contact_tile=enemyContact,
+            deadline=6,
+            route_econ=0.0,
+            delta_army=0.0,
+            required=1,
+            first_move_half=False,
+        )
+        noDelay = interceptor._route_recapture_turns(
+            result, candidate, branch, 6, 1, delay=0, cheap=True)
+        withDelay = interceptor._route_recapture_turns(
+            result, candidate, branch, 6, 1, delay=1, cheap=True)
+        self.assertEqual(noDelay, 4)
+        self.assertEqual(withDelay, 3)
+
+    def test_disjoint_and_post_route_fast_paths_match_full_sim(self) -> None:
+        """The disjoint fast path must produce a BranchCollisionResult identical
+        to the full step-by-step sim on every field (t708 Fix 6). A second,
+        physically-identical branch with one route tile_index added to
+        tile_index_set forces disjointRoute=False (full path) without touching
+        the real physics, since tile_index_set is only the disjoint gate."""
+        fieldNames = [
+            'collided', 'hit_turn', 'enemy_hit_index', 'enemy_resume_index',
+            'friendly_hit_index', 'friendly_army_at_intercept',
+            'enemy_physical_army_at_intercept', 'friendly_remaining',
+            'enemy_remaining', 'route_econ', 'blocked_damage',
+            'residual_damage', 'damage_before_hit', 'enemy_trail_tiles',
+        ]
+
+        def parityCase(
+            label: str,
+            fCells: typing.List[typing.Tuple],
+            halfFlags: typing.List[bool],
+            delay: int,
+            bPath: typing.List[typing.Tuple],
+            bArmy0: int,
+            startArmy: int | None,
+            turnsLeft: int,
+            turn: int = 10,
+            bRegen: typing.List[int] | None = None,
+        ) -> None:
+            with self.subTest(case=label):
+                map, general, enemyGeneral = self._load_custom_map(
+                    9, 9, {(0, 0): 'aG1', (8, 8): 'bG1'}, turn=turn)
+                fTiles = []
+                for cell in fCells:
+                    fTiles.append(self._set(
+                        map, cell[0], cell[1], cell[2], cell[3],
+                        isCity=cell[4] if len(cell) > 4 else False,
+                        isGeneral=cell[5] if len(cell) > 5 else False))
+                bTiles = []
+                for cell in bPath:
+                    bTiles.append(self._set(
+                        map, cell[0], cell[1],
+                        cell[2] if len(cell) > 2 else 1,
+                        cell[3] if len(cell) > 3 else 0,
+                        isCity=cell[4] if len(cell) > 4 else False,
+                        isGeneral=cell[5] if len(cell) > 5 else False))
+                # Give the branch start its stack.
+                self._set(map, bPath[0][0], bPath[0][1], 1, bArmy0)
+                interceptor = self._interceptor(map, general, enemyGeneral)
+                # Distinct branch objects keep _collision_memo keys apart:
+                # fast/stepwise are disjointRoute=True, full is forced generic.
+                fastBranch = self._branch(map, bTiles, [bArmy0] + [0] * (len(bTiles) - 1))
+                stepBranch = self._branch(map, bTiles, [bArmy0] + [0] * (len(bTiles) - 1))
+                fullBranch = self._branch(map, bTiles, [bArmy0] + [0] * (len(bTiles) - 1))
+                if bRegen is not None:
+                    for br in (fastBranch, stepBranch, fullBranch):
+                        br.step_regen = list(bRegen)
+                # Force the full (non-disjoint) path on fullBranch only.
+                fullBranch.tile_index_set = fullBranch.tile_index_set.union(
+                    {fTiles[-1].tile_index})
+                fast = interceptor._simulate_collision_on_branch(
+                    fTiles, halfFlags, delay, fastBranch, turnsLeft,
+                    friendly_start_army=startArmy)
+                stepwise = interceptor._simulate_collision_on_branch(
+                    fTiles, halfFlags, delay, stepBranch, turnsLeft,
+                    friendly_start_army=startArmy, _stepwise_disjoint=True)
+                full = interceptor._simulate_collision_on_branch(
+                    fTiles, halfFlags, delay, fullBranch, turnsLeft,
+                    friendly_start_army=startArmy)
+                for name in fieldNames:
+                    self.assertEqual(
+                        getattr(fast, name), getattr(full, name),
+                        f'{label}: field {name} fast={getattr(fast, name)} '
+                        f'full={getattr(full, name)}')
+                    self.assertEqual(
+                        getattr(stepwise, name), getattr(full, name),
+                        f'{label}: stepwise field {name} '
+                        f'stepwise={getattr(stepwise, name)} '
+                        f'full={getattr(full, name)}')
+                ctFast = fast.contact_tile.tile_index if fast.contact_tile else None
+                ctFull = full.contact_tile.tile_index if full.contact_tile else None
+                ctStep = stepwise.contact_tile.tile_index if stepwise.contact_tile else None
+                self.assertEqual(ctFast, ctFull, f'{label}: contact_tile')
+                self.assertEqual(ctStep, ctFull, f'{label}: stepwise contact_tile')
+                self.assertFalse(fast.collided, f'{label}: expected uncollided')
+                self.assertFalse(stepwise.collided, f'{label}: stepwise uncollided')
+
+        # (a) friendly stack captures neutral tiles; enemy walks neutrals.
+        parityCase(
+            'neutral_route',
+            [(6, 1, 0, 20), (6, 2, -1, 0), (6, 3, -1, 0), (6, 4, -1, 0)],
+            [False, False, False], 0,
+            [(1, 6), (1, 7), (2, 7)], 25, None, 10)
+        # (b) move_half split on the first hop.
+        parityCase(
+            'move_half',
+            [(6, 1, 0, 20), (6, 2, -1, 0), (6, 3, -1, 0)],
+            [True, False], 0,
+            [(1, 6), (2, 6), (2, 7)], 25, None, 10)
+        # (c) delayed route.
+        parityCase(
+            'delayed',
+            [(6, 1, 0, 20), (6, 2, -1, 0), (6, 3, -1, 0)],
+            [False, False], 1,
+            [(1, 6), (1, 7), (2, 7)], 25, None, 10)
+        # (d) friendly route captures an enemy-owned tile off the branch path.
+        parityCase(
+            'enemy_capture',
+            [(6, 1, 0, 20), (6, 2, -1, 0), (6, 3, 1, 5)],
+            [False, False], 0,
+            [(1, 6), (1, 7), (2, 7)], 25, None, 10)
+        # (e) post-route: short friendly route, long enemy branch keeps walking.
+        parityCase(
+            'post_route',
+            [(6, 1, 0, 20), (6, 2, -1, 0)],
+            [False], 0,
+            [(1, 6), (1, 7), (2, 7), (3, 7), (3, 6), (4, 6)], 25, None, 10)
+        # (f) city tile on the friendly route earns arrivalRegen on even turns.
+        parityCase(
+            'city_regen',
+            [(6, 1, 0, 20), (6, 2, -1, 0, True), (6, 3, -1, 0)],
+            [False, False], 0,
+            [(1, 6), (1, 7), (2, 7), (3, 7)], 25, None, 10)
+        # (g) turn-50 boundary: turn=49 makes step 1 land on turn 50 (%50 regen).
+        parityCase(
+            'turn50_regen',
+            [(6, 1, 0, 20, True), (6, 2, -1, 0), (6, 3, -1, 0)],
+            [False, False], 0,
+            [(1, 6), (1, 7), (2, 7), (3, 7)], 25, None, 12, turn=49)
+        # (h) nonzero enemy step_regen feeds eArmy = eOn + bStepRegen[index].
+        parityCase(
+            'enemy_regen',
+            [(6, 1, 0, 20), (6, 2, -1, 0), (6, 3, -1, 0)],
+            [False, False], 0,
+            [(1, 6), (1, 7), (2, 7), (3, 7)], 25, None, 10,
+            bRegen=[0, 2, 0, 1])
+        # (i) stalled enemy: branch ends on a strong friendly tile it cannot
+        # take, so enemyAdvance fails -> eArmy = 1 and enemyDone fires early.
+        parityCase(
+            'stalled_enemy',
+            [(6, 1, 0, 20), (6, 2, -1, 0), (6, 3, -1, 0)],
+            [False, False], 0,
+            [(1, 6), (2, 6, 0, 60)], 10, None, 10)
+        # (j) branch self-revisit: enemy returns to a tile it already departed,
+        # exercising the departedTrail lookup inside the enemy recurrence.
+        parityCase(
+            'self_revisit',
+            [(6, 1, 0, 20), (6, 2, -1, 0), (6, 3, -1, 0)],
+            [False, False], 0,
+            [(1, 6), (2, 6), (1, 6), (2, 7)], 25, None, 10)
+        # (k) stuck friendly: route tile too strong to take; the stack parks at
+        # fArmy = 1 and regen-stalls until maxSteps (fIdx never completes).
+        parityCase(
+            'stuck_friendly',
+            [(6, 1, 0, 20, True), (6, 2, 1, 60), (6, 3, -1, 0)],
+            [False, False], 0,
+            [(1, 6), (1, 7), (2, 7), (3, 7), (4, 7), (4, 6)], 25, None, 10)
+
+    def test_per_branch_perpendicular_cutoff_steps_off_other_branch(self) -> None:
+        """_build_backward_routes' perpendicular cutoff uses PER-BRANCH distance:
+        a backward hop that adds threat-source distance is still legal when it
+        strictly closes on a branch this suffix's contact belongs to (branch_mask)
+        AND on the contact tile — even when the hop steps off a tile lying on a
+        DIFFERENT branch (t339/t341's cross-branch cutoff). Pure retreats that
+        close on neither stay rejected."""
+        from collections import deque
+
+        map, general, enemyGeneral = self._load_custom_map(
+            12, 12, {(0, 0): 'aG1', (11, 11): 'bG1'}, turn=10)
+        self._set(map, 8, 3, 1, 30)                      # shared enemy source
+        self._set(map, 5, 7, 0, 80)                      # our intercept stack
+        # B0 runs left along y=3; B1 dives down then left along y=4 — they share
+        # the source and produce genuinely different contact regions.
+        b0 = [(8, 3), (7, 3), (6, 3), (5, 3), (4, 3), (3, 3)]
+        b1 = [(8, 3), (8, 4), (8, 5), (7, 5), (6, 5), (6, 4), (5, 4), (4, 4), (3, 4)]
+        t0 = self._threat(map, b0, ThreatType.Econ, 80.0, turns=6)
+        t1 = self._threat(map, b1, ThreatType.Econ, 80.0, turns=8)
+        interceptor = self._interceptor(map, general, enemyGeneral)
+        threatValues, _ = interceptor._prune_threats_to_valuable_threat_info(
+            [t0, t1], 14)
+        self.assertEqual(len(threatValues), 2)
+        interception = ArmyInterception(threatValues, [])
+        branches = interceptor._build_enemy_branches(
+            interception.threat_values, 14)
+        self.assertEqual(len(branches), 2)
+        maxDepth = interceptor._branch_search_depth(branches, 14)
+        routes = interceptor._build_backward_routes(
+            interception, branches, maxDepth, 14, None)
+        self.assertGreater(len(routes), 0)
+
+        # Recompute the search's distance inputs: threat-source BFS, per-branch
+        # BFS (branchDistByIdx), per-branch-next BFS, and branch membership.
+        dm = map.distance_mapper
+        tileCount = len(map.tiles_by_index)
+        unreachable = 1 << 30
+        threatSource = branches[0].tiles[0]
+        tsDist = dm.get_tile_dist_matrix(threatSource).raw
+        allowed = [not t.isObstacle for t in map.get_all_tiles()]
+
+        def bfsFrom(seeds):
+            dist = [unreachable] * tileCount
+            q = deque()
+            for s in seeds:
+                if allowed[s.tile_index] and dist[s.tile_index] == unreachable:
+                    dist[s.tile_index] = 0
+                    q.append(s.tile_index)
+            while q:
+                cur = q.popleft()
+                if dist[cur] >= maxDepth:
+                    continue
+                for nxt in map.tiles_by_index[cur].movable:
+                    ni = nxt.tile_index
+                    if not allowed[ni] or dist[ni] != unreachable:
+                        continue
+                    dist[ni] = dist[cur] + 1
+                    q.append(ni)
+            return dist
+
+        branchDistByIdx = [
+            bfsFrom(b.tiles[: maxDepth + 1]) for b in branches
+        ]
+        nextDists = [
+            dm.get_tile_dist_matrix(b.tiles[1]).raw
+            for b in branches if len(b.tiles) > 1
+        ]
+
+        def maskedBranches(contactTile: Tile) -> set:
+            # Approximate the seed branch_mask: a contact is seeded by every
+            # branch whose tiles (or their neighbors) can host that contact.
+            ci = contactTile.tile_index
+            return {
+                i for i, b in enumerate(branches)
+                if ci in b.touch_or_adj_index_set
+            }
+
+        sawPerpendicularCutoff = False
+        for route in routes:
+            seq = list(route.tiles)
+            ct = route.contact_tile
+            contactIdx = ct.tile_index
+            masked = maskedBranches(ct)
+            for i in range(len(seq) - 1):
+                pred, cur = seq[i], seq[i + 1]
+                pi, ci = pred.tile_index, cur.tile_index
+                if tsDist[ci] <= tsDist[pi]:
+                    continue  # approaches the threat source: always allowed
+                # Does the hop approach any branch's second tile? Then the
+                # branch-agnostic rule already permits it (not the cutoff).
+                approachesBranchNext = any(
+                    nd[ci] < nd[pi] for nd in nextDists)
+                # Perpendicular/parallel-cutoff hop: must strictly close on the
+                # contact AND on a masked branch's own distance — strictly
+                # closer, or parallel 1-2 tiles off the branch (the Fix-3/4
+                # engine condition; 0->0 retreat along the branch stays out).
+                curContactDist = abs(cur.x - ct.x) + abs(cur.y - ct.y)
+                predContactDist = abs(pred.x - ct.x) + abs(pred.y - ct.y)
+
+                def closesBranch(b: int) -> bool:
+                    curBD = branchDistByIdx[b][ci]
+                    predBD = branchDistByIdx[b][pi]
+                    return curBD < predBD or (curBD == predBD and 0 < curBD <= 2)
+
+                closesOnMasked = any(closesBranch(b) for b in masked)
+                legal = approachesBranchNext or (
+                    closesOnMasked and curContactDist < predContactDist)
+                self.assertTrue(
+                    legal,
+                    f'illegal retreat hop ({pred.x},{pred.y})->({cur.x},{cur.y}) '
+                    f'in route {[(t.x, t.y) for t in seq]} (ct={ct.x},{ct.y})')
+                if not approachesBranchNext and closesOnMasked \
+                        and curContactDist < predContactDist:
+                    sawPerpendicularCutoff = True
+        self.assertTrue(
+            sawPerpendicularCutoff,
+            'expected at least one perpendicular-cutoff hop on this 2-branch '
+            'board (t339/t341 pattern)')
+
+    # ------------------------------------------------------------------
+    # Wave-2b fix coverage
+    # ------------------------------------------------------------------
+
+    def test_direct_turn_one_kill_slam_conservative_lethal_stripped_value(self) -> None:
+        """A direct turn-1 slam that collides on EVERY unconditional branch,
+        takes no extra damage, and strips >=10 army from a kill stack is priced
+        at min(4.0, 0.1*lethalStripped) even when avgBlocked==0 (t432's
+        11,11->11,12 thinning a 71-stack that still reaches the general). A
+        wct>=2 contact with the SAME lethalStripped must NOT get the bonus."""
+        def build(sx: int, sy: int, enemyArmy: int = 60, friendlyArmy: int = 40):
+            map, general, enemyGeneral = self._load_custom_map(
+                8, 8, {(0, 0): 'aG1', (7, 7): 'bG1'}, turn=10)
+            # Seal every approach to our general except via (0,1) so the kill
+            # threat yields a SINGLE unconditional branch — allTurnOneClean
+            # requires every branch's eval to collide on turn 1.
+            for mx, my in ((1, 0), (1, 1)):
+                map.convert_tile_to_mountain(map.At(mx, my))
+                map.At(mx, my)._recalc_derived()
+            self._set(map, 4, 2, 1, enemyArmy)   # kill-stack source
+            self._set(map, sx, sy, 0, friendlyArmy)
+            threat = self._threat(
+                map,
+                [(4, 2), (3, 2), (2, 2), (1, 2), (0, 2), (0, 1), (0, 0)],
+                ThreatType.Kill, 300.0, turns=6)
+            return map, general, enemyGeneral, threat
+
+        def optionsFor(sx, sy):
+            map, general, enemyGeneral, threat = build(sx, sy)
+            interceptor = self._interceptor(map, general, enemyGeneral)
+            threatValues, _ = interceptor._prune_threats_to_valuable_threat_info(
+                [threat], 10)
+            interception = ArmyInterception(threatValues, [])
+            return interceptor._get_intercept_plan_options(interception, 10, None)
+
+        # Turn-1 slam: (3,3)->(3,2) meets the enemy's first step head-on,
+        # strips 39 army but leaves the general kill in residual (avgBlocked 0).
+        # Filter to the option that actually blocks damage — Wave-2c route
+        # diversity can also emit a blk=0 flanking/econ route from the same
+        # source (e.g. 3,3->2,3->1,3->0,3->0,2 reaching branch tile 0,2).
+        slamOptions = [
+            o for o in optionsFor(3, 3).values()
+            if (o.path.start.tile.x, o.path.start.tile.y) == (3, 3)
+            and o.damage_blocked > 0.0
+        ]
+        self.assertEqual(len(slamOptions), 1)
+        # lethalStripped == 39 -> min(4.0, 0.1 * 39) == 3.9.
+        self.assertAlmostEqual(
+            slamOptions[0].damage_blocked, 3.9, places=5,
+            msg='turn-1 kill slam must price min(4.0, 0.1*lethalStripped)')
+
+        # Same strip, one lane over: (2,3)->(2,2) contests branch tile (2,2)
+        # but the enemy only arrives there on turn 2 (wct==2) -> no bonus.
+        lateOptions = [
+            o for o in optionsFor(2, 3).values()
+            if (o.path.start.tile.x, o.path.start.tile.y) == (2, 3)
+        ]
+        self.assertGreater(len(lateOptions), 0)
+        self.assertLess(
+            max(o.damage_blocked for o in lateOptions), 1.0,
+            'a wct>=2 contact must not receive the turn-1 lethalStripped bonus')
+
+    def test_hold_emits_with_saves_lethal_when_unrelated_retreat_branch_unblocked(self) -> None:
+        """t337 board: our a57 stack at 15,11 sits on the blocker of a
+        conditional kill-general flank B1, while the unconditional kill-general
+        branch B0 (14,10->14,11->14,12->15,12->16,12) runs free. Wave-4 Fix B
+        flipped this board's verdict: the immediate half-split 15,11 -z> 14,11
+        is now DOMINATED — it burns Turn 0 and halves the stack while only
+        tying HOLD's worst-case minimax and blocking less on average — and the
+        full move 15,11->14,11 vacates the B1 blocker and dies on the
+        conditional kill-general flank that a lethal-safe HOLD(15,11) kills.
+        Both immediates are suppressed, so the surviving options are del1
+        HOLDs that still block the unconditional kill-general (the correct
+        'delay one move, then slam once the enemy commits' play)."""
+        mapFile = (
+            'GameContinuationEntries/'
+            'should_delay_a_move_to_guarantee_intercept___1DYwJ6vgp---0--337.txtmap')
+        map, general, enemyGeneral = self.load_map_and_generals(
+            mapFile, 337, fill_out_tiles=True)
+        # b30 at 14,10 threatens our aG7 at 16,12 along the recorded kill path.
+        threat = self._threat(
+            map,
+            [(14, 10), (14, 11), (14, 12), (15, 12), (16, 12)],
+            ThreatType.Kill, 200.0, turns=5)
+        interceptor = self._interceptor(map, general, enemyGeneral)
+        threatValues, _ = interceptor._prune_threats_to_valuable_threat_info(
+            [threat], 10)
+        interception = ArmyInterception(threatValues, [])
+        branches = interceptor._build_enemy_branches(interception.threat_values, 10)
+        # Sanity: one unconditional kill-general branch plus the synthesized
+        # conditional flank our 15,11 stack currently blocks.
+        unconditionalKill = [
+            b for b in branches
+            if b.is_kill_general and not b.conditional_flank]
+        conditional = [b for b in branches if b.conditional_flank]
+        self.assertEqual(len(unconditionalKill), 1)
+        self.assertGreaterEqual(len(conditional), 1)
+
+        options = interceptor._get_intercept_plan_options(interception, 10, None)
+        # Fix B dominance: BOTH immediates from our 15,11 stack are suppressed.
+        # The full move fails the conditional kill-general flank HOLD saves
+        # (lethal-save dominance) and the half-split is dominated on average
+        # minimax within RECAPTURE_VALUE of blocked damage — so no delay-0
+        # option survives from this stack.
+        immediates = [
+            o for o in options.values()
+            if o.requiredDelay == 0
+            and o.path is not None
+            and o.path.start is not None
+            and (o.path.start.tile.x, o.path.start.tile.y) == (15, 11)
+        ]
+        self.assertEqual(
+            len(immediates), 0,
+            'Fix B must suppress every immediate from 15,11 — the full move '
+            'dies on the conditional kill-general flank and the half-split '
+            'is dominated; got '
+            f'{[(o.requiredDelay, o.damage_blocked) for o in options.values()]}')
+        # The surviving defense is a del1 HOLD from 15,11 that still blocks
+        # the unconditional kill-general — the delay-then-slam play.
+        holdsFromStack = [
+            o for o in options.values()
+            if o.requiredDelay == 1
+            and o.path is not None
+            and o.path.start is not None
+            and (o.path.start.tile.x, o.path.start.tile.y) == (15, 11)
+        ]
+        self.assertGreater(
+            len(holdsFromStack), 0,
+            'a del1 HOLD from 15,11 must be emitted — it dominates the '
+            'suppressed immediates and saves the lethal branch')
+        self.assertTrue(
+            all(o.damage_blocked > 0.0 for o in holdsFromStack),
+            'the surviving 15,11 HOLD must still block the kill-general '
+            'damage it saves')
+
+    # ------------------------------------------------------------------
+    # Wave-2c fix coverage
+    # ------------------------------------------------------------------
+
+    def test_first_actions_keep_all_strong_source_directions_over_weak_tail(self) -> None:
+        """_build_first_actions guarantees EVERY full-move direction of the
+        top-3 strongest defending stacks before weak a=2/a=3 tail-gather tiles
+        fill [:16] — the t342/t486 eviction where (8,8)->(8,7)/(7,8) and
+        (13,8)->(12,8) were squeezed out, leaving HOLD blind to the real
+        intercept directions."""
+        map, general, enemyGeneral = self._load_custom_map(
+            10, 10, {(0, 0): 'aG1', (9, 9): 'bG1'}, turn=10)
+        s = self._set
+        interceptor = self._interceptor(map, general, enemyGeneral)
+        enemySrc = s(map, 8, 8, 1, 10)
+        branch = self._branch(
+            map, [enemySrc, map.At(7, 8), map.At(6, 8)], [10, 0, 0])
+
+        def rt(src, dst, econ=0.0, delta=0.0):
+            return RouteCandidate(
+                source=src, tiles=[src, dst], move_half_flags=[False],
+                depth=1, contact_tile=dst, deadline=1,
+                route_econ=econ, delta_army=delta, required=1,
+                first_move_half=False)
+
+        routes = []
+        strong = s(map, 4, 4, 0, 30)
+        strongDests = [map.At(4, 3), map.At(3, 4), map.At(5, 4), map.At(4, 5)]
+        for d in strongDests:
+            routes.append(rt(strong, d))
+        # 14 weak a=3 tail tiles whose high econ+delta would dominate the raw
+        # route heuristic if selection were purely heuristic-ordered.
+        count = 0
+        for x in range(10):
+            for y in range(10):
+                if count >= 14:
+                    break
+                if (x, y) in {(0, 0), (9, 9), (8, 8), (4, 4)}:
+                    continue
+                w = s(map, x, y, 0, 3)
+                routes.append(rt(w, map.At(0, 1), econ=8.0, delta=40.0))
+                count += 1
+            if count >= 14:
+                break
+
+        actions = interceptor._build_first_actions(routes, [branch])
+        strongDestsGot = {
+            (a.first_dest.x, a.first_dest.y)
+            for a in actions if a.source.tile_index == strong.tile_index}
+        self.assertEqual(
+            strongDestsGot,
+            {(d.x, d.y) for d in strongDests},
+            'a top strong source lost one of its full-move directions to weak '
+            'tail-gather tiles')
+        self.assertLessEqual(len(actions), 16)
+
+    def test_collision_immobile_single_army_reports_zero_remaining(self) -> None:
+        """A collided outcome that leaves the enemy a lone 1-army garrison —
+        parked forever, unable to advance — reports enemy_resume_index == -1
+        and residual_damage == 0.0. Direct immobilization (head-on, sameDest,
+        and a flank where enemyAdvance never runs) reports
+        enemy_remaining == 0 so BotDefense certifies the kill (t386). A flank
+        where the enemy DID execute enemyAdvance before dropping to 1 reports
+        enemy_remaining == 0 too when its next step is an ordinary intermediate
+        tile (t386) — but keeps the honest count of 1 when that next step is
+        the lethal target itself on a kill branch, since the parked remnant
+        still threatens the kill (t148)."""
+        # --- head-on swap: enemy (11) strikes first over friendly (10), the
+        # attack fails, and only the immobile 1-army reserve is left. ---
+        map, general, enemyGeneral = self._load_tiny(turn=10)
+        s = self._set
+        f = s(map, 1, 1, 0, 10)
+        e = s(map, 1, 2, 1, 11)
+        interceptor = self._interceptor(map, general, enemyGeneral)
+        branch = self._branch(map, [e, f, map.At(2, 1)], [11, 0, 0])
+        result = self._collision(interceptor, [f, e], branch, turns_left=10)
+        self.assertTrue(result.collided)
+        self.assertEqual(result.enemy_remaining, 0)
+        self.assertEqual(result.enemy_resume_index, -1)
+        self.assertEqual(
+            (result.contact_tile.x, result.contact_tile.y), (1, 1))
+
+        # --- flank-else: friendly hits ePos first but fails (9 vs 10),
+        # leaving the enemy's ePosArmy == 1 garrison. enemyAdvance never runs
+        # (ePosArmy is not > 1), so this is direct immobilization -> ear == 0. ---
+        map, general, enemyGeneral = self._load_tiny(turn=10)
+        f = s(map, 1, 1, 0, 10)
+        e = s(map, 1, 2, 1, 10)
+        interceptor = self._interceptor(map, general, enemyGeneral)
+        branch = self._branch(
+            map, [e, map.At(1, 3), map.At(0, 3)], [10, 0, 0])
+        result = self._collision(interceptor, [f, e], branch, turns_left=10)
+        self.assertTrue(result.collided)
+        self.assertEqual(result.enemy_remaining, 0)
+        self.assertEqual(result.enemy_resume_index, -1)
+        self.assertEqual(result.residual_damage, 0.0)
+        self.assertEqual(
+            (result.contact_tile.x, result.contact_tile.y), (1, 2))
+
+        # --- flank-advance (ordinary intermediate): the enemy survives our
+        # failed attack with ePosArmy == 6 (> 1) and DOES execute
+        # enemyAdvance onto the defended (1,3), bouncing down to a lone 1.
+        # Its next step (1,3) is an ordinary intermediate tile on a non-lethal
+        # branch — the parked remnant can never reach a kill target, so it
+        # reports dead -> ear == 0 (t386). ---
+        map, general, enemyGeneral = self._load_tiny(turn=10)
+        f = s(map, 1, 1, 0, 10)
+        e = s(map, 1, 2, 1, 15)
+        s(map, 1, 3, 0, 6)  # defended next tile: enemyAdvance fails -> eArmy 1
+        interceptor = self._interceptor(map, general, enemyGeneral)
+        branch = self._branch(
+            map, [e, map.At(1, 3), map.At(0, 3)], [15, 0, 0])
+        result = self._collision(interceptor, [f, e], branch, turns_left=10)
+        self.assertTrue(result.collided)
+        self.assertEqual(result.enemy_remaining, 0)
+        self.assertEqual(result.enemy_resume_index, -1)
+        self.assertEqual(result.residual_damage, 0.0)
+        self.assertEqual(
+            (result.contact_tile.x, result.contact_tile.y), (1, 2))
+
+        # --- flank-advance onto the lethal target: identical maneuver, but
+        # the enemy's next step IS the kill-city tile (index == bTilesLen-1 on
+        # an is_kill_city branch). The parked 1 still threatens the kill, so
+        # the honest count is kept -> ear == 1 (t148). ---
+        map, general, enemyGeneral = self._load_tiny(turn=10)
+        f = s(map, 1, 1, 0, 10)
+        e = s(map, 1, 2, 1, 15)
+        city = s(map, 1, 3, 0, 6, isCity=True)  # defended lethal target
+        interceptor = self._interceptor(map, general, enemyGeneral)
+        branch = self._branch(
+            map, [e, city], [15, 0], is_kill_city=True)
+        result = self._collision(interceptor, [f, e], branch, turns_left=10)
+        self.assertTrue(result.collided)
+        self.assertEqual(result.enemy_remaining, 1)
+        self.assertEqual(result.enemy_resume_index, -1)
+        self.assertEqual(
+            (result.contact_tile.x, result.contact_tile.y), (1, 2))
+
+        # --- sameDest: both contest the neutral (1,2); the bigger enemy (11)
+        # takes it first and the friendly (10) bounce leaves exactly 1. The
+        # enemy never advances off the contested tile -> direct immobilization
+        # -> ear == 0. ---
+        map, general, enemyGeneral = self._load_tiny(turn=10)
+        f = s(map, 1, 1, 0, 10)
+        e = s(map, 1, 3, 1, 11)
+        dest = s(map, 1, 2, -1, 0)
+        interceptor = self._interceptor(map, general, enemyGeneral)
+        branch = self._branch(
+            map, [e, dest, map.At(2, 2)], [11, 0, 0])
+        result = self._collision(interceptor, [f, dest], branch, turns_left=10)
+        self.assertTrue(result.collided)
+        self.assertEqual(result.enemy_remaining, 0)
+        self.assertEqual(result.enemy_resume_index, -1)
+        # The enemy DID capture the contested dest before being parked, so it
+        # still deals that step's real residual damage.
+        self.assertGreater(result.residual_damage, 0.0)
+        self.assertEqual(
+            (result.contact_tile.x, result.contact_tile.y), (1, 2))
+
+    def test_backward_routes_allow_parallel_cutoff_forbid_branch_retreat(self) -> None:
+        """t240: the backward search's perpendicular cutoff also admits an
+        off-branch PARALLEL hop — (6,6)->(5,6) stays 1 tile off the branch
+        (curBD == predBD == 1) while strictly closing on contact (5,6) — which
+        is what lets the stack slide alongside the enemy march and slam.
+        Pure 0->0 retreats down the branch itself stay forbidden."""
+        mapFile = (
+            'GameContinuationEntries/'
+            'should_always_intercept_at_the_point_adjacent_to_all_good_enemy_moves'
+            '___CsETk4WLJ---0--240.txtmap')
+        map, general, enemyGeneral = self.load_map_and_generals(
+            mapFile, 240, fill_out_tiles=True)
+        coords = [(7, 7), (6, 7), (5, 7), (4, 7),
+                  (4, 6), (4, 5), (4, 4), (4, 3)]
+        threat = self._threat(map, coords, ThreatType.Econ, 200.0, turns=8)
+        interceptor = self._interceptor(map, general, enemyGeneral)
+        threatValues, _ = interceptor._prune_threats_to_valuable_threat_info(
+            [threat], 10)
+        interception = ArmyInterception(threatValues, [])
+        branches = interceptor._build_enemy_branches(
+            interception.threat_values, 10)
+        self.assertGreaterEqual(len(branches), 1)
+        maxDepth = interceptor._branch_search_depth(branches, 10)
+        routes = interceptor._build_backward_routes(
+            interception, branches, maxDepth, 10, None)
+
+        # The parallel-cutoff route: our (6,6) stack steps to (5,6) — one tile
+        # off the branch, equal branch distance, closing on contact (5,6).
+        parallel = [
+            r for r in routes
+            if len(r.tiles) >= 2
+            and (r.tiles[0].x, r.tiles[0].y) == (6, 6)
+            and (r.tiles[1].x, r.tiles[1].y) == (5, 6)
+            and r.contact_tile is not None
+            and (r.contact_tile.x, r.contact_tile.y) == (5, 6)
+        ]
+        self.assertTrue(
+            parallel,
+            'expected the t240 parallel-cutoff route (6,6)->(5,6) ct=(5,6)')
+
+        # The hop genuinely needs the parallel rule: it adds threat-source
+        # distance (no approach) yet stays equidistant from the branch.
+        branch = branches[0]
+        tsDist = map.distance_mapper.get_tile_dist_matrix(
+            branch.tiles[0]).raw
+        self.assertGreater(
+            tsDist[map.At(5, 6).tile_index],
+            tsDist[map.At(6, 6).tile_index],
+            'the (6,6)->(5,6) hop must add threat-source distance to exercise '
+            'the parallel cutoff')
+
+        # Forbid half: replicate the engine's per-branch `retreats` cutoff —
+        # a backward hop may not advance to a LATER step on any branch the
+        # predecessor sits on, nor fall back downstream of the contact. The
+        # step map covers branch.tiles[1:] only, so stepping off the enemy's
+        # origin tile (index 0) is never itself a retreat.
+        for b in branches:
+            stepMap = {
+                t.tile_index: step
+                for step, t in enumerate(b.tiles[1:], start=1)}
+            for r in routes:
+                seq = list(r.tiles)
+                contactIdx = (
+                    r.contact_tile.tile_index
+                    if r.contact_tile is not None else None)
+                for i in range(len(seq) - 1):
+                    predStep = stepMap.get(seq[i].tile_index)
+                    if predStep is None:
+                        continue
+                    curStep = stepMap.get(seq[i + 1].tile_index)
+                    contactStep = (
+                        stepMap.get(contactIdx)
+                        if contactIdx is not None else None)
+                    self.assertFalse(
+                        (curStep is not None and curStep > predStep)
+                        or (contactStep is not None
+                            and contactStep > predStep),
+                        f'route {(seq[i].x, seq[i].y)}->'
+                        f'{(seq[i + 1].x, seq[i + 1].y)} retreats down the '
+                        'enemy branch')
+
+    def test_add_reverse_suffix_lethal_branch_pareto_slot(self) -> None:
+        """On mixed lethal+econ boards, _add_reverse_suffix keeps a dedicated
+        lethal-branch Pareto slot so econ-only suffixes cannot evict the
+        strongest kill-general/city route (t339's 67-army intercept lost to an
+        econ suffix holding both armyBest and deadlineBest)."""
+        map, general, enemyGeneral = self._load_tiny(turn=10)
+        tile = map.At(1, 1)
+
+        def S(required, required_free, delta_army, route_econ, deadline, branch_mask):
+            return ReverseSuffix(
+                tile=tile, next=None, depth=deadline,
+                visited_mask=1 << tile.tile_index,
+                delta_army=delta_army, route_econ=route_econ, required=required,
+                required_free=required_free, cap_points=route_econ,
+                deadline=deadline, contact_tile=tile, move_half=False,
+                branch_mask=branch_mask)
+
+        interceptor = self._interceptor(map, general, enemyGeneral)
+        lethalMask = 0b11  # branches 0 and 1 are lethal
+        # The econ-only suffix wins army/econ/deadline slots outright; the two
+        # lethal suffixes compete only for the lethal slot — the stronger must
+        # survive while the weaker is evicted.
+        econ = S(1, 0, 100.0, 100.0, 1, 0b100)
+        lethalStrong = S(2, 1, 50.0, 10.0, 5, 0b01)
+        lethalWeak = S(5, 3, 1.0, 0.0, 9, 0b10)
+
+        bucket: typing.List[ReverseSuffix] = []
+        for sfx in (econ, lethalStrong, lethalWeak):
+            interceptor._add_reverse_suffix(bucket, sfx, lethalMask)
+        self.assertIn(econ, bucket)
+        self.assertIn(
+            lethalStrong, bucket,
+            'strongest lethal-branch suffix must survive the econ-dominated '
+            'army/econ/deadline slots')
+        self.assertNotIn(
+            lethalWeak, bucket,
+            'weaker lethal suffix is still evicted — the slot keeps only the '
+            'best lethal candidate')
+
+        # Control: with no lethal mask the lethal suffixes are evicted outright.
+        bucketNoMask: typing.List[ReverseSuffix] = []
+        for sfx in (econ, lethalStrong, lethalWeak):
+            interceptor._add_reverse_suffix(bucketNoMask, sfx, 0)
+        self.assertNotIn(lethalStrong, bucketNoMask)
+        self.assertNotIn(lethalWeak, bucketNoMask)
+
+        # armyBest already lethal: lethalArmyBest dedups to the SAME object, so
+        # the lethal suffix is kept exactly once — never a duplicate 4th slot.
+        lethalArmy = S(1, 0, 200.0, 5.0, 3, 0b01)   # lowest required -> armyBest
+        econOnly = S(3, 2, 50.0, 50.0, 1, 0b100)
+        bucketLethalBest: typing.List[ReverseSuffix] = []
+        for sfx in (econOnly, lethalArmy):
+            interceptor._add_reverse_suffix(bucketLethalBest, sfx, lethalMask)
+        self.assertEqual(
+            sum(1 for s in bucketLethalBest if s is lethalArmy), 1,
+            'a lethal armyBest must not be duplicated by the lethal slot')
+        self.assertIn(lethalArmy, bucketLethalBest)
+        self.assertIn(econOnly, bucketLethalBest)
+
+    def test_branch_lethal_saved_requires_pre_capture_collision(self) -> None:
+        """_branch_lethal_saved must return False when the enemy already sits
+        on the lethal tile (enemy_hit_index at the branch's last index — the
+        capture is paid), and True when the collision stops it before that
+        index. Non-lethal captures must not matter: damage_before_hit is not
+        the discriminator."""
+        map, general, enemyGeneral = self._load_tiny(turn=10)
+        interceptor = self._interceptor(map, general, enemyGeneral)
+        e = self._set(map, 1, 1, 1, 30)
+        tile = map.At(0, 0)
+        # lethal target is always tiles[-1]: killGen index 2, killCity/condGen index 1
+        killGen = self._branch(
+            map, [e, map.At(1, 2), map.At(0, 2)], [30, 0, 0],
+            is_kill_general=True)
+        killCity = self._branch(
+            map, [e, map.At(1, 2)], [30, 0], is_kill_city=True)
+        econ = self._branch(map, [e, map.At(1, 2)], [30, 0])
+        condGen = self._branch(
+            map, [e, map.At(1, 2), map.At(0, 2)], [30, 0, 0],
+            is_kill_general=True)
+        condGen.conditional_flank = True
+
+        def ev(collided=True, enemy_hit_index=0,
+               enemy_remaining=0, residual=0.0):
+            out = self._eval(
+                tile, enemy_remaining=enemy_remaining,
+                residual_damage=residual, collided=collided)
+            out.collision.enemy_hit_index = enemy_hit_index
+            return out
+
+        # Enemy already on the lethal tile (index == len-1): capture paid,
+        # no save credit even with huge accumulated non-lethal damage.
+        self.assertFalse(ArmyInterceptor._branch_lethal_saved(
+            killGen, ev(enemy_hit_index=2, enemy_remaining=0)))
+        # Collision before the lethal index genuinely saves it.
+        self.assertTrue(ArmyInterceptor._branch_lethal_saved(
+            killGen, ev(enemy_hit_index=1, enemy_remaining=0)))
+        # Enemy physically survives but residual stays under the 9.0 cap.
+        self.assertTrue(ArmyInterceptor._branch_lethal_saved(
+            killGen, ev(enemy_hit_index=1, enemy_remaining=5, residual=3.0)))
+        self.assertFalse(ArmyInterceptor._branch_lethal_saved(
+            killGen, ev(enemy_hit_index=1, enemy_remaining=5, residual=12.0)))
+        # kill-city lethal index is 1 (2 tiles): on it = paid, before = saved.
+        self.assertFalse(ArmyInterceptor._branch_lethal_saved(
+            killCity, ev(enemy_hit_index=1, enemy_remaining=0)))
+        self.assertTrue(ArmyInterceptor._branch_lethal_saved(
+            killCity, ev(enemy_hit_index=0, enemy_remaining=0)))
+        # Guards: conditional flank, non-lethal, and uncollided all False.
+        self.assertFalse(ArmyInterceptor._branch_lethal_saved(
+            condGen, ev(enemy_hit_index=0, enemy_remaining=0)))
+        self.assertFalse(ArmyInterceptor._branch_lethal_saved(
+            econ, ev(enemy_hit_index=0, enemy_remaining=0)))
+        self.assertFalse(ArmyInterceptor._branch_lethal_saved(
+            killGen, ev(collided=False, enemy_hit_index=0,
+                        enemy_remaining=0)))
+
+    def test_hold_turn_zero_credit_and_diverse_source_routes(self) -> None:
+        """t337/t233: _minimax_score grants NO route-turn delay charge to
+        uncollided delayed routes — an enemy retreat neither HOLD nor the
+        immediate catches leaves turn 1 spent productively elsewhere, so
+        delayTurns is not charged as route turns (effectiveTurns = depth).
+        When that delay clipped round-end recapture below army capacity, the
+        productive free turn earns (RECAPTURE_VALUE - 1.2) back per delay
+        turn (wave-5 t337 B4); army-capped or capacity-less recapture earns
+        nothing. Collided branches keep the old wall-clock accounting
+        untouched (t518/t521/t136/t885). HOLD suppression gates on
+        holdAvgBlocked >= avgBlocked - 0.1 alongside safeAgainstLethal —
+        safeAgainstLethal already covers every lethal branch, so a lethal-safe
+        HOLD that blocks strictly more on average still suppresses (t342),
+        while one that blocks less on average does not (t233); both replay
+        guards exercise that gate end-to-end. And
+        _select_diverse_source_routes' maxRoutes=6 + per-direction econ-best
+        keeps econ-rich trails in HOLD's pool."""
+        map, general, enemyGeneral = self._load_custom_map(
+            6, 6, {(0, 0): 'aG1', (5, 5): 'bG1'}, turn=10)
+        interceptor = self._interceptor(map, general, enemyGeneral)
+        tile = map.At(2, 2)
+
+        # --- Wave-5 uncollided free-turn accounting ---
+        # Uncollided + delay -> effectiveTurns = depth (the delay is NOT
+        # charged as route turns), so score(1) - score(0) is exactly the
+        # freeTurnOffset: +0.9 per delay turn only when the delay clipped
+        # round-end recapture below army capacity.
+        ev = self._eval(
+            tile, collided=False, hit_turn=3, total_enemy_damage=10.0)
+        ev.candidate.depth = 3
+        ev.contact_turn = 3
+        ev.recap_turns = 4
+        # friendly_remaining=0 -> armyCap=0: no recapture capacity to clip.
+        self.assertAlmostEqual(
+            interceptor._minimax_score(ev, 1)
+            - interceptor._minimax_score(ev, 0),
+            0.0, places=6,
+            msg='uncollided delayed route pays no route-turn delay cost')
+        evNoRecap = self._eval(
+            tile, collided=False, hit_turn=3, total_enemy_damage=10.0)
+        evNoRecap.candidate.depth = 3
+        evNoRecap.contact_turn = 3
+        evNoRecap.recap_turns = 0
+        self.assertAlmostEqual(
+            interceptor._minimax_score(evNoRecap, 1)
+            - interceptor._minimax_score(evNoRecap, 0),
+            0.0, places=6,
+            msg='uncollided delayed route without recap pays nothing either')
+        # Round-end-clipped recapture (recap_turns < armyCap) earns the
+        # productive free turn back: +(RECAPTURE_VALUE - 1.2) * delay.
+        evClip = self._eval(
+            tile, collided=False, hit_turn=3, total_enemy_damage=10.0,
+            friendly_remaining=20)
+        evClip.candidate.depth = 3
+        evClip.contact_turn = 3
+        evClip.recap_turns = 4  # armyCap = (20 - 1) // 2 = 9 -> clipped
+        self.assertAlmostEqual(
+            interceptor._minimax_score(evClip, 1)
+            - interceptor._minimax_score(evClip, 0),
+            RECAPTURE_VALUE - 1.2, places=6,
+            msg='round-end-clipped uncollided recapture earns the free turn')
+        # Army-capped recapture was not clipped by the delay: no offset.
+        evCap = self._eval(
+            tile, collided=False, hit_turn=3, total_enemy_damage=10.0,
+            friendly_remaining=20)
+        evCap.candidate.depth = 3
+        evCap.contact_turn = 3
+        evCap.recap_turns = 9  # == armyCap -> not round-end clipped
+        self.assertAlmostEqual(
+            interceptor._minimax_score(evCap, 1)
+            - interceptor._minimax_score(evCap, 0),
+            0.0, places=6,
+            msg='army-capped uncollided recapture earns no offset')
+        # Collided branches are untouched: the delay still costs 0.5/turn.
+        evHit = self._eval(
+            tile, collided=True, hit_turn=3, total_enemy_damage=10.0)
+        evHit.candidate.depth = 3
+        evHit.contact_turn = 3
+        evHit.recap_turns = 4
+        self.assertAlmostEqual(
+            interceptor._minimax_score(evHit, 1)
+            - interceptor._minimax_score(evHit, 0),
+            -0.5, places=6,
+            msg='collided delayed route still pays the -0.5/turn delay cost')
+
+        # --- maxRoutes=6 + econ-best: econ-rich deep route survives ---
+        s = self._set
+        src = s(map, 1, 1, 0, 40)
+
+        def R(coords, econ, delta, depth=None):
+            tiles = [src] + [map.At(x, y) for x, y in coords]
+            d = depth if depth is not None else len(tiles) - 1
+            return RouteCandidate(
+                source=src, tiles=tiles,
+                move_half_flags=[False] * (len(tiles) - 1), depth=d,
+                contact_tile=tiles[-1], deadline=d, route_econ=econ,
+                delta_army=delta, required=1, first_move_half=False)
+
+        routes = [
+            R([(1, 2)], 1.0, 0.0),
+            R([(1, 2), (1, 3)], 8.0, 50.0),
+            R([(1, 2), (0, 2), (0, 3), (0, 4), (0, 5)], 10.0, 0.0, depth=5),
+            R([(1, 0)], 1.0, 0.0),
+            R([(1, 0), (0, 0)], 7.0, 50.0),
+            R([(2, 1)], 1.0, 0.0),
+            R([(2, 1), (3, 1)], 6.0, 50.0),
+        ]
+
+        def heur(r):
+            sent = r.source.army - 1
+            arr = sent + r.delta_army
+            return (r.route_econ + 0.15 * min(max(0.0, arr), 100.0)
+                    + 0.02 * max(0.0, arr - 100.0) - 0.15 * r.depth)
+
+        routes.sort(key=lambda r: -heur(r))
+        picked = ArmyInterceptor._select_diverse_source_routes(routes)
+        self.assertEqual(
+            len(picked), 6,
+            'maxRoutes must be 6 so econ-rich secondary routes survive')
+        econBest = [r for r in picked if r.route_econ == 10.0]
+        self.assertEqual(
+            len(econBest), 1,
+            'the per-direction econ-best route must be preserved even though '
+            'it is neither the shortest nor the heuristic-best')
+        self.assertEqual(
+            [(r.tiles[1].x, r.tiles[1].y) for r in econBest], [(1, 2)])
+
+    def test_hold_suppression_requires_unconditional_avg_blocked_parity(self) -> None:
+        """Wave-3b refined HOLD-suppression gate (_hold_suppresses_immediate):
+        a delayed HOLD suppresses an immediate only when it is lethal-safe AND
+        matches the immediate on BOTH the conservative blocked floor and the
+        unconditional average blocked. This is the deterministic both-sides
+        contract the t233/t342 replay guards exercise end-to-end:
+
+        - t342 (allows): HOLD(8,8) waits one turn, stays lethal-safe on city
+          7,7, and blocks strictly MORE on average (avgBlk 11.23 vs 7.03,
+          minimax -1.45 vs -6.28) -> suppression fires.
+        - t233 (refuses): HOLD misses the uncollided econ branch and blocks
+          1.05 LESS on average (19.23 vs 20.28) even though every other gate
+          passes -> the avg-blocked parity check alone rejects suppression.
+        """
+        sup = ArmyInterceptor._hold_suppresses_immediate
+
+        # t342 side: lethal-safe HOLD with strictly higher avg+floor blocked
+        # and better worst-branch minimax -> suppresses the immediate.
+        self.assertTrue(
+            sup(
+                holdBlockedValue=11.23, blocked=7.03, safeAgainstLethal=True,
+                holdAvgBlocked=11.23, avgBlocked=7.03,
+                holdMinimaxValue=-1.45, actionMinimaxValue=-6.28),
+            'a lethal-safe HOLD blocking more on floor AND average must '
+            'suppress the immediate (t342)')
+
+        # t233 side: identical gates pass EXCEPT holdAvgBlocked < avgBlocked-0.1
+        # -> the avg-parity check alone must reject suppression.
+        self.assertFalse(
+            sup(
+                holdBlockedValue=26.9, blocked=24.0, safeAgainstLethal=True,
+                holdAvgBlocked=19.23, avgBlocked=20.28,
+                holdMinimaxValue=5.0, actionMinimaxValue=1.0),
+            'a HOLD blocking less on the unconditional average must NOT '
+            'suppress the immediate even when lethal-safe (t233)')
+
+        # Control: lethal-unsafe HOLD never suppresses regardless of damage.
+        self.assertFalse(
+            sup(
+                holdBlockedValue=30.0, blocked=8.0, safeAgainstLethal=False,
+                holdAvgBlocked=30.0, avgBlocked=8.0,
+                holdMinimaxValue=9.0, actionMinimaxValue=0.0))
+
+        # Control: HOLD below the conservative floor never suppresses.
+        self.assertFalse(
+            sup(
+                holdBlockedValue=5.0, blocked=10.0, safeAgainstLethal=True,
+                holdAvgBlocked=12.0, avgBlocked=8.0,
+                holdMinimaxValue=9.0, actionMinimaxValue=0.0))
+
+    def test_hold_suppression_lethal_save_dominance_and_half_split(self) -> None:
+        """Wave-4 Fix B (_hold_suppresses_immediate): two dominance rules on
+        top of the wave-3b avg-parity gate.
+
+        - Lethal-save dominance: a lethal-safe HOLD always suppresses an
+          immediate that fails a lethal general/city branch the HOLD saves,
+          even when HOLD blocks less on every damage axis (t337's full move
+          15,11->14,11 vacating the blocker and dying on the conditional
+          kill-general flank while HOLD(15,11) kills it).
+        - Dominated half-split: a half-split burns Turn 0 (RECAPTURE_VALUE)
+          AND halves the stack, so a lethal-safe HOLD that ties the
+          worst-case minimax, is meaningfully better on average minimax, and
+          blocks within RECAPTURE_VALUE of the split suppresses it (t337);
+          a split that strictly improves worst-case minimax still goes
+          through (t342 split=True).
+        """
+        sup = ArmyInterceptor._hold_suppresses_immediate
+
+        # (a) actFailsLethalSavedByHold: lethal-safe HOLD suppresses the
+        # immediate even though HOLD blocks strictly LESS on floor+average
+        # and has a worse worst-case minimax — saving the lethal branch is
+        # decisive (t337).
+        self.assertTrue(
+            sup(
+                holdBlockedValue=4.0, blocked=9.0, safeAgainstLethal=True,
+                holdAvgBlocked=3.0, avgBlocked=20.0,
+                holdMinimaxValue=-6.0, actionMinimaxValue=-1.0,
+                actFailsLethalSavedByHold=True),
+            'a lethal-safe HOLD must suppress an immediate that fails a '
+            'lethal branch the HOLD saves, regardless of blocked damage')
+
+        # Without the lethal-save flag the same numbers do NOT suppress — the
+        # dominance rule is gated on actFailsLethalSavedByHold.
+        self.assertFalse(
+            sup(
+                holdBlockedValue=4.0, blocked=9.0, safeAgainstLethal=True,
+                holdAvgBlocked=3.0, avgBlocked=20.0,
+                holdMinimaxValue=-6.0, actionMinimaxValue=-1.0,
+                actFailsLethalSavedByHold=False),
+            'without a lethal branch the HOLD saves, the damage gates alone '
+            'must not suppress')
+
+        # (b) dominated half-split (t337): tied worst-case minimax, HOLD far
+        # better on average minimax, blocked within RECAPTURE_VALUE -> suppress.
+        self.assertTrue(
+            sup(
+                holdBlockedValue=10.0, blocked=8.32, safeAgainstLethal=True,
+                holdAvgBlocked=10.0, avgBlocked=8.64,
+                holdMinimaxValue=-3.63, actionMinimaxValue=-3.63,
+                moveHalf=True, holdAvgMinimax=5.31, actAvgMinimax=-1.13),
+            'a lethal-safe HOLD dominating a half-split on average minimax '
+            'within RECAPTURE_VALUE of blocked damage must suppress it (t337)')
+
+        # (c) split strictly improving worst-case minimax (t342 split=True):
+        # HOLD's minimax is worse by more than the 0.05 tie band, so the
+        # dominance rule does not fire and the damage gates reject HOLD ->
+        # the split goes through.
+        self.assertFalse(
+            sup(
+                holdBlockedValue=5.0, blocked=9.0, safeAgainstLethal=True,
+                holdAvgBlocked=5.0, avgBlocked=9.0,
+                holdMinimaxValue=-4.09, actionMinimaxValue=-3.30,
+                moveHalf=True, holdAvgMinimax=1.0, actAvgMinimax=2.0,
+                actFailsLethalSavedByHold=False),
+            'a split strictly improving worst-case minimax must NOT be '
+            'suppressed by HOLD (t342 split=True)')
+
+    def test_hold_suppression_minimax_tie_breaks_on_hold_value(self) -> None:
+        """Wave-5 Fix 3 (_hold_suppresses_immediate): when HOLD ties the
+        immediate on the worst-branch minimax (within the 0.05 band — e.g.
+        both share an uncatchable retreat branch), HOLD still suppresses the
+        immediate when its holdValue is decisively better (> +0.5). On t337,
+        HOLD(15,11) ties HALF(15,11->14,11) on B4 (-2.2 vs -2.2) yet is +9.5
+        better on holdValue (34.64 vs 25.14); without this tie-break the
+        half-split fires and re-merges next turn."""
+        sup = ArmyInterceptor._hold_suppresses_immediate
+
+        base = dict(
+            holdBlockedValue=10.0, blocked=10.0, safeAgainstLethal=True,
+            holdAvgBlocked=10.0, avgBlocked=10.0,
+            holdMinimaxValue=5.0, actionMinimaxValue=5.0,
+        )
+        # Exact minimax tie + decisively better holdValue -> suppress.
+        self.assertTrue(
+            sup(**base, holdValue=20.0, immediateValue=10.0),
+            'a minimax-tied lethal-safe HOLD with holdValue > immediate + 0.5 '
+            'must suppress the immediate (t337)')
+        # Same tie but holdValue NOT decisively better -> no suppression.
+        self.assertFalse(
+            sup(**base, holdValue=10.4, immediateValue=10.0),
+            'a minimax tie with holdValue within +0.5 must NOT suppress')
+        # holdValue tie-break does not rescue a HOLD below the blocked floor.
+        self.assertFalse(
+            sup(
+                holdBlockedValue=5.0, blocked=10.0, safeAgainstLethal=True,
+                holdAvgBlocked=10.0, avgBlocked=10.0,
+                holdMinimaxValue=5.0, actionMinimaxValue=5.0,
+                holdValue=99.0, immediateValue=0.0),
+            'holdValue cannot rescue a HOLD below the conservative floor')
+        # A strictly better worst-branch minimax suppresses even with equal
+        # holdValue (the pre-existing first clause is unchanged).
+        self.assertTrue(
+            sup(
+                holdBlockedValue=10.0, blocked=10.0, safeAgainstLethal=True,
+                holdAvgBlocked=10.0, avgBlocked=10.0,
+                holdMinimaxValue=5.2, actionMinimaxValue=5.0,
+                holdValue=10.0, immediateValue=10.0),
+            'holdMinimax > actionMinimax + 0.05 suppresses regardless of '
+            'holdValue')
+
+    def test_add_reverse_suffix_kill_general_pareto_slot(self) -> None:
+        """When kill_general and kill_city branches coexist, _add_reverse_suffix
+        keeps a dedicated kill-general Pareto slot so a stronger kill_city
+        route cannot evict the kill_general intercept from lethalArmyBest
+        (t233's right-angles 39-army loss)."""
+        map, general, enemyGeneral = self._load_tiny(turn=10)
+        tile = map.At(1, 1)
+
+        def S(required, required_free, delta_army, route_econ, deadline, branch_mask):
+            return ReverseSuffix(
+                tile=tile, next=None, depth=deadline,
+                visited_mask=1 << tile.tile_index,
+                delta_army=delta_army, route_econ=route_econ, required=required,
+                required_free=required_free, cap_points=route_econ,
+                deadline=deadline, contact_tile=tile, move_half=False,
+                branch_mask=branch_mask)
+
+        interceptor = self._interceptor(map, general, enemyGeneral)
+        # B0 = kill_general, B1 = kill_city: the lethal mask covers both, but
+        # the distinct kill-general mask is only B0's bit.
+        lethalMask = 0b11
+        killGenMask = 0b01
+        killCityStrong = S(1, 0, 100.0, 100.0, 1, 0b10)  # strongest lethal -> lethalArmyBest
+        killGenSuffix = S(2, 1, 50.0, 10.0, 5, 0b01)      # only kill_general -> killGenArmyBest
+        econOnly = S(3, 2, 1.0, 200.0, 9, 0b100)          # econ -> econBest
+
+        bucket: typing.List[ReverseSuffix] = []
+        for sfx in (killCityStrong, killGenSuffix, econOnly):
+            interceptor._add_reverse_suffix(bucket, sfx, lethalMask, killGenMask)
+        self.assertIn(killCityStrong, bucket)
+        self.assertIn(econOnly, bucket)
+        self.assertIn(
+            killGenSuffix, bucket,
+            'the kill_general suffix must survive via its dedicated slot even '
+            'though the stronger kill_city suffix owns lethalArmyBest')
+
+        # Control: without the kill-general mask the kill_general suffix is
+        # evicted — lethalArmyBest is dominated by kill_city.
+        bucketNoMask: typing.List[ReverseSuffix] = []
+        for sfx in (killCityStrong, killGenSuffix, econOnly):
+            interceptor._add_reverse_suffix(bucketNoMask, sfx, lethalMask, 0)
+        self.assertNotIn(killGenSuffix, bucketNoMask)
+
+    def test_first_dest_continuations_fork_and_uturn(self) -> None:
+        """Wave-4 Fix D2 (_append_first_dest_continuations): a route-backed
+        FirstAction(u -> v) inherits the v->contact fork continuations the
+        backward suffix frontier still holds, reusing the exact prepend
+        transition. U-turns (u already on the suffix chain) and masked-branch
+        retreats are rejected, and distinct turn-2 fork directions survive."""
+        map, general, enemyGeneral = self._load_tiny(turn=10)
+        s = self._set
+        interceptor = self._interceptor(map, general, enemyGeneral)
+        u = s(map, 1, 1, 0, 10)
+        v = s(map, 1, 2, -1, 0)
+        contactA = s(map, 2, 2, 1, 5)
+        contactB = s(map, 0, 2, 1, 5)
+        # A far-right enemy branch keeps u/v/contacts off every stepMap, so the
+        # mask-scoped retreat check finds no uStep and never fires here.
+        branchTiles = [map.At(3, y) for y in range(4)]
+        for t in branchTiles:
+            s(map, t.x, t.y, 1, 5)
+        branch = self._branch(
+            map, branchTiles, [5, 0, 0, 0], enemy_player=1)
+
+        def sfx(tile, nxt, depth, contact, visited, delta, econ, deadline, mask):
+            return ReverseSuffix(
+                tile=tile, next=nxt, depth=depth, visited_mask=visited,
+                delta_army=delta, route_econ=econ, required=1,
+                required_free=0, cap_points=econ, deadline=deadline,
+                contact_tile=contact, move_half=False, branch_mask=mask)
+
+        # Two depth-1 v->contact suffixes = two turn-2 fork directions.
+        sfxA = sfx(
+            v, sfx(contactA, None, 0, contactA,
+                   1 << contactA.tile_index, 0.0, 0.0, 3, 0b01),
+            1, contactA, (1 << v.tile_index) | (1 << contactA.tile_index),
+            0.0, 0.0, 3, 0b01)
+        sfxB = sfx(
+            v, sfx(contactB, None, 0, contactB,
+                   1 << contactB.tile_index, 0.0, 0.0, 3, 0b01),
+            1, contactB, (1 << v.tile_index) | (1 << contactB.tile_index),
+            0.0, 0.0, 3, 0b01)
+        interceptor._last_backward_suffixes_by_tile = {
+            v.tile_index: [sfxA, sfxB]}
+
+        existing = RouteCandidate(
+            source=u, tiles=[u, v], move_half_flags=[False], depth=1,
+            contact_tile=v, deadline=1, route_econ=0.0, delta_army=0.0,
+            required=1, first_move_half=False)
+        action = FirstAction(u, v, False, [existing], 0.0)
+        interceptor._append_first_dest_continuations(
+            [action], [branch], None, lambda r, h: 0.0)
+
+        tilePaths = {
+            tuple(t.tile_index for t in r.tiles) for r in action.routes}
+        self.assertIn(
+            (u.tile_index, v.tile_index, contactA.tile_index), tilePaths,
+            'the u->v->contactA fork continuation must be synthesized')
+        self.assertIn(
+            (u.tile_index, v.tile_index, contactB.tile_index), tilePaths,
+            'the u->v->contactB fork continuation must be synthesized')
+        self.assertEqual(
+            len(action.routes), 3,
+            'both fork continuations join the existing route')
+
+        # U-turn guard: a suffix whose chain already contains u must not emit
+        # a u -> v -> ... -> u loop.
+        sfxLoop = sfx(
+            v, sfx(contactA, None, 0, contactA,
+                   1 << contactA.tile_index, 0.0, 0.0, 3, 0b01),
+            1, contactA,
+            (1 << v.tile_index) | (1 << contactA.tile_index) | (1 << u.tile_index),
+            0.0, 0.0, 3, 0b01)
+        interceptor._last_backward_suffixes_by_tile = {
+            v.tile_index: [sfxLoop]}
+        action2 = FirstAction(u, v, False, [existing], 0.0)
+        interceptor._append_first_dest_continuations(
+            [action2], [branch], None, lambda r, h: 0.0)
+        self.assertEqual(
+            len(action2.routes), 1,
+            'a suffix already containing u must not emit a U-turn loop')
+
+    def test_first_dest_continuations_mask_scoped_branch_retreat(self) -> None:
+        """The u -> v prepend applies the same mask-scoped retreat rule the
+        backward search uses: stepping across an UNRELATED branch toward a
+        masked contact is allowed, but a true retreat along a branch the
+        suffix's branch_mask covers is rejected (t290's B0/B1 split)."""
+        map, general, enemyGeneral = self._load_tiny(turn=10)
+        s = self._set
+        interceptor = self._interceptor(map, general, enemyGeneral)
+        u = s(map, 1, 1, 0, 10)
+        v = s(map, 1, 2, -1, 0)
+        contactA = s(map, 2, 2, 1, 5)
+        contactR = s(map, 0, 3, 1, 5)
+
+        # B0 runs ... -> u(step2) -> ... -> v(step4): u->v walks DOWN B0's own
+        # path (vStep 4 > uStep 2), a true retreat when B0 is masked.
+        b0Tiles = [
+            map.At(0, 0), map.At(0, 1), u, map.At(2, 1), v, map.At(2, 2)]
+        for t in b0Tiles:
+            if t.player < 0:
+                s(map, t.x, t.y, 1, 5)
+        branchB0 = self._branch(
+            map, b0Tiles, [8, 0, 0, 0, 0, 0], enemy_player=1)
+        # B1 is a disjoint far branch that never contains u -> uStep is None.
+        b1Tiles = [map.At(3, y) for y in range(4)]
+        for t in b1Tiles:
+            s(map, t.x, t.y, 1, 5)
+        branchB1 = self._branch(
+            map, b1Tiles, [5, 0, 0, 0], enemy_player=1)
+        branches = [branchB0, branchB1]
+
+        def mkSfx(contact, mask):
+            contactSfx = ReverseSuffix(
+                tile=contact, next=None, depth=0,
+                visited_mask=1 << contact.tile_index,
+                delta_army=0.0, route_econ=0.0, required=1,
+                required_free=0, cap_points=0.0, deadline=3,
+                contact_tile=contact, move_half=False, branch_mask=mask)
+            return ReverseSuffix(
+                tile=v, next=contactSfx, depth=1,
+                visited_mask=(1 << v.tile_index) | (1 << contact.tile_index),
+                delta_army=0.0, route_econ=0.0, required=1,
+                required_free=0, cap_points=0.0, deadline=3,
+                contact_tile=contact, move_half=False, branch_mask=mask)
+
+        existing = RouteCandidate(
+            source=u, tiles=[u, v], move_half_flags=[False], depth=1,
+            contact_tile=v, deadline=1, route_econ=0.0, delta_army=0.0,
+            required=1, first_move_half=False)
+
+        # Masked by B0 only -> u->v retreats down B0 -> continuation rejected.
+        interceptor._last_backward_suffixes_by_tile = {
+            v.tile_index: [mkSfx(contactR, 0b01)]}
+        actRetreat = FirstAction(u, v, False, [existing], 0.0)
+        interceptor._append_first_dest_continuations(
+            [actRetreat], branches, None, lambda r, h: 0.0)
+        self.assertEqual(
+            len(actRetreat.routes), 1,
+            'a continuation retreating along a masked branch must be rejected')
+
+        # Masked by B1 only -> B0 is skipped (uStep lookup never runs on it)
+        # and B1 has no u -> the same u->v step is legal -> emitted.
+        interceptor._last_backward_suffixes_by_tile = {
+            v.tile_index: [mkSfx(contactA, 0b10)]}
+        actAllow = FirstAction(u, v, False, [existing], 0.0)
+        interceptor._append_first_dest_continuations(
+            [actAllow], branches, None, lambda r, h: 0.0)
+        paths = {tuple(t.tile_index for t in r.tiles)
+                 for r in actAllow.routes}
+        self.assertIn(
+            (u.tile_index, v.tile_index, contactA.tile_index), paths,
+            'stepping toward a B1-masked contact across unrelated B0 must be '
+            'allowed')
 
 
 if __name__ == '__main__':

@@ -1,0 +1,63 @@
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+M         M         M              M    a5   M    a1   a1   a1   a1   a1   a1   M    M
+M         a6   a7   M    M    a5   M    a1   M    M    a8   M    a1   a1   M    a4   aC14 M
+M    a6   a6        M         a5   M    a5   a6   a5   a3   M    a1   a1   a1   a4   a1   a2
+     M    a5   a5   a2   a2   a1   a2   a2   a2   a2   a2   a2   a2   a2   a1   a1   aG12 a2
+C49            a7   M    a5   a1   M    M    a3   a3   a3   a3   a3   a2   b1   M    M    a2
+M         M    a7   M    a5   M    M    a3   a3   M    a2   a2   a2   a1   b1   a1   a4   a2
+     M    a6   a6   a6   a6   a8   M    a1   M    a5   M    a4   b1   aC2  a1   a1   a1   aC3
+               a4   a2   a5   a2   M    a1   a1   a1   a1   M    b1   b1   a2   M    a4   b24
+M              a3   a1   a4   a2   a1   C45  a1   M    a1   M    b1   b1   M    a3   a2   b1
+     M    M    M    a3   a2   M    b1   b3   M    b5   a1   a1   a1   M    b2   b2   b2   b1
+          M    M    a1   b2   b3        b3   b4   b4   b4   b2   a27  b1   b2   M    b2   b1
+M         M         a1   b2   b2   b2   b3   b5   b5   b3   b3   M    b1   b2   b2   a2   b2
+                              b5        bC14 b1   b42  M    b3   a2   b1   b3   b3   a2   b2
+               M              b4   M    M    b2   M    b4   M    M    b1   M    M    b3   b2
+                              b4   b4   b2   b2   b4   b4   b4   b3   b1   M    b7   b2   M
+     C49       M         M    M    M    b2   M    b4   b4   M    b1   b1   bC34 b4   b11  b3
+M                             b2   b2   b2   b6   M    b2   b1   bC15 b3   b4   b9   b5   b7
+M         M         b6   b3   b2   b8   b2   b2   b2   b1   b1   M    b3   b3   M    b17  b1
+          b2   b10  b6   b6   M    b1   b12  M    b6   b1   M    b4   b4   M
+                    M    b6   b6   b1   b2   M    b6   b1   M    bG22 M    b5   b5   M    M
+     M    M         M    b6   b6   b1   b1   b1   b44  b1   b1   b1   bC24 M    b5   M
+                              M    M    b1   b1   b3   b3   b2   b6   b5   b5   b5        M
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+turn=897
+player_index=1
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=0
+mode=1v1
+aUsername=zzd_bot EK
+aStars=72
+aScore=349
+aTiles=110
+aStandingArmy=239
+aCityCount=4
+aGeneral=17,3
+aDead=False
+aLeftGame=False
+aLeftGameTurn=-1
+aAggressionFactor=1249.0
+aDelta25Tiles=-4
+aDelta25Score=-7
+aCityGainedTurn=806
+aCityLostTurn=804
+aLastSeenMoveTurn=897
+aKnowsKingLocation=True
+bUsername=Human.exe
+bStars=73
+bScore=636
+bTiles=138
+bStandingArmy=498
+bCityCount=5
+bGeneral=13,19
+bDead=False
+bLeftGame=False
+bLeftGameTurn=-1
+bAggressionFactor=0
+bDelta25Tiles=8
+bDelta25Score=43
+bCityGainedTurn=0
+bCityLostTurn=0
+bLastSeenMoveTurn=897
+bKnowsKingLocation=False

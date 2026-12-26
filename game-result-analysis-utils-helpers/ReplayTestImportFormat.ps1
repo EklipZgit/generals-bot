@@ -41,6 +41,7 @@ function ConvertTo-PythonStringLiteral {
 function ConvertTo-TxtmapKeyValueData {
     param(
         [Parameter(Mandatory = $true)]
+        [AllowEmptyString()]
         [string[]]$Lines
     )
 

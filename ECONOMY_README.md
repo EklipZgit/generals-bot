@@ -64,6 +64,18 @@ option left.
   `captureLeafMoves` are frontier candidates; in gather, leaf ordering chooses
   which move to play from an already-built gather forest.
 
+### Core fog risk is an econ adjustment
+
+An expansion bid entering enemy-side core fog doesn't win a bonus just for
+meeting the forecast army, or become illegal for falling short. Compare army
+left after the bid's priced captures with the enemy estimate at contact. Charge
+up to 1 econ per missing army, capped by the turns the enemy has to recapture
+our 1s. Charge the worst shortfall once for the round's fight; later arrivals
+can't fund earlier contact. After a funded fight, each 3 spare army buys up
+to one additional 2-econ enemy capture if a reachable, unclaimed tile and a
+move remain in the same knapsack. A fog intercept that already prices its
+contact and follow-ups doesn't get priced again by the core sink.
+
 ### Recapture lines are cleanup, not a large-army magnet
 
 A recapture-line tile is still fundamentally an enemy-tile capture: the normal

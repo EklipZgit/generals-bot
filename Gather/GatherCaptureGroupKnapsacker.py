@@ -122,9 +122,8 @@ def snap_to_core_meeting_turn(current_cycle_turn: int, arrival_turns_from_now: i
 
 @dataclass(slots=True, frozen=True)
 class EnemyCoreSinkConfig:
-    """Collective hard army sink for options attacking enemy-side core play area."""
-    sink_by_meeting_turn: dict[int, int]  # fixed meeting cycle turn -> required collective surplus army S[M]
-    econ_bonus: float  # intertwined one-time bonus earned iff y_core == 1
+    """Expected fog army by meeting bucket for the collective core econ adjustment."""
+    sink_by_meeting_turn: dict[int, int]
 
 
 class TilePlanOptionProtocol(typing.Protocol):
@@ -191,6 +190,12 @@ class GenericTilePlanOption:
 
     mutex_group: int | None = None
     """Optional mutually exclusive variant group for the exact pre-knapsack."""
+
+    core_followup_tiles: frozenset[Tile] = frozenset()
+    """Cheap, reachable captures beyond this option's priced core route."""
+
+    core_unlocated_captures: int = 0
+    """Already-priced follow-ups without a concrete capture footprint."""
 
 
 @dataclass(slots=True)
@@ -317,8 +322,8 @@ def solve_tile_plan_options_with_cp_sat(
     try:
         if perf_timer is not None:
             evt = perf_timer.begin_move_event('_solve_tile_plan_option_arrays_with_cp_sat')
-        core_option_indices, core_surplus_by_index, core_meeting_turn_by_index = _get_core_sink_option_metadata(options)
-        chosen_indices, _, solver_status = _solve_tile_plan_option_arrays_with_cp_sat(
+        core_options = _get_core_sink_options(options, enemy_core_sink)
+        chosen_indices, objective_value, solver_status = _solve_tile_plan_option_arrays_with_cp_sat(
             turn_budget=turn_budget,
             weights=[option.length for option in options],
             values=objective_values,
@@ -327,9 +332,8 @@ def solve_tile_plan_options_with_cp_sat(
             perf_timer=perf_timer,
             required_option_indices=required_option_indices,
             enemy_core_sink=enemy_core_sink,
-            core_option_indices=core_option_indices,
-            core_surplus_by_index=core_surplus_by_index,
-            core_meeting_turn_by_index=core_meeting_turn_by_index,
+            core_options=core_options,
+            tile_to_option_indices=constraints.tile_to_option_indices,
             value_multiple=value_multiple,
         )
     finally:
@@ -342,8 +346,7 @@ def solve_tile_plan_options_with_cp_sat(
             evt = perf_timer.begin_move_event('_build_tile_plan_option_result')
         # max_value reports the rounded-econ sum of the chosen plan, not the
         # length-tiebroken objective coefficients the solver optimized over.
-        max_value = sum(values[option_index] for option_index in chosen_indices)
-        max_value += _get_core_sink_bonus_int(chosen_indices, options, enemy_core_sink, value_multiple)
+        max_value = objective_value + sum(values[i] - objective_values[i] for i in chosen_indices)
         return _build_tile_plan_option_result(options, values, chosen_indices, max_value, solver_status)
     finally:
         if evt is not None:
@@ -455,8 +458,8 @@ def _solve_tile_plan_options_with_mp_solver_backend(
     try:
         if perf_timer is not None:
             evt = perf_timer.begin_move_event(f'_solve_tile_plan_option_arrays_with_mp_solver {backend_name}')
-        core_option_indices, core_surplus_by_index, core_meeting_turn_by_index = _get_core_sink_option_metadata(options)
-        chosen_indices, _, solver_status = _solve_tile_plan_option_arrays_with_mp_solver(
+        core_options = _get_core_sink_options(options, enemy_core_sink)
+        chosen_indices, objective_value, solver_status = _solve_tile_plan_option_arrays_with_mp_solver(
             turn_budget=turn_budget,
             weights=[option.length for option in options],
             values=objective_values,
@@ -464,9 +467,8 @@ def _solve_tile_plan_options_with_mp_solver_backend(
             backend_name=backend_name,
             required_option_indices=required_option_indices,
             enemy_core_sink=enemy_core_sink,
-            core_option_indices=core_option_indices,
-            core_surplus_by_index=core_surplus_by_index,
-            core_meeting_turn_by_index=core_meeting_turn_by_index,
+            core_options=core_options,
+            tile_to_option_indices=constraints.tile_to_option_indices,
             value_multiple=value_multiple)
     finally:
         if evt is not None:
@@ -478,8 +480,7 @@ def _solve_tile_plan_options_with_mp_solver_backend(
             evt = perf_timer.begin_move_event('_build_tile_plan_option_result')
         # max_value reports the rounded-econ sum of the chosen plan, not the
         # length-tiebroken objective coefficients the solver optimized over.
-        max_value = sum(values[option_index] for option_index in chosen_indices)
-        max_value += _get_core_sink_bonus_int(chosen_indices, options, enemy_core_sink, value_multiple)
+        max_value = objective_value + sum(values[i] - objective_values[i] for i in chosen_indices)
         return _build_tile_plan_option_result(options, values, chosen_indices, max_value, solver_status)
     finally:
         if evt is not None:
@@ -613,40 +614,93 @@ def _solve_tile_plan_option_arrays_with_branch_and_bound(
     return chosen_indices, best_value, cp_model.OPTIMAL
 
 
-def _get_core_sink_option_metadata(
-        options: list[TilePlanOptionProtocol],
-) -> tuple[tuple[int, ...], dict[int, int], dict[int, int]]:
-    """Extract core-attacking option indices and their surplus/meeting-turn metadata."""
-    core_option_indices = tuple(
-        index for index, option in enumerate(options)
-        if isinstance(option, GenericTilePlanOption) and option.attacks_enemy_core)
-    core_surplus_by_index = {index: options[index].core_surplus_army for index in core_option_indices}
-    core_meeting_turn_by_index = {index: options[index].core_meeting_turn for index in core_option_indices}
-    return core_option_indices, core_surplus_by_index, core_meeting_turn_by_index
-
-
-def _get_core_sink_bonus_int(
-        chosen_indices: list[int],
+def _get_core_sink_options(
         options: list[TilePlanOptionProtocol],
         enemy_core_sink: EnemyCoreSinkConfig | None,
-        value_multiple: int,
-) -> int:
-    """One-time core bonus earned when any chosen option attacks the enemy core."""
-    if enemy_core_sink is None:
-        return 0
-    if any(isinstance(options[index], GenericTilePlanOption) and options[index].attacks_enemy_core
-           for index in chosen_indices):
-        return round(enemy_core_sink.econ_bonus * value_multiple)
-    return 0
+) -> dict[int, GenericTilePlanOption]:
+    """Get the candidates that meet a forecast in this solve."""
+    if enemy_core_sink is None or not any(enemy_core_sink.sink_by_meeting_turn.values()):
+        return {}
+    return {
+        i: option for i, option in enumerate(options)
+        if isinstance(option, GenericTilePlanOption)
+        and option.attacks_enemy_core and option.core_meeting_turn in enemy_core_sink.sink_by_meeting_turn
+    }
 
 
-def _enemy_core_sink_is_active(
-        enemy_core_sink: EnemyCoreSinkConfig | None,
-        core_option_indices: tuple[int, ...],
-) -> bool:
-    return (enemy_core_sink is not None
-            and len(core_option_indices) > 0
-            and any(s > 0 for s in enemy_core_sink.sink_by_meeting_turn.values()))
+def _add_core_sink_adjustment(
+        weights: list[int],
+        turn_budget: int,
+        enemy_core_sink: EnemyCoreSinkConfig,
+        core_options: dict[int, GenericTilePlanOption],
+        tile_to_option_indices: dict[int, list[int]],
+        new_var: typing.Callable[[int, int, str], int],
+        add_at_most: typing.Callable[[list[tuple[int, int]], int], None],
+) -> tuple[int, int]:
+    """Build the same soft core score for both solvers; return loss and bonus-capture variable indices."""
+    buckets: dict[int, list[int]] = {}
+    for i, option in core_options.items():
+        buckets.setdefault(option.core_meeting_turn, []).append(i)
+    risk_by_turn = enemy_core_sink.sink_by_meeting_turn
+    loss_caps = {turn: min(risk_by_turn[turn], 2 * (50 - turn)) for turn in buckets}
+    lost_econ = new_var(0, max(loss_caps.values()), 'core_lost_econ')
+
+    # These are opportunities, not a second plan search. Keep at most as many
+    # distinct one-hop targets as could be captured after the earliest meeting.
+    sources_by_tile: dict[Tile, list[int]] = {}
+    for i, option in core_options.items():
+        if option.length < turn_budget:
+            for tile in option.core_followup_tiles:
+                sources_by_tile.setdefault(tile, []).append(i)
+    bonus_limit = min(turn_budget, 50 - min(buckets), len(sources_by_tile))
+    extra_captures = new_var(0, bonus_limit, 'core_extra_captures')
+    claiming_extra = None
+    if bonus_limit > 0:
+        claiming_extra = new_var(0, 1, 'core_claiming_extra')
+        add_at_most([(extra_captures, 1), (claiming_extra, -bonus_limit)], 0)
+        add_at_most([(claiming_extra, 1), (extra_captures, -1)], 0)
+        add_at_most([*enumerate(weights), (extra_captures, 1)], turn_budget)
+        reachable_slots = []
+        tiles = sorted(sources_by_tile, key=lambda tile: (tile.army, -len(sources_by_tile[tile]), tile.tile_index))
+        for tile in tiles[:bonus_limit]:
+            slot = new_var(0, 1, f'core_followup_{tile.tile_index}')
+            add_at_most([(slot, 1), *((i, -1) for i in sources_by_tile[tile])], 0)
+            occupied_by = tile_to_option_indices.get(tile.tile_index)
+            if occupied_by:
+                add_at_most([(slot, 1), *((i, 1) for i in occupied_by)], 1)
+            reachable_slots.append((slot, -1))
+        unlocated = [
+            (i, option.core_unlocated_captures)
+            for i, option in core_options.items() if option.core_unlocated_captures
+        ]
+        add_at_most([(extra_captures, 1), *reachable_slots, *unlocated, (claiming_extra, turn_budget)], turn_budget)
+
+    # UnitTests/test_GatherCaptureGroupKnapsacker__LinearConstraintSolvers.py::
+    # GatherCaptureGroupKnapsackerLinearConstraintSolverTests.test_enemy_core_sink_prices_shortfall_without_banning_the_push:
+    # Pay for the worst shortfall once, capped by one 2-econ recapture per enemy move.
+    # Later reinforcements cannot fund an earlier meeting with that same fog army.
+    arriving_army: list[tuple[int, int]] = []
+    all_army = [(i, -option.core_surplus_army) for i, option in core_options.items() if option.core_surplus_army]
+    for turn, indices in sorted(buckets.items()):
+        active = new_var(0, 1, f'core_bucket_{turn}')
+        add_at_most([*((i, 1) for i in indices), (active, -len(indices))], 0)
+        add_at_most([(active, 1), *((i, -1) for i in indices)], 0)
+        arriving_army.extend((i, -core_options[i].core_surplus_army) for i in indices if core_options[i].core_surplus_army)
+        risk = risk_by_turn[turn]
+        deficit_terms = [(active, risk), *arriving_army]
+        loss_terms = [*deficit_terms, (lost_econ, -1)]
+        if risk > loss_caps[turn]:
+            capped = new_var(0, 1, f'core_loss_capped_{turn}')
+            loss_terms.append((capped, -risk))
+            add_at_most([(capped, loss_caps[turn]), (lost_econ, -1)], 0)
+        add_at_most(loss_terms, 0)
+        if claiming_extra is not None:
+            # Award one extra capture per 3 spare army, only after all meetings
+            # are funded, and only with moves left after the last contact.
+            add_at_most([*deficit_terms, (claiming_extra, risk)], risk)
+            add_at_most([(active, risk), *all_army, (extra_captures, 3), (claiming_extra, risk)], risk)
+            add_at_most([(extra_captures, 1), (active, bonus_limit)], 50 - turn + bonus_limit)
+    return lost_econ, extra_captures
 
 
 def _solve_tile_plan_option_arrays_with_cp_sat(
@@ -658,9 +712,8 @@ def _solve_tile_plan_option_arrays_with_cp_sat(
         perf_timer: PerformanceTimer | None = None,
         required_option_indices: tuple[int, ...] = (),
         enemy_core_sink: EnemyCoreSinkConfig | None = None,
-        core_option_indices: tuple[int, ...] = (),
-        core_surplus_by_index: dict[int, int] | None = None,
-        core_meeting_turn_by_index: dict[int, int] | None = None,
+        core_options: dict[int, GenericTilePlanOption] | None = None,
+        tile_to_option_indices: dict[int, list[int]] | None = None,
         value_multiple: int = 10000,
 ) -> tuple[list[int], int, int]:
     """
@@ -670,7 +723,7 @@ def _solve_tile_plan_option_arrays_with_cp_sat(
         cp_sat_config: Optional CpSatConfig with solver parameters. If None, uses default settings.
         perf_timer: Optional PerformanceTimer; when provided, model-build and solve are timed as child events.
     """
-    has_core_sink = _enemy_core_sink_is_active(enemy_core_sink, core_option_indices)
+    has_core_sink = enemy_core_sink is not None and bool(core_options)
     if not required_option_indices and not has_core_sink:
         branch_and_bound_result = _solve_tile_plan_option_arrays_with_branch_and_bound(
             turn_budget=turn_budget,
@@ -699,34 +752,23 @@ def _solve_tile_plan_option_arrays_with_cp_sat(
             model.add_exactly_one(selected_vars[index] for index in required_option_indices)
 
         objective_terms = [values[option_index] * selected_vars[option_index] for option_index in range(len(weights))]
-        y_core = None
-        if has_core_sink:
-            # Enemy-side core play area hard sink: a core-attacking option may only be
-            # selected when the collective surplus army of ALL selected core options
-            # meets the sink of every meeting bucket any selected option arrives in.
-            # The intertwined econ bonus is earned once iff at least one core option
-            # is selected (and therefore every active bucket's sink is satisfied).
-            core_bonus_int = round(enemy_core_sink.econ_bonus * value_multiple)
-            bucket_to_indices: dict[int, list[int]] = {}
-            for core_index in core_option_indices:
-                bucket_to_indices.setdefault(core_meeting_turn_by_index[core_index], []).append(core_index)
-            y_bucket: dict[int, typing.Any] = {}
-            for meeting_turn, bucket_indices in bucket_to_indices.items():
-                yb = model.new_bool_var(f'core_bucket_{meeting_turn}')
-                y_bucket[meeting_turn] = yb
-                for bucket_index in bucket_indices:
-                    model.add(yb >= selected_vars[bucket_index])
-                model.add(yb <= sum(selected_vars[bucket_index] for bucket_index in bucket_indices))
-                req_sink = enemy_core_sink.sink_by_meeting_turn.get(meeting_turn, 0)
-                if req_sink > 0:
-                    model.add(
-                        sum(core_surplus_by_index[core_index] * selected_vars[core_index] for core_index in core_option_indices)
-                        >= req_sink * yb)
-            y_core = model.new_bool_var('core_sink_bonus')
-            for yb in y_bucket.values():
-                model.add(y_core >= yb)
-            model.add(y_core <= sum(y_bucket.values()))
-            objective_terms.append(core_bonus_int * y_core)
+        core_adjustment = None
+        if enemy_core_sink is not None and core_options:
+            core_vars = selected_vars.copy()
+
+            def new_var(lower: int, upper: int, name: str) -> int:
+                """Append a CP-SAT variable for the shared core model."""
+                core_vars.append(model.new_int_var(lower, upper, name))
+                return len(core_vars) - 1
+
+            def add_at_most(terms: list[tuple[int, int]], bound: int) -> None:
+                """Add an upper bound on a sparse sum in the shared core model."""
+                model.add(sum(coef * core_vars[i] for i, coef in terms) <= bound)
+
+            loss, extra = _add_core_sink_adjustment(
+                weights, turn_budget, enemy_core_sink, core_options, tile_to_option_indices or {}, new_var, add_at_most)
+            core_adjustment = round(2 * value_multiple) * core_vars[extra] - round(value_multiple) * core_vars[loss]
+            objective_terms.append(core_adjustment)
 
         model.maximize(sum(objective_terms))
 
@@ -744,7 +786,7 @@ def _solve_tile_plan_option_arrays_with_cp_sat(
     solve_timing = perf_timer.begin_move_event('CP-SAT solve model') if perf_timer is not None else nullcontext()
     with solve_timing:
         status = solver.solve(model)
-    if status == cp_model.UNKNOWN and required_option_indices:
+    if status == cp_model.UNKNOWN and required_option_indices and not has_core_sink:
         feasible = [index for index in required_option_indices if weights[index] <= turn_budget]
         if feasible:
             best_index = max(feasible, key=lambda index: (values[index], -weights[index], -index))
@@ -758,8 +800,8 @@ def _solve_tile_plan_option_arrays_with_cp_sat(
         if solver.value(selected_var) == 1
     ]
     total_value = sum(values[option_index] for option_index in chosen_indices)
-    if has_core_sink and any(index in core_option_indices for index in chosen_indices):
-        total_value += round(enemy_core_sink.econ_bonus * value_multiple)
+    if core_adjustment is not None:
+        total_value += solver.value(core_adjustment)
     return chosen_indices, total_value, status
 
 
@@ -771,9 +813,8 @@ def _solve_tile_plan_option_arrays_with_mp_solver(
         backend_name: str,
         required_option_indices: tuple[int, ...] = (),
         enemy_core_sink: EnemyCoreSinkConfig | None = None,
-        core_option_indices: tuple[int, ...] = (),
-        core_surplus_by_index: dict[int, int] | None = None,
-        core_meeting_turn_by_index: dict[int, int] | None = None,
+        core_options: dict[int, GenericTilePlanOption] | None = None,
+        tile_to_option_indices: dict[int, list[int]] | None = None,
         value_multiple: int = 10000,
 ) -> tuple[list[int], int, int]:
     """
@@ -782,8 +823,6 @@ def _solve_tile_plan_option_arrays_with_mp_solver(
     solver = pywraplp.Solver.CreateSolver(backend_name)
     if solver is None:
         raise RuntimeError(f'OR-Tools MPSolver backend {backend_name!r} is not available in this environment.')
-
-    has_core_sink = _enemy_core_sink_is_active(enemy_core_sink, core_option_indices)
 
     selected_vars = [
         solver.BoolVar(f'tile_plan_option_{option_index}')
@@ -796,35 +835,25 @@ def _solve_tile_plan_option_arrays_with_mp_solver(
     if required_option_indices:
         solver.Add(sum(selected_vars[index] for index in required_option_indices) == 1)
 
-    y_core = None
-    if has_core_sink:
-        # Enemy-side core play area hard sink: see the CP-SAT backend for the formulation.
-        core_bonus_int = round(enemy_core_sink.econ_bonus * value_multiple)
-        bucket_to_indices: dict[int, list[int]] = {}
-        for core_index in core_option_indices:
-            bucket_to_indices.setdefault(core_meeting_turn_by_index[core_index], []).append(core_index)
-        y_bucket: dict[int, typing.Any] = {}
-        for meeting_turn, bucket_indices in bucket_to_indices.items():
-            yb = solver.BoolVar(f'core_bucket_{meeting_turn}')
-            y_bucket[meeting_turn] = yb
-            for bucket_index in bucket_indices:
-                solver.Add(yb >= selected_vars[bucket_index])
-            solver.Add(yb <= sum(selected_vars[bucket_index] for bucket_index in bucket_indices))
-            req_sink = enemy_core_sink.sink_by_meeting_turn.get(meeting_turn, 0)
-            if req_sink > 0:
-                solver.Add(
-                    sum(core_surplus_by_index[core_index] * selected_vars[core_index] for core_index in core_option_indices)
-                    >= req_sink * yb)
-        y_core = solver.BoolVar('core_sink_bonus')
-        for yb in y_bucket.values():
-            solver.Add(y_core >= yb)
-        solver.Add(y_core <= sum(y_bucket.values()))
-
     objective = solver.Objective()
     for option_index, selected_var in enumerate(selected_vars):
         objective.SetCoefficient(selected_var, values[option_index])
-    if y_core is not None:
-        objective.SetCoefficient(y_core, round(enemy_core_sink.econ_bonus * value_multiple))
+    if enemy_core_sink is not None and core_options:
+        core_vars = selected_vars.copy()
+
+        def new_var(lower: int, upper: int, name: str) -> int:
+            """Append an MPSolver variable for the shared core model."""
+            core_vars.append(solver.IntVar(lower, upper, name))
+            return len(core_vars) - 1
+
+        def add_at_most(terms: list[tuple[int, int]], bound: int) -> None:
+            """Add an upper bound on a sparse sum in the shared core model."""
+            solver.Add(sum(coef * core_vars[i] for i, coef in terms) <= bound)
+
+        loss, extra = _add_core_sink_adjustment(
+            weights, turn_budget, enemy_core_sink, core_options, tile_to_option_indices or {}, new_var, add_at_most)
+        objective.SetCoefficient(core_vars[loss], -round(value_multiple))
+        objective.SetCoefficient(core_vars[extra], round(2 * value_multiple))
     objective.SetMaximization()
 
     status = solver.Solve()
@@ -836,10 +865,7 @@ def _solve_tile_plan_option_arrays_with_mp_solver(
         for option_index, selected_var in enumerate(selected_vars)
         if selected_var.solution_value() > 0.5
     ]
-    total_value = sum(values[option_index] for option_index in chosen_indices)
-    if has_core_sink and any(index in core_option_indices for index in chosen_indices):
-        total_value += round(enemy_core_sink.econ_bonus * value_multiple)
-    return chosen_indices, total_value, status
+    return chosen_indices, round(objective.Value()), status
 
 
 def _get_tile_plan_option_integer_values(

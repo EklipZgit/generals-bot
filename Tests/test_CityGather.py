@@ -2570,3 +2570,29 @@ class CityGatherTests(TestBase):
         self.assertEqual([], targeted_8_9_turns, f'city analyzer / planner should never target suicidal neutral city 8,9 in enemy land; targeted on turns {targeted_8_9_turns}')
         self.assertEqual([], captured_8_9_turns, f'bot should never capture neutral city 8,9 in enemy land; captured on turns {captured_8_9_turns}')
         self.assertNotEqual(general.player, badCity.player)
+
+    def test_should_take_neutral_city_instead_of_unfunded_fog_staging(self) -> None:
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_take_neutral_city_instead_of_unfunded_fog_staging___zcwaremGI---0--150.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_take_neutral_city_instead_of_unfunded_fog_staging___zcwaremGI---0--150.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 150, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=150)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 17 turns after turn 150
+        # simHost.queue_player_moves_str(general.player, '5,10->6,10  8,12->8,13  11,12->11,13  10,4->9,4  13,10->13,11  10,12->10,13  10,10->10,9  9,9->9,8  14,1->13,1  13,0->12,0  17,7->17,8  14,4->16,4  17,0->17,1  17,8->16,8  17,1->17,2  16,8->16,7')  # replay line for Human.exe
+        simHost.queue_player_moves_str(enemyGeneral.player, '4,2->4,5  5,2->5,4  7,8->8,8  none  7,6->8,6  none  5,4->5,5  none  4,5->7,5->7,3->8,3')  # replay moves: abibasi
+        # proof: start the city gather immediately and take (16,5) on the t165 move.
+        # simHost.queue_player_moves_str(
+        #     general.player,
+        #     '14,4->15,4->16,4  17,0->17,2->16,2->16,3  14,3->16,3->16,4->16,5  '
+        #     '14,6->15,6->15,5->16,5  17,7->17,6->16,6->16,5  none')
+        self.get_debug_render_bot(simHost, general.player)
+        simHost.set_move_assertions([((14, 4), (15, 4))], player=general.player)
+
+        self.begin_capturing_logging()
+        simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=17)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertOwned(general.player, map.At(16, 5), 'Expected neutral city (16,5) captured by t167')

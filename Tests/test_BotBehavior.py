@@ -4407,3 +4407,39 @@ whoever has less extra troops will always get ahead
         simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=3)
         self.assertEqual(525, simHost.sim.turn)
         self.assertNoFriendliesKilled(map, general)
+
+    def test_should_pre_gather_core_armies_and_hold_all_cities_against_fog_push(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_pre_gather_core_armies_and_hold_all_cities_against_fog_push___M-6B1aDlJ---0--710.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_pre_gather_core_armies_and_hold_all_cities_against_fog_push___M-6B1aDlJ---0--710.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 710, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=710)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 40 turns after turn 710
+        # simHost.queue_player_moves_str(general.player, '20,11->19,11->19,12  18,4->18,6  18,2->18,3  19,6->17,6  18,3->18,4  17,6->15,6->15,7  13,7->14,7  13,7->15,7->15,11->16,11  19,12->19,13  8,10->7,10  8,11->7,11z  19,13->19,16  18,10->18,11  16,11->16,13  15,2->17,2->17,3  19,16->19,17->18,17  17,14->16,14  20,9->20,12  none  none  12,7->13,7')  # replay line for Human.exe
+        simHost.queue_player_moves_str(enemyGeneral.player, '15,16->15,14  7,11->7,12  9,13->9,12->7,12->7,14->8,14->8,15->9,15  13,17->14,17  13,18->14,18->14,15  19,17->20,17  11,16->12,16  20,12->20,11  18,11->19,11  9,16->9,15->10,15->10,14->16,14->16,7->13,7->13,8')  # replay moves: zzd_bot EK
+        # proof: pre-gather the core 4s/5s/12 behind the general into the 15,7 city cluster, pull the 20,11 stack west, and consolidate the city row; the fog deathball breaks on the massed defense.
+        # simHost.queue_player_moves_str(general.player, '18,4->18,6->16,6->16,7->15,7  14,2->15,2  16,1->16,2  17,2->16,2  17,3->16,3  17,1->16,1  16,1->16,2  18,2->17,2  17,2->16,2  15,2->16,2->16,7->15,7  20,11->20,9->19,9->19,8->16,8->16,7->15,7  none  none  none  13,7->14,7  14,7->15,7')
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        ownedCities = list(map.players[general.player].cities)
+        self.assertEqual({(13, 7), (14, 7), (15, 7), (20, 9)}, {(c.x, c.y) for c in ownedCities})
+        lostCities = []
+
+        def record_lost_cities():
+            for city in ownedCities:
+                if city.player != general.player:
+                    lostCities.append((simHost.sim.turn, city))
+
+        simHost.run_between_turns(record_lost_cities)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=40)
+        self.assertNoFriendliesKilled(map, general)
+        self.assertEqual([], lostCities, 'Must never lose an initially owned friendly city during the fog push')
+        for city in ownedCities:
+            self.assertOwned(general.player, city)

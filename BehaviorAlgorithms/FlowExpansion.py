@@ -31,6 +31,7 @@ from BehaviorAlgorithms.Flow.FlowGraphModels import FlowGraphMethod, IslandFlowN
 from BehaviorAlgorithms.Flow.NetworkXFlowDirectionFinder import NetworkXFlowDirectionFinder
 from BehaviorAlgorithms.Flow.PyMaxFlowDirectionFinder import PyMaxFlowDirectionFinder
 from BehaviorAlgorithms.Flow.OrToolsFlowDirectionFinder import OrToolsFlowDirectionFinder
+from BehaviorAlgorithms.First25ExpansionPlanOption import First25ExpansionPlanOption
 from BehaviorAlgorithms.FlowExpansionGatherCapturePlanConverter import (
     FlowExpansionBorderSplit,
     _orphan_baseline,
@@ -469,7 +470,7 @@ class ArmyFlowExpanderV2:
         self.last_knapsack_options_before_prune: int = 0
         self.last_knapsack_options_after_prune: int = 0
         self.enemy_core_play_area: frozenset[Tile] | None = None
-        """Enemy-half core play area tiles for the collective hard sink; synced per get_expansion_options call."""
+        """Enemy-half core play area for fog risk pricing; synced per get_expansion_options call."""
         self.enemy_core_sink: EnemyCoreSinkConfig | None = None
         # Per-island first-core-tile offset cache for _get_capture_entry_first_core_step;
        # cleared whenever the core play area is synced in get_expansion_options.
@@ -3090,18 +3091,8 @@ class ArmyFlowExpanderV2:
             return tile in core_area and not self.map.is_tile_friendly(tile)
 
         if isinstance(plan, FogInterceptLaunchOption):
-            first_step = None
-            for step, move in enumerate(plan.get_move_list(), start=1):
-                if move is not None and is_hostile_core(move.dest):
-                    first_step = step
-                    break
-            if first_step is None:
-                return (False, 0, 0)
-            surplus = max(0, int(plan.path.value) - 1)
-            meeting_turn = snap_to_core_meeting_turn(self.map.cycleTurn, first_step)
-            if meeting_turn is None:
-                return (False, 0, 0)
-            return (True, surplus, meeting_turn)
+            # The fog contact bid already prices the fight and its survivors.
+            return (False, 0, 0)
 
         if isinstance(plan, LaunchPlanOption):
             delay = max(0, plan.launch_turn - self.map.turn)
@@ -3135,8 +3126,7 @@ class ArmyFlowExpanderV2:
         virtual_owned: set[int] = set()
         growth_last: dict[int, int] = {}
         first_core_step = None
-        surviving_army = 0
-        best_core_army = 0
+        core_column_tiles: set[int] = set()
         for step, move in enumerate(moves, start=1):
             src = move.source
             dst = move.dest
@@ -3168,7 +3158,8 @@ class ArmyFlowExpanderV2:
             if self.map.is_tile_friendly(dst) or dst.tile_index in virtual_owned:
                 virtual_army[src.tile_index] = src_residual
                 virtual_army[dst.tile_index] = dst_army + movable
-                surviving_army = dst_army + movable
+                if src.tile_index in core_column_tiles:
+                    core_column_tiles.add(dst.tile_index)
                 continue
             if dst.isMountain or dst.isGeneral or movable <= dst_army:
                 break
@@ -3176,11 +3167,12 @@ class ArmyFlowExpanderV2:
             virtual_army[src.tile_index] = src_residual
             virtual_army[dst.tile_index] = capture_leftover
             virtual_owned.add(dst.tile_index)
-            surviving_army = capture_leftover
             if is_hostile_core(dst):
                 if first_core_step is None:
                     first_core_step = step
-                best_core_army = max(best_core_army, capture_leftover)
+                core_column_tiles.add(dst.tile_index)
+            elif src.tile_index in core_column_tiles:
+                core_column_tiles.add(dst.tile_index)
 
         rough_core_army_penalty = 0
         covered_tiles = set()
@@ -3188,8 +3180,7 @@ class ArmyFlowExpanderV2:
             covered_tiles.add(move.source)
             covered_tiles.add(move.dest)
         rough_first_core = False
-        tile_set = getattr(ext_opt, 'tile_set', None) or set()
-        for tile in tile_set:
+        for tile in ext_opt.tile_set:
             if tile in covered_tiles or self.map.is_tile_friendly(tile) or tile not in core_area:
                 continue
             rough_first_core = True
@@ -3198,11 +3189,41 @@ class ArmyFlowExpanderV2:
             if not rough_first_core:
                 return (False, 0, 0)
             first_core_step = len(moves) + 1
-        surviving_army = max(best_core_army, surviving_army) - rough_core_army_penalty
+        # Don't reuse army already spent on the listed captures, or leftovers
+        # from unrelated branches that never entered core.
+        surviving_army = sum(max(0, virtual_army[i] - 1) for i in core_column_tiles) - rough_core_army_penalty
         meeting_turn = snap_to_core_meeting_turn(self.map.cycleTurn, first_core_step)
         if meeting_turn is None:
             return (False, 0, 0)
         return (True, max(0, surviving_army), meeting_turn)
+
+    def _set_core_followup_metadata(self, option: GenericTilePlanOption) -> None:
+        """Describe cheap one-hop enemy captures beyond a core option's priced footprint."""
+        item = option.item
+        if isinstance(item, ExternalPlanOption):
+            plan = item.plan
+            if isinstance(plan, LaunchPlanOption) and plan.followup_captures > 0:
+                # A projected launch suffix already spends moves and army on
+                # extra captures, but has no known endpoint to extend.
+                option.core_unlocated_captures = plan.followup_captures
+                return
+            last_move = next((move for move in reversed(plan.get_move_list()) if move is not None), None)
+            if last_move is None or self.map.is_tile_on_team(last_move.dest, self.team):
+                return
+            exits: typing.Iterable[Tile] = (last_move.dest,)
+        else:
+            capture = item.capture_entry
+            if not capture.included_target_flow_nodes:
+                return
+            tail = capture.included_target_flow_nodes[-1].island
+            if tail.team == self.team or tail.unique_id == capture.incomplete_target_island_id:
+                return  # The exact exit from a partial island is not known before materialization.
+            exits = tail.tile_set
+        option.core_followup_tiles = frozenset(
+            tile for exit_tile in exits for tile in exit_tile.movable
+            if tile not in option.tileSet and self.map.is_tile_on_team(tile, self.target_team)
+            and tile.army <= 2 and not (tile.isObstacle or tile.isCity or tile.isGeneral or tile.isSwamp or tile.isDesert)
+            and not self._is_hard_negative_tile(tile))
 
     # Tests/test_Expansion.py::ExpansionTests.test_should_capture_enemy_threat_adjacent_to_vacated_tile:
     # Prices a flow entry's enemy-recapture exposure for the grouped knapsack.
@@ -3583,7 +3604,7 @@ class ArmyFlowExpanderV2:
                         # TODO I highly doubt this is the correct way to do it, remove later? Investigate the code though, haven't read it.
                         enemy_path_over_gather_bonus = 0.0
                         if first_core_step is None:
-                            # The hard sink plus intertwined econ bonus replaces the
+                            # The core econ adjustment replaces the
                             # enemy-path over-gather bonus for core-attacking entries.
                             enemy_path_over_gather_bonus = self._calculate_enemy_path_over_gather_bonus(
                                 capture_entry,
@@ -3771,7 +3792,8 @@ class ArmyFlowExpanderV2:
                 continue
 
             # Get tile set for conflict detection
-            tile_set = frozenset() if not eligible else frozenset(opt.tileList)
+            tile_set = frozenset() if not eligible else frozenset(
+                opt.tileSet if isinstance(opt, FogInterceptLaunchOption) else opt.tileList)
             external_value = int(1000 * penalized_econ) - total_turns
             if self.log_debug:
                 logbook.info(
@@ -4022,8 +4044,8 @@ class ArmyFlowExpanderV2:
                 kept.add(i)
             if enemy_core_sink is not None:
                 # Reserve up to 2 additional slots beyond the cap for the highest-surplus
-                # core-attacking survivors, prioritizing solo sink satisfiers, so the big
-                # launch cannot be pruned out before the solver sees the intertwined bonus.
+                # core-attacking survivors so the solver can price a larger launch's
+                # reduced shortfall or extra follow-ups.
                 core_survivors = [i for i in survivors if options[i].attacks_enemy_core]
                 if core_survivors:
                     def solo_satisfies(idx: int) -> bool:
@@ -4357,7 +4379,7 @@ class ArmyFlowExpanderV2:
         army_source_keys: list[int | None] = []
         army_spents: list[float] = []
         enemy_captures_list: list[int] = []
-        # Enemy-side core play area hard sink metadata per item.
+        # Enemy-side core fog risk metadata per item.
         attacks_core_list: list[bool] = []
         core_surplus_list: list[int] = []
         core_meeting_list: list[int] = []
@@ -4467,22 +4489,14 @@ class ArmyFlowExpanderV2:
                 # floor can never be chosen, so they skip the solver feed; with
                 # freed-turn pricing active they stay available as baselines.
                 if not _is_eligible_knapsack_option(weight, econ, turn_budget):
-                    # Core sink density gate: the intertwined one-time bonus counts toward
-                    # the option's density so a big launch is not hard-pruned before the
-                    # solver ever sees the bonus (raw econ-per-turn of a long gather+drive
-                    # is often well below the ordinary threshold).
-                    core_gate_passes = (
-                        core_sink_active and attacks_core and core_surplus > 0
-                        and (econ + self.enemy_core_sink.econ_bonus) / max(weight, 1) >= MIN_KNAPSACK_VALUE_PER_TURN)
-                    if not core_gate_passes:
-                        if econ <= 0:
-                            nonpositive_count += 1
-                        else:
-                            low_density_count += 1
-                        if price_active:
-                            key, spent = self._get_flow_entry_army_source(enriched, lookup_table.border_pair.friendly_island_id)
-                            pricing_baselines.append(GenericTilePlanOption(enriched, weight, frozenset(), econ, key, spent, enriched.capture_entry.enemy_captures))
-                        continue
+                    if econ <= 0:
+                        nonpositive_count += 1
+                    else:
+                        low_density_count += 1
+                    if price_active:
+                        key, spent = self._get_flow_entry_army_source(enriched, lookup_table.border_pair.friendly_island_id)
+                        pricing_baselines.append(GenericTilePlanOption(enriched, weight, frozenset(), econ, key, spent, enriched.capture_entry.enemy_captures))
+                    continue
                 items.append(enriched)
                 groups.append(group_idx)
                 weights.append(weight)
@@ -4554,11 +4568,7 @@ class ArmyFlowExpanderV2:
                 # same hard weight/value gate as flow entries, applied before any
                 # footprint work; econ-infeasible externals with a feasible weight
                 # stay available as pricing baselines only.
-                core_gate_passes = (
-                    core_sink_active and attacks_core and core_surplus > 0
-                    and weight <= turn_budget
-                    and (econ + self.enemy_core_sink.econ_bonus) / max(weight, 1) >= MIN_KNAPSACK_VALUE_PER_TURN)
-                if not required_launch and not core_gate_passes and not _is_eligible_knapsack_option(weight, econ, turn_budget):
+                if not required_launch and not _is_eligible_knapsack_option(weight, econ, turn_budget):
                     if econ <= 0:
                         nonpositive_count += 1
                     else:
@@ -4596,8 +4606,14 @@ class ArmyFlowExpanderV2:
                 # turns. Capture tiles are never island-expanded: captures are tile-exact
                 # resources (a captured neutral is captured; other plans cannot also capture it,
                 # and no army pooling exists on hostile ground).
-                expand_islands = ext_opt.turns > 1 and not isinstance(ext_opt.plan, FogInterceptLaunchOption)
+                # UnitTests/FlowExpansionSubtests/test_FlowExpansion_ExternalOptions.py::ExternalOptionsTests.test_first25_conflicts_only_on_captures:
+                # F25 can spend later production from a friendly source another plan uses.
+                # Only its captures are exclusive; keep normal plans' army footprints intact.
+                captures_only = isinstance(ext_opt.plan, First25ExpansionPlanOption)
+                expand_islands = ext_opt.turns > 1 and not captures_only and not isinstance(ext_opt.plan, FogInterceptLaunchOption)
                 for tile in ext_opt.tile_set:
+                    if captures_only and self.map.is_tile_on_team(tile, self.team):
+                        continue
                     island = self.island_builder.tile_island_lookup.raw[tile.tile_index] if self.island_builder is not None else None
                     if island is None or not expand_islands or island.team != self.team:
                         ext_all_tiles.add(tile)
@@ -4760,9 +4776,8 @@ class ArmyFlowExpanderV2:
                 # FogInterceptLaunchOption competes by value in CP-SAT like any other
                 # option (no mandatory selection, no preselect bypass).
                 require_launch = False
-                # The exact pre-knapsack/greedy fill cannot see the intertwined core
-                # sink bonus or collective surplus constraint, so it must not fix or
-                # drop core-attacking options ahead of the exact solver.
+                # The exact pre-knapsack/greedy fill cannot see the collective
+                # core econ adjustment, so leave that choice to the exact solver.
                 core_preselect_blocked = core_sink_active and any(attacks_core_list)
                 fixed_indices, remainder, exact_budget = (
                     ([], list(range(len(items))), turn_budget)
@@ -4792,6 +4807,9 @@ class ArmyFlowExpanderV2:
                 chosen_indices = fixed_indices.copy()
                 max_value = sum(int(round(econ_values[i] * ITERATIVE_EXPANSION_EN_CAP_VAL)) for i in fixed_indices)
                 if exact_options:
+                    for option in exact_options:
+                        if option.attacks_enemy_core:
+                            self._set_core_followup_metadata(option)
                     tile_plan_result = solve_tile_plan_options(
                         options=exact_options,
                         turn_budget=exact_budget,

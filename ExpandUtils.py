@@ -2356,6 +2356,13 @@ def find_all_two_move_edge_cap_combinations(
                     # army, so bigger enemy tiles looked easier to double-cap and any adjacent enemy tile always passed.
                     nextNextDeficit = nextTileDeficit + _army(otherEn) + 1
                     if teams[otherEn.player] == targetTeam and nextNextDeficit <= 0:
+                        # UnitTests/test_ExpandUtilsTwoMoveCombos.py::FindAllTwoMoveEdgeCapCombinationsTests.*:
+                        # on a 4-connected grid (adjacentTile, move.source, move.dest, otherEn) is a 2x2
+                        # square; when adjacentTile alone can afford otherEn -> move.dest it never needs
+                        # move.source's army, so the friendly retraverse through move.source is dominated.
+                        if (otherEn in adjacentTile.movableNoObstacles
+                                and _army(adjacentTile) - (1 if otherEn.isSwamp else 0) >= _army(otherEn) + _army(move.dest) + 3):
+                            continue
                         path = Path(0 - nextNextDeficit)
                         path.add_next(adjacentTile)
                         path.add_next(move.source)

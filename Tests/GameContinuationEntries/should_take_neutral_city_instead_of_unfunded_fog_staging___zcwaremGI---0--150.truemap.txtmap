@@ -1,0 +1,61 @@
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+                    M         M    C48       M                   a2   a2   a2   a2   a3
+M         M              M                        M         M         a2   a2   M    a3
+M    M              b16  b2   M                                       M    M    a3   a3
+          M    M    b2   b2   M    b2   b2             M         M    a3   a3   a3   M
+     M         M    b2   bC4  C45  b2   M         a2   a2   M    M    a4   a3   a3   a2
+               M    bG10 b2   b2   b2   M         M    a3   a3   a3   a2   a2   C45  a2
+                    M    b2   b2   b2        M         M    a2   a2   a3   a2   a2   a2
+     M    b2   b2   b2   b2   M    b2   C40                 M    a2   a2   a2   a2   aG14
+     M    M    b2   b2   b2   b2   b2             M              M    a3   a2   a2   a2
+          M    b2   a7   a2   b2   b2   M    a2        M    M    M    C40  a2   C44  a2
+M    M    b2   b2   b2   a2        b2   b2   a2   a2   a2   a2   a2   a2   a2   a2   a2
+          b2   b2   b2   a2   b2   a2   a1   M    a2   a2   M         C48  a2   M    M
+                         a2   a2   a2   a2   a2   a2   a2        M         a2
+     M                   b2   M    M         M              M                   M
+                         b2                  M                                       M
+     M    M    M         M                   M    M
+M              M                                       M
+M    M    M         M         M    C46       M              C46
+
+M                                  M                        M    M
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+turn=150
+player_index=0
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=1
+mode=1v1
+aUsername=Human.exe
+aStars=75
+aScore=170
+aTiles=69
+aStandingArmy=101
+aCityCount=1
+aGeneral=17,7
+aDead=False
+aLeftGame=False
+aLeftGameTurn=-1
+aAggressionFactor=0
+aDelta25Tiles=23
+aDelta25Score=75
+aCityGainedTurn=0
+aCityLostTurn=0
+aLastSeenMoveTurn=150
+aKnowsKingLocation=False
+bUsername=abibasi
+bStars=69
+bScore=104
+bTiles=40
+bStandingArmy=64
+bCityCount=2
+bGeneral=4,5
+bDead=False
+bLeftGame=True
+bLeftGameTurn=445
+bAggressionFactor=95.0
+bDelta25Tiles=-5
+bDelta25Score=10
+bCityGainedTurn=138
+bCityLostTurn=134
+bLastSeenMoveTurn=144
+bKnowsKingLocation=False

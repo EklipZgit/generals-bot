@@ -4072,6 +4072,38 @@ class DefenseTests(TestBase):
         simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=1)
         self.assertNoFriendliesKilled(map, general)
 
+    def test_should_gather_to_defensive_line_and_defend_city_and_general(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_gather_to_defensive_line_and_defend_city_and_general___OLLl09e35---0--479.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_gather_to_defensive_line_and_defend_city_and_general___OLLl09e35---0--479.truemap.txtmap'
+        turns = 25
+        for enPathName, enPath, frProof in [
+            ('replay_enemy_line',
+                '12,10->9,10->9,11->7,11->7,14->6,14->6,16->5,16->5,17->4,17->4,19->1,19->1,18  4,19->5,19  4,8->4,9  3,7->4,7  5,10->5,9',
+                '0,16->0,17->2,17  0,20->2,20  2,20->2,19  2,10->2,17  2,17->2,19->4,19  none  none  none  none  none  none  none  none'),
+            ('top_city_then_general',
+                '12,10->7,10->7,9->2,9->2,12->0,12->0,20',
+                '0,16->0,17->2,17  0,20->2,20  2,12->2,11  2,10->2,11  2,20->1,20->0,20  3,11->2,11  2,17->1,17->1,18->1,19->1,20->0,20  0,11->1,11  none  none  1,11->2,11  none  none  none  none  none  none'),
+        ]:
+            with self.subTest(enPath=enPathName):
+                map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 479, fill_out_tiles=True)
+                rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=479)
+                self.enable_search_time_limits_and_disable_debug_asserts()
+                simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+                # replay moves for the 25 turns after turn 479
+                # simHost.queue_player_moves_str(general.player, '12,13->13,13  12,12->12,11  13,13->15,13  15,8->15,9  8,17->9,17->9,16  2,15->2,14  7,10->7,11  2,11->2,9->8,9  0,20->1,20  8,9->8,7  1,20->1,19  2,16->2,17  2,9->2,10  8,7->10,7')  # replay line for Human.exe
+                simHost.queue_player_moves_str(enemyGeneral.player, enPath)
+                # proof
+                # simHost.queue_player_moves_str(general.player, frProof)
+
+                bot = self.get_debug_render_bot(simHost, general.player)
+                playerMap = simHost.get_player_map(general.player)
+
+                self.begin_capturing_logging()
+                winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=turns)
+                self.assertNoFriendliesKilled(map, general)
+                self.assertOwned(general.player, map.GetTile(2, 11))
+
 # Defense baseline history (counts may include subtests in older entries)
 # 31f - 62p - 4skip
 

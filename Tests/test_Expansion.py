@@ -3746,7 +3746,11 @@ bot_target_player=1
         simHost.queue_player_moves_str(enemyGeneral.player, '1,11->1,10->4,10->4,8->6,8->6,9->7,9->7,10->9,10->9,11->10,11->10,15  0,12->1,12->1,14->2,14->2,16->3,16->3,17->7,17  3,12->4,12  7,17->6,17->6,16')  # replay moves: zzd_bot EK
         # simHost.queue_player_moves_str(general.player, '12,9->12,10->11,10->11,11->10,11->10,13->11,13->10,13->10,15->11,15->11,17->6,17  13,9->12,9->12,10->11,10->11,11->9,11->9,10->7,10->7,9->6,9->6,8->1,8  13,9->13,10->12,10')  # replay line for Human.exe (+1 tileDiff, 38 vs 37)
         # proof: (+6 tileDiff, 43 vs 37)
-        # simHost.queue_player_moves_str(general.player, '10,13->11,13->11,14  10,15->11,15  13,9->12,9->12,10->11,10->11,11->9,11->9,10->7,10  13,9->16,9->16,10->17,10->17,12  13,9->16,9->16,6')
+        # simHost.queue_player_moves_str(general.player, '10,13->11,13->11,14  10,15->11,15  13,9->12,9->12,10->11,10->11,11->9,11->9,10->7,10  13,9->18,9->18,13  13,9->16,9->16,10->17,10->17,12  7,10->7,9->6,9  13,9->16,9->16,6')
+        # ok, this yields +8
+        # simHost.queue_player_moves_str(general.player, '10,15->10,11  13,9->12,9->12,10->11,10->11,11->9,11->9,10->7,10->7,9->6,9->6,8->5,8  13,9->18,9->18,14->16,14  13,9->16,9->16,10z->17,10->17,11  16,9->16,6')
+        # ok this yields +7. So the moral here is that capping those extra enemy tiles early is important as long as the enemy doesn't recapture them.
+        # simHost.queue_player_moves_str(general.player, '10,13->11,13->11,14  10,15->11,15  13,9->12,9->12,10->11,10->11,11->9,11->9,10->7,10->7,9->6,9  13,9->18,9->18,14  13,9->16,9->16,10->17,10->17,12  13,9->16,9->16,6')
         bot = self.get_debug_render_bot(simHost, general.player)
         playerMap = simHost.get_player_map(general.player)
 
@@ -3759,11 +3763,6 @@ bot_target_player=1
                 return
             move = simHost.sim.moves_history[-1][general.player]
             movesByTurn[moveTurn] = None if move is None else ((move.source.x, move.source.y), (move.dest.x, move.dest.y))
-            if moveTurn < 85 and move is not None:
-                self.assertNotEqual(
-                    (6, 9),
-                    (move.dest.x, move.dest.y),
-                    f't{moveTurn}: must not push to 6,9 before turn 85 (got {move})')
 
         simHost.run_between_turns(record_and_guard_moves)
 

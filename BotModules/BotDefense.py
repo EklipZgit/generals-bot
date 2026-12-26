@@ -106,6 +106,16 @@ class BotDefense:
                             allForward = False
             return leaves, allForward
 
+        def _strip_forbidden_subtrees(
+                nodes: typing.List[GatherTreeNode],
+                forbidden: typing.Set[Tile]) -> None:
+            """Detach every child subtree rooted at a forbidden tile. prune_mst_to_army_with_values
+            only applies invalidMoveFunc to leaves, so a forbidden tile with children would still
+            have its subtree army counted toward minArmy until it became the last leaf."""
+            for node in nodes:
+                node.children = [c for c in node.children if c.tile not in forbidden]
+                _strip_forbidden_subtrees(node.children, forbidden)
+
         criticalLeaves, allForward = _collect_time_critical_leaves(prunedGatherNodes)
 
         # Tests/test_CityGather.py::CityGatherTests.test_should_capture_nearby_neutral_city_instead_of_oscillating_on_distant_threat:
@@ -132,11 +142,16 @@ class BotDefense:
 
             for _ in range(4):
                 alternativeNodes = GatherTreeNode.clone_nodes(gatherNodes)
+                _strip_forbidden_subtrees(alternativeNodes, forbiddenTiles)
+                teams = MapBase.get_teams_array(bot._map)
+                _, strippedValue = Gather.recalculate_tree_values([], alternativeNodes, None, bot.general.player, teams)
+                if strippedValue < survivalThreshold:
+                    break
                 alternativeTurns, alternativeValue, alternativePruned = Gather.prune_mst_to_army_with_values(
                     alternativeNodes,
                     survivalThreshold + 1,
                     bot.general.player,
-                    MapBase.get_teams_array(bot._map),
+                    teams,
                     bot._map.turn,
                     invalidMoveFunc=invalidForbiddenMoveFunc,
                     preferPrune=bot.expansion_plan.preferred_tiles if bot.expansion_plan is not None else None,

@@ -1813,7 +1813,7 @@ class EnemyTerritoryExplorationContinuationUnitTests(unittest.TestCase):
         badA = self._tile(1, 20, player=0, army=25)
         badB = self._tile(1, 21, player=0, army=2)
         badC = self._tile(2, 21, player=1, army=2, adjacents=[f1])
-        badD = self._tile(2, 20, player=1, army=2, adjacents=[f2])
+        badD = self._tile(2, 20, player=1, army=2, adjacents=[f2, f3])
         badPath = Path()
         for tile in (badA, badB, badC, badD):
             badPath.add_next(tile)

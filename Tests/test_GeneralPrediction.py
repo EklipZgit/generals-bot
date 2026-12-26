@@ -1814,3 +1814,184 @@ class GeneralPredictionTests(TestBase):
         # the real general must be found and taken - the whole point of the sweep
         self.assertOwned(general.player, hGeneral)
         self.assertNoFriendliesKilled(map, general)
+
+    # Regression: live t189 (replay Xudkn_p1k) our 15,7->16,7 capture created the
+    # newly-visible neighbor (17,6); the (17,7) fog emergence then doubled 61->122
+    # via ATTK DELTA SCAN(FOG) and the tracker over-limited, pinning wrong general
+    # (17,5) and eliminating the true enemy general at (22,3).
+    def test_should_not_over_limit_enemy_general_from_doubled_fog_emergence(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_over_limit_enemy_general_from_doubled_fog_emergence___Xudkn_p1k---0--188.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_over_limit_enemy_general_from_doubled_fog_emergence___Xudkn_p1k---0--188.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 188, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=188)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 2 turns after turn 188
+        # Repro trigger, not a proof: queueing our real t189 move performs the
+        # 15,7->16,7 capture whose reveal of (17,6) drives the doubled emergence.
+        simHost.queue_player_moves_str(general.player, '15,7->16,7  16,14->17,14')
+        simHost.queue_player_moves_str(enemyGeneral.player, '18,7->16,7')  # replay moves: zzd_bot EK
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=1)
+        self.assertNoFriendliesKilled(map, general)
+
+        validPositions = bot.armyTracker.valid_general_positions_by_player[enemyGeneral.player]
+        validTiles = [str(t) for t in map.get_all_tiles() if validPositions[t]]
+        logbook.info(f'valid general positions for enemy p{enemyGeneral.player} after t189 event: {len(validTiles)} -> {validTiles}')
+
+        # The tracker must not pin a wrong general nor eliminate the true one.
+        self.assertIsNone(
+            playerMap.generals[enemyGeneral.player],
+            'enemy general should not be known/pinned after the doubled fog emergence')
+        self.assertValidGeneralPositionXY(bot, enemyGeneral.x, enemyGeneral.y, enemyGeneral.player)
+        self.assertGreater(
+            len(validTiles),
+            1,
+            f'enemy should have multiple valid general candidates, not a single pinned tile: {validTiles}')
+
+    # Regression: live t898 (replay Kvi7-qqBQ) our 18,7->18,6 step revealed the
+    # 1-army emergence at (18,5); _get_known_non_general_fog_tile_extra_army
+    # slashed armyInFog 187->2 and WHOO LIMITING GENERAL BY 1 pinned wrong
+    # general (18,4), eliminating the true enemy general at (17,3).
+    def test_should_not_over_limit_enemy_general_from_inflated_fog_tile_queue_on_small_emergence(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_over_limit_enemy_general_from_inflated_fog_tile_queue_on_small_emergence___Kvi7-qqBQ---1--897.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_over_limit_enemy_general_from_inflated_fog_tile_queue_on_small_emergence___Kvi7-qqBQ---1--897.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 897, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=897)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 2 turns after turn 897
+        simHost.queue_player_moves_str(enemyGeneral.player, '13,10->14,10  17,1->17,2')  # replay moves: zzd_bot EK
+        # Repro trigger, not a proof: our real t898 move 18,7->18,6 reveals (18,5),
+        # the emergence tile whose inflated fog-queue accounting caused the pin.
+        simHost.queue_player_moves_str(general.player, '18,7->18,5')
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=1)
+        self.assertNoFriendliesKilled(map, general)
+
+        validPositions = bot.armyTracker.valid_general_positions_by_player[enemyGeneral.player]
+        validTiles = [str(t) for t in map.get_all_tiles() if validPositions[t]]
+        logbook.info(f'valid general positions for enemy p{enemyGeneral.player} after t898 event: {len(validTiles)} -> {validTiles}')
+
+        # The tracker must not pin a wrong general nor eliminate the true one.
+        self.assertIsNone(
+            playerMap.generals[enemyGeneral.player],
+            'enemy general should not be known/pinned after the small-emergence over-limit')
+        self.assertValidGeneralPositionXY(bot, enemyGeneral.x, enemyGeneral.y, enemyGeneral.player)
+        self.assertGreater(
+            len(validTiles),
+            1,
+            f'enemy should have multiple valid general candidates, not a single pinned tile: {validTiles}')
+
+    # Regression: live t378 (replay 3_MetJfqc) the enemy's 7,17->8,17 emergence
+    # hit BOTH armyInFog 51->0 (WHOO LIMITING BY 1 at 8,17) and
+    # BC emgnce 99 VS 90 (UNDEREST BY 9, CONF WITHIN 2), pinning wrong general
+    # (7,18) and eliminating the true enemy general at (4,20).
+    def test_should_not_over_limit_enemy_general_when_emergence_exceeds_expected_fog_estimate(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_over_limit_enemy_general_when_emergence_exceeds_expected_fog_estimate___3_MetJfqc---1--377.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_over_limit_enemy_general_when_emergence_exceeds_expected_fog_estimate___3_MetJfqc---1--377.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 377, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=377)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 2 turns after turn 377
+        simHost.queue_player_moves_str(enemyGeneral.player, '7,17->8,17->8,16')  # replay moves: zzd_bot EK
+        # simHost.queue_player_moves_str(general.player, '4,9->5,9  6,3->7,3')  # replay line for Human.exe
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=1)
+        self.assertNoFriendliesKilled(map, general)
+
+        validPositions = bot.armyTracker.valid_general_positions_by_player[enemyGeneral.player]
+        validTiles = [str(t) for t in map.get_all_tiles() if validPositions[t]]
+        logbook.info(f'valid general positions for enemy p{enemyGeneral.player} after t378 event: {len(validTiles)} -> {validTiles}')
+
+        # The tracker must not pin a wrong general nor eliminate the true one.
+        self.assertIsNone(
+            playerMap.generals[enemyGeneral.player],
+            'enemy general should not be known/pinned after the emergence estimate over-limit')
+        self.assertValidGeneralPositionXY(bot, enemyGeneral.x, enemyGeneral.y, enemyGeneral.player)
+        self.assertGreater(
+            len(validTiles),
+            1,
+            f'enemy should have multiple valid general candidates, not a single pinned tile: {validTiles}')
+
+    # Regression: live t383 (replay QKotbvgI4) our 13,14->13,15 capture revealed
+    # (14,16) where the enemy's 14,15->14,16 move landed; the tracker's expected
+    # fog pool lagged the true pool (av=13 vs tr=200) and BC emgnce 92 VS
+    # 44+cityWaste3 (UNDEREST BY 48, CONF WITHIN 2) eliminated the true enemy
+    # general at (18,15).
+    def test_should_not_over_limit_enemy_general_when_expected_fog_pool_lags_true_pool(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_over_limit_enemy_general_when_expected_fog_pool_lags_true_pool___QKotbvgI4---1--382.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_over_limit_enemy_general_when_expected_fog_pool_lags_true_pool___QKotbvgI4---1--382.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 382, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=382)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 2 turns after turn 382
+        simHost.queue_player_moves_str(enemyGeneral.player, '14,15->14,16->14,15')  # replay moves: zzd_bot EK
+        # Repro trigger, not a proof: our real t383 move 13,14->13,15 captures the
+        # tile whose reveal exposes (14,16), the enemy emergence that fired BC emgnce.
+        simHost.queue_player_moves_str(general.player, '13,14->13,15  13,11->12,11')
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=1)
+        self.assertNoFriendliesKilled(map, general)
+
+        # The tracker must not pin a wrong general nor eliminate the true one.
+        self.assertIsNone(
+            playerMap.generals[enemyGeneral.player],
+            'enemy general should not be known/pinned after the fog-pool-lag over-limit')
+        self.assertValidGeneralPositionXY(bot, enemyGeneral.x, enemyGeneral.y, enemyGeneral.player)
+
+    # Regression: live t137 (replay PjtWcXUZg) after a 57-stack walked back into
+    # fog at t134 the tracker had av=60, tr=61, ct=4 and fired
+    # BC emgnce 62 VS 64+cityWaste0 (CONF WITHIN 8) at (10,14) with zero
+    # UNDEREST, still eliminating the true enemy general at (6,19).
+    def test_should_not_over_limit_enemy_general_from_expected_est_after_fog_reemergence(self):
+        debugMode = not TestBase.GLOBAL_BYPASS_REAL_TIME_TEST and True
+        mapFile = 'GameContinuationEntries/should_not_over_limit_enemy_general_from_expected_est_after_fog_reemergence___PjtWcXUZg---1--136.txtmap'
+        trueMapFile = 'GameContinuationEntries/should_not_over_limit_enemy_general_from_expected_est_after_fog_reemergence___PjtWcXUZg---1--136.truemap.txtmap'
+        map, general, enemyGeneral = self.load_map_and_generals(trueMapFile, 136, fill_out_tiles=True)
+
+        rawMap, _ = self.load_map_and_general(mapFile, respect_undiscovered=True, turn=136)
+
+        self.enable_search_time_limits_and_disable_debug_asserts()
+        simHost = GameSimulatorHost(map, player_with_viewer=general.player, playerMapVision=rawMap, allAfkExceptMapPlayer=True)
+        # replay moves for the 2 turns after turn 136
+        simHost.queue_player_moves_str(enemyGeneral.player, '10,14->10,12')  # replay moves: zzd_bot EK
+        # simHost.queue_player_moves_str(general.player, '21,8->22,8  7,15->7,16')  # replay line for Human.exe
+        bot = self.get_debug_render_bot(simHost, general.player)
+        playerMap = simHost.get_player_map(general.player)
+
+        self.begin_capturing_logging()
+        winner = simHost.run_sim(run_real_time=debugMode and not self.GLOBAL_BYPASS_RENDERING, turn_time=0.25, turns=1)
+        self.assertNoFriendliesKilled(map, general)
+
+        # The tracker must not pin a wrong general nor eliminate the true one.
+        self.assertIsNone(
+            playerMap.generals[enemyGeneral.player],
+            'enemy general should not be known/pinned after the fog re-emergence over-limit')
+        self.assertValidGeneralPositionXY(bot, enemyGeneral.x, enemyGeneral.y, enemyGeneral.player)

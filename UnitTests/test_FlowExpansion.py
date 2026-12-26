@@ -14,6 +14,7 @@ from BehaviorAlgorithms.FlowExpansion import ArmyFlowExpanderV2
 from BehaviorAlgorithms.IterativeExpansion import ArmyFlowExpander, IslandFlowNode, FlowGraphMethod
 from BoardAnalyzer import BoardAnalyzer
 from Gather import GatherDebug, GatherCapturePlan
+from Gather.GatherCaptureGroupKnapsacker import EnemyCoreSinkConfig
 from Sim.GameSimulator import GameSimulatorHost
 from TestBase import TestBase
 from ViewInfo import ViewInfo
@@ -3321,10 +3322,9 @@ player_index=0
         self.assertNotIn(-pocket_island_two.unique_id, arc_node_ids)
 
     def test_core_sink__preserves_high_army_gather_tiers_and_credits_regen(self):
-        # The enemy-core hard sink must keep high-army core-attacking gather tiers alive
+        # Core fog scoring must keep high-army core-attacking gather tiers alive
         # through Phase 3 instead of pruning them in favor of the tiny-army denser poke,
         # and friendly city/general regen over gather turns must be credited into surplus.
-        from Gather.GatherCaptureGroupKnapsacker import EnemyCoreSinkConfig
         rows = [
             ['aG1', 'a30', 'a5', 'a5', 'a5', 'a5', 'aC5', 'a2', 'b1', 'b1', 'bG1'],
         ]
@@ -3364,8 +3364,7 @@ player_index=0
         enemy_tiles = frozenset(t for t in map.players[enemyGeneral.player].tiles)
         expander.enemy_core_play_area = enemy_tiles
         expander.enemy_core_sink = EnemyCoreSinkConfig(
-            sink_by_meeting_turn={20: 25, 24: 25, 28: 25, 32: 25, 36: 25},
-            econ_bonus=10.0)
+            sink_by_meeting_turn={20: 25, 24: 25, 28: 25, 32: 25, 36: 25})
         expander._postprocess_flow_stream_gather_capture_lookup_pairs(lookup_tables)
         sink_max_gathered = 0
         sink_gather_entries = []

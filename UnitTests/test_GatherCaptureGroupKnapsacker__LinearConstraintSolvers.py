@@ -389,72 +389,108 @@ class GatherCaptureGroupKnapsackerLinearConstraintSolverTests(unittest.TestCase)
         # pure-capture baseline: excess 4 turns * 0.45 = 1.8 econ tax.
         self.assertEqual(int(round((10.0 - 4 * 0.45) * 100)), coefficients[3])
 
-    def _core_sink(self, sink: dict[int, int], bonus: float) -> EnemyCoreSinkConfig:
-        return EnemyCoreSinkConfig(sink_by_meeting_turn=sink, econ_bonus=bonus)
+    def test_enemy_core_sink_prices_shortfall_without_banning_the_push(self) -> None:
+        push = GenericTilePlanOption(
+            item='core', length=5, tileSet={self._tile(1)}, econValue=12.0,
+            attacks_enemy_core=True, core_surplus_army=22, core_meeting_turn=20)
+        fallback = GenericTilePlanOption(item='fallback', length=5, tileSet={self._tile(2)}, econValue=5.0)
+        sink = EnemyCoreSinkConfig({20: 28})
+        for solver in (PlanSolver.CpSat, PlanSolver.MpCbc, PlanSolver.MpScip):
+            with self.subTest(solver=solver):
+                result = solve_tile_plan_options([push, fallback], 5, solver, value_multiple=100, enemy_core_sink=sink)
+                self.assertEqual(['core'], result.chosen_items)
+                self.assertEqual(600, result.max_value)
 
-    def test_enemy_core_sink_blocks_small_core_attack_and_picks_non_core_fallback(self) -> None:
-        """A core-attacking option whose surplus cannot meet the sink is unselectable even
-        though its econ plus the intertwined bonus would otherwise dominate the fallback."""
+    def test_enemy_core_sink_can_make_the_non_core_fallback_better(self) -> None:
+        """The fallback wins on net econ even though the core bid starts higher."""
         options = [
             GenericTilePlanOption(item='small-core-poke', length=5, tileSet={self._tile(1)}, econValue=8.0,
-                                  attacks_enemy_core=True, core_surplus_army=10, core_meeting_turn=20),
+                                  attacks_enemy_core=True, core_surplus_army=24, core_meeting_turn=20),
             GenericTilePlanOption(item='non-core-fallback', length=5, tileSet={self._tile(2)}, econValue=6.0),
         ]
-        sink = self._core_sink({20: 50}, 4.0)
-        for solver in (PlanSolver.CpSat, PlanSolver.MpCbc):
+        sink = EnemyCoreSinkConfig({20: 28})
+        for solver in (PlanSolver.CpSat, PlanSolver.MpCbc, PlanSolver.MpScip):
             with self.subTest(solver=solver):
                 result = solve_tile_plan_options(options, 5, solver, value_multiple=100, enemy_core_sink=sink)
                 self.assertEqual(['non-core-fallback'], sorted(result.chosen_items))
-                # No bonus: max value is exactly the fallback's econ.
                 self.assertEqual(600, result.max_value)
 
-    def test_enemy_core_sink_collective_sum_across_two_disjoint_borders_earns_bonus_once(self) -> None:
-        """Two core attacks that each fall short alone satisfy the sink collectively, and
-        the intertwined bonus is earned exactly once, not per option."""
+    def test_enemy_core_sink_limits_losses_to_remaining_enemy_moves(self) -> None:
+        push = GenericTilePlanOption(
+            item='core', length=5, tileSet={self._tile(1)}, econValue=35.0,
+            attacks_enemy_core=True, core_surplus_army=10, core_meeting_turn=36)
+        sink = EnemyCoreSinkConfig({36: 80})
+        for solver in (PlanSolver.CpSat, PlanSolver.MpCbc, PlanSolver.MpScip):
+            with self.subTest(solver=solver):
+                result = solve_tile_plan_options([push], 5, solver, value_multiple=100, enemy_core_sink=sink)
+                self.assertEqual(['core'], result.chosen_items)
+                self.assertEqual(700, result.max_value)  # At most 14 recaptures, not 70 econ lost.
+
+    def test_enemy_core_sink_pools_same_bucket_army_without_flat_bonus(self) -> None:
+        """Neither push wins alone; at exactly enough army their capture econ stands."""
         options = [
             GenericTilePlanOption(item='border-a', length=3, tileSet={self._tile(1)}, econValue=5.0,
-                                  attacks_enemy_core=True, core_surplus_army=60, core_meeting_turn=20),
+                                  attacks_enemy_core=True, core_surplus_army=16, core_meeting_turn=20),
             GenericTilePlanOption(item='border-b', length=3, tileSet={self._tile(2)}, econValue=5.0,
-                                  attacks_enemy_core=True, core_surplus_army=50, core_meeting_turn=20),
+                                  attacks_enemy_core=True, core_surplus_army=12, core_meeting_turn=20),
         ]
-        sink = self._core_sink({20: 100}, 7.0)
-        for solver in (PlanSolver.CpSat, PlanSolver.MpCbc):
+        sink = EnemyCoreSinkConfig({20: 28})
+        for solver in (PlanSolver.CpSat, PlanSolver.MpCbc, PlanSolver.MpScip):
             with self.subTest(solver=solver):
+                for push in options:
+                    alone = solve_tile_plan_options([push], 3, solver, value_multiple=100, enemy_core_sink=sink)
+                    self.assertEqual([], alone.chosen_items)
                 result = solve_tile_plan_options(options, 6, solver, value_multiple=100, enemy_core_sink=sink)
                 self.assertEqual({'border-a', 'border-b'}, set(result.chosen_items))
-                # econ 5 + 5 + one-time bonus 7 = 17, not 24.
-                self.assertEqual(1700, result.max_value)
+                self.assertEqual(1000, result.max_value)
 
-    def test_enemy_core_sink_meeting_turn_bucket_enforces_matching_horizon_sink(self) -> None:
-        """An option arriving in bucket 20 is held to S[20], an option arriving in bucket 32
-        raises the requirement to S[32] for the combined selection."""
-        # Total surplus 35 + 40 = 75 < S[32] = 80: the bucket-32 option cannot join,
-        # but the bucket-20 option only needs S[20] = 30 and can go alone.
+    def test_enemy_core_sink_later_army_does_not_pay_for_an_earlier_contact(self) -> None:
+        """Late army can reinforce the later bucket without erasing the early deficit."""
         options = [
-            GenericTilePlanOption(item='early-core', length=3, tileSet={self._tile(1)}, econValue=4.0,
-                                  attacks_enemy_core=True, core_surplus_army=35, core_meeting_turn=20),
-            GenericTilePlanOption(item='late-core', length=3, tileSet={self._tile(2)}, econValue=4.0,
-                                  attacks_enemy_core=True, core_surplus_army=40, core_meeting_turn=32),
+            GenericTilePlanOption(item='early-core', length=3, tileSet={self._tile(1)}, econValue=9.0,
+                                  attacks_enemy_core=True, core_surplus_army=22, core_meeting_turn=20),
+            GenericTilePlanOption(item='late-core', length=3, tileSet={self._tile(2)}, econValue=8.0,
+                                  attacks_enemy_core=True, core_surplus_army=40, core_meeting_turn=36,
+                                  core_followup_tiles=frozenset({self._tile(3)})),
         ]
-        sink = self._core_sink({20: 30, 32: 80}, 5.0)
-        result = solve_tile_plan_options(options, 6, PlanSolver.CpSat, value_multiple=100, enemy_core_sink=sink)
-        self.assertEqual(['early-core'], sorted(result.chosen_items))
-        self.assertEqual(900, result.max_value)
+        sink = EnemyCoreSinkConfig({20: 28, 36: 36})
+        for solver in (PlanSolver.CpSat, PlanSolver.MpCbc, PlanSolver.MpScip):
+            with self.subTest(solver=solver):
+                result = solve_tile_plan_options(options, 7, solver, value_multiple=100, enemy_core_sink=sink)
+                self.assertEqual({'early-core', 'late-core'}, set(result.chosen_items))
+                self.assertEqual(1100, result.max_value)  # 17 econ minus 6, no bonus through the unfunded meeting.
 
-        # With 5 more surplus on the late option the collective 80 meets S[32] and both go.
-        options[1] = GenericTilePlanOption(item='late-core', length=3, tileSet={self._tile(2)}, econValue=4.0,
-                                         attacks_enemy_core=True, core_surplus_army=45, core_meeting_turn=32)
-        result = solve_tile_plan_options(options, 6, PlanSolver.CpSat, value_multiple=100, enemy_core_sink=sink)
-        self.assertEqual({'early-core', 'late-core'}, set(result.chosen_items))
-        self.assertEqual(1300, result.max_value)
+    def test_enemy_core_sink_extra_captures_need_army_turns_and_unclaimed_tiles(self) -> None:
+        first, second = self._tile(2), self._tile(3)
+        push = GenericTilePlanOption(
+            item='core', length=5, tileSet={self._tile(1)}, econValue=8.0,
+            attacks_enemy_core=True, core_surplus_army=34, core_meeting_turn=20,
+            core_followup_tiles=frozenset({first, second}))
+        claimed = GenericTilePlanOption(item='claimed', length=1, tileSet={first}, econValue=3.0)
+        spare_turn = GenericTilePlanOption(item='spare-turn', length=1, tileSet={self._tile(4)}, econValue=3.0)
+        sink = EnemyCoreSinkConfig({20: 28})
+        for solver in (PlanSolver.CpSat, PlanSolver.MpCbc, PlanSolver.MpScip):
+            with self.subTest(solver=solver):
+                result = solve_tile_plan_options([push], 7, solver, value_multiple=100, enemy_core_sink=sink)
+                self.assertEqual(1200, result.max_value)  # 6 spare army spends 2 turns on two extra captures.
+                result = solve_tile_plan_options([push, claimed], 8, solver, value_multiple=100, enemy_core_sink=sink)
+                self.assertEqual({'core', 'claimed'}, set(result.chosen_items))
+                self.assertEqual(1300, result.max_value)  # The claimed tile is not an extra capture.
+                result = solve_tile_plan_options([push, spare_turn], 6, solver, value_multiple=100, enemy_core_sink=sink)
+                self.assertEqual({'core', 'spare-turn'}, set(result.chosen_items))
+                self.assertEqual(1100, result.max_value)  # The other bid consumes the last turn.
+                push.core_surplus_army = 33
+                result = solve_tile_plan_options([push], 7, solver, value_multiple=100, enemy_core_sink=sink)
+                self.assertEqual(1000, result.max_value)  # 5 spare army only pays for one capture.
+                push.core_surplus_army = 34
 
-    def test_enemy_core_sink_bonus_not_earned_when_only_non_core_options_selected(self) -> None:
+    def test_enemy_core_sink_does_not_adjust_non_core_options(self) -> None:
         options = [
             GenericTilePlanOption(item='too-long-core', length=8, tileSet={self._tile(1)}, econValue=30.0,
                                   attacks_enemy_core=True, core_surplus_army=200, core_meeting_turn=20),
             GenericTilePlanOption(item='non-core', length=5, tileSet={self._tile(2)}, econValue=6.0),
         ]
-        sink = self._core_sink({20: 50}, 10.0)
+        sink = EnemyCoreSinkConfig({20: 50})
         result = solve_tile_plan_options(options, 5, PlanSolver.CpSat, value_multiple=100, enemy_core_sink=sink)
         self.assertEqual(['non-core'], sorted(result.chosen_items))
         self.assertEqual(600, result.max_value)

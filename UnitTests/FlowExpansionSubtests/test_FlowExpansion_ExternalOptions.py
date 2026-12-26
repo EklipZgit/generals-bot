@@ -18,7 +18,12 @@ from BehaviorAlgorithms.FlowExpansion import (
     EnrichedFlowTurnsEntry,
     ExternalPlanOption,
     FlowBorderPairKey,
+    FlowArmyTurnsLookupTable,
+    FlowTurnsEntry,
 )
+from BehaviorAlgorithms.First25ExpansionPlanOption import First25ExpansionPlanOption
+from BehaviorAlgorithms.Flow.FlowGraphModels import IslandFlowNode
+from BehaviorAlgorithms.LaunchPlanOption import LaunchPlanOption
 from BoardAnalyzer import BoardAnalyzer
 from Gather import GatherDebug
 from Interfaces.TilePlanInterface import TilePlanInterface
@@ -375,6 +380,58 @@ b1   bG1
     # -----------------------------------------------------------------------
     # External options in _solve_grouped_knapsack
     # -----------------------------------------------------------------------
+
+    def test_first25_conflicts_only_on_captures(self) -> None:
+        """F25 can share the general and a friendly transit tile, but cannot buy a capture twice."""
+        map_data = """
+|    |    |    |    |
+M    b1   M    M    M
+aG20 a4   a3   b1   bG1
+|    |    |    |    |
+"""
+        expander, _, builder = self._build_expander_through_phase3(map_data)
+        game_map = expander.map
+        general = game_map.At(0, 1)
+        transit = game_map.At(1, 1)
+        west = game_map.At(1, 0)
+        bridge = game_map.At(2, 1)
+        east = game_map.At(3, 1)
+        launch_path = Path.from_move(Move(general, transit))
+        launch_path.add_next(west)
+        launch = LaunchPlanOption(launch_path, 0, game_map.turn, 10.0)
+        f25 = First25ExpansionPlanOption([Move(general, transit), Move(transit, bridge), Move(bridge, east)], 5)
+        f25.econValue = 8.0
+        competing_f25 = First25ExpansionPlanOption(launch.get_move_list(), 5)
+        competing_f25.econValue = 9.0
+        external = expander._convert_additional_options_to_external([launch, f25, competing_f25], turns=5)
+        solution = expander._solve_grouped_knapsack([], 5, external, freed_turn_price=0.0)
+        self.assertCountEqual([launch, f25], [option.plan for option in solution.values()])
+
+        # Model an ordinary Flow branch that spends the same friendly army as the launch.
+        friendly = builder.tile_island_lookup.raw[general.tile_index]
+        transit_island = builder.tile_island_lookup.raw[transit.tile_index]
+        target = builder.tile_island_lookup.raw[west.tile_index]
+        gather_nodes = (IslandFlowNode(friendly, -19),)
+        if transit_island is not friendly:
+            gather_nodes += (IslandFlowNode(transit_island, -3),)
+        gather = FlowTurnsEntry(1, 0, 0.0, 0, 19, gather_nodes, (), None, 0, None, 0)
+        capture = FlowTurnsEntry(1, 3, 11.0, 16, 0, (), (IslandFlowNode(target, 3),), None, 0, None, 0)
+        flow = EnrichedFlowTurnsEntry(capture, gather, 1, 2, 5.5)
+        border = FlowBorderPairKey(friendly.unique_id, target.unique_id)
+        table = FlowArmyTurnsLookupTable(border, [], [], [], [], [flow])
+        solution = expander._solve_grouped_knapsack([table], 5, external, freed_turn_price=0.0)
+        self.assertIs(flow, solution[border])
+        self.assertCountEqual([f25], [option.plan for option in solution.values() if isinstance(option, ExternalPlanOption)])
+
+        # Ordinary launch keeps its friendly source/transit conflict against Flow even
+        # though its capture is disjoint from the flow capture target.
+        normal_path = Path.from_move(Move(general, transit))
+        normal = LaunchPlanOption(normal_path, 0, game_map.turn, 10.0)
+        normal.path.add_next(bridge)
+        normal.path.add_next(east)
+        normal_external = expander._convert_additional_options_to_external([normal], turns=5)
+        solution = expander._solve_grouped_knapsack([table], 5, normal_external, freed_turn_price=0.0)
+        self.assertEqual({border}, set(solution))
 
     def test_knapsack_with_external_option_included_in_solution(self):
         """An external option that fits within budget must appear in the solution."""

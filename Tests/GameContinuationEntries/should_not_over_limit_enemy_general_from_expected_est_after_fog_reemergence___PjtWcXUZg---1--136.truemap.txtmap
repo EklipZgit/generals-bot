@@ -1,0 +1,61 @@
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+M         M                                                                                    M
+                                                                           M
+                                   M    M                             M         M    M
+M              M         M                        M    M              M         M
+                                                                                               b2
+M    M                                  M                        M    M    M                   b2   b2   b2
+                    M                                                 M         M                   b1   b1   M
+               M              M         M                             M              M         M    C45  b2
+M         M    M         a2                  M    M                             C48                      b2
+          M              a2   a2   M    C48       M                                            C45  M    b1   b1
+          a2        M         a2                            b1   b1   M    M    b1                  M    b1   b1
+a2   a2   a2                  a1   a1        a1   a1   b1   b1   b1   b1   b1   b1   b1   M              b1   b1
+a2   M    M    M              a2   a2   b1   b1   b1   b1   M         b1   b1   b1   b1   b1   b1   M    b1   b1
+a1   a1        M    C45  b1   b1   b1   b1   a1   a3   M                   M    b1   b1   b1   C47  b1   b1
+     a1   a1   a1        b1   M    a2   M    M    a63  M    M                   M    b2   b2   b2   b2   b17  M
+     M         a1   a1   b1   b1   b5   b1   a1   a1   a1   M         M         b3   b1   b1   b2   M    bG12 b2
+     a2        M    a1   a1        a1   C47  a1   a1   a1                            M    b1   b2   b1   M    b2
+C45  a1   M    a2   M    a1   M    a1   a1   a1   a1                                 M         b1   b1   b2   b2
+M    a1   a1   a1   a1   a1   a1   a1   M    a1   a2        M         M         M              b1   M    b1   M
+     M    C43  M    a1   a1   aG6  M                   M         M         M              M              b1   C43
+|    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    |    
+turn=136
+player_index=1
+PATHABLE_CITY_THRESHOLD=10
+bot_target_player=0
+mode=1v1
+aUsername=zzd_bot EK
+aStars=72
+aScore=139
+aTiles=55
+aStandingArmy=84
+aCityCount=1
+aGeneral=6,19
+aDead=False
+aLeftGame=False
+aLeftGameTurn=-1
+aAggressionFactor=82.0
+aDelta25Tiles=3
+aDelta25Score=72
+aCityGainedTurn=0
+aCityLostTurn=0
+aLastSeenMoveTurn=134
+aKnowsKingLocation=False
+bUsername=Human.exe
+bStars=74
+bScore=121
+bTiles=72
+bStandingArmy=49
+bCityCount=1
+bGeneral=21,15
+bDead=False
+bLeftGame=True
+bLeftGameTurn=348
+bAggressionFactor=0
+bDelta25Tiles=43
+bDelta25Score=53
+bCityGainedTurn=0
+bCityLostTurn=0
+bLastSeenMoveTurn=136
+bKnowsKingLocation=False

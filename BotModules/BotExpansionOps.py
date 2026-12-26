@@ -1189,11 +1189,8 @@ class BotExpansionOps:
                     flowExpander.use_debug_asserts = False
 
                     try:
-                        # Enemy-side core play area hard sink: knapsack options attacking
-                        # the enemy half of the core play area may only be selected when
-                        # their collective surplus army meets the round fog-army risk at
-                        # the fixed meeting grid; satisfying the sink earns one
-                        # intertwined econ bonus. The army override matrix stays clean.
+                        # Price the round's fog-army forecast in the expansion knapsack.
+                        # The army override matrix stays clean.
                         armyOverrideMatrix = get_tile_army_mapmatrix(bot._map)
                         bonusCapturePointMatrixForFlow = bonusCapturePointMatrix
                         enemyCorePlayArea = None
@@ -1213,7 +1210,7 @@ class BotExpansionOps:
                             coreMatrix = bot.board_analysis.core_play_area_matrix.raw
                             aMap = bot.board_analysis.intergeneral_analysis.aMap.raw
                             bMap = bot.board_analysis.intergeneral_analysis.bMap.raw
-                            # Fog tiles only: the hard sink models hidden fog army;
+                            # Fog tiles only: the core sink models hidden fog army;
                             # visible tiles already expose their exact standing army.
                             enemyCorePlayAreaSet = frozenset(
                                 tile for tile in bot._map.pathable_tiles
@@ -1227,16 +1224,15 @@ class BotExpansionOps:
                             }
                             if len(enemyCorePlayAreaSet) > 0 and any(s > 0 for s in sinkByMeetingTurn.values()):
                                 enemyCorePlayArea = enemyCorePlayAreaSet
-                                econBonus = float(remainingCycleTurns) // 2
-                                enemyCoreSink = EnemyCoreSinkConfig(sink_by_meeting_turn=sinkByMeetingTurn, econ_bonus=econBonus)
+                                enemyCoreSink = EnemyCoreSinkConfig(sink_by_meeting_turn=sinkByMeetingTurn)
                                 firstM, lastM = min(sinkByMeetingTurn), max(sinkByMeetingTurn)
                                 if firstM == lastM:
-                                    bot.viewInfo.add_info_line(f'FE core sink @{firstM}: a{sinkByMeetingTurn[firstM]} e{econBonus:.1f}')
+                                    bot.viewInfo.add_info_line(f'FE core sink @{firstM}: a{sinkByMeetingTurn[firstM]}')
                                 else:
-                                    bot.viewInfo.add_info_line(f'FE core sink @{firstM}-{lastM}: a{sinkByMeetingTurn[firstM]}-{sinkByMeetingTurn[lastM]} e{econBonus:.1f}')
+                                    bot.viewInfo.add_info_line(f'FE core sink @{firstM}-{lastM}: a{sinkByMeetingTurn[firstM]}-{sinkByMeetingTurn[lastM]}')
                                 logbook.info(
                                     f'FE core sink detail: cycleTurn={cycleTurn} grid={sinkByMeetingTurn} '
-                                    f'coreTiles={len(enemyCorePlayAreaSet)} econBonus={econBonus:.2f}')
+                                    f'coreTiles={len(enemyCorePlayAreaSet)}')
 
 
                         # Tests/test_Expansion.py::ExpansionTests.test_should_flow_toward_enemy_chain_not_gather_off_attack_line:
@@ -3883,6 +3879,7 @@ class BotExpansionOps:
     def _get_expansion_plan_exploration_move(bot: EklipZBot, armyCutoff: int, negativeTiles: typing.Set[Tile]) -> Move | None:
         move = None
         maxPath: TilePlanInterface | None = None
+        maxEffectiveArmy = 0
         if bot.expansion_plan is None:
             return None
         for path in bot.expansion_plan.all_paths:
@@ -3893,12 +3890,20 @@ class BotExpansionOps:
             firstMove = path.get_first_move()
             if firstMove is None:
                 continue
-            if firstMove.source.army < armyCutoff:
+            effectiveArmy = Tile.get_move_half_amount(firstMove.source.army) if firstMove.move_half else firstMove.source.army
+            if effectiveArmy < armyCutoff:
+                continue
+            if bot._map.is_tile_friendly(firstMove.dest):
+                continue
+            if any(m is not None and bot._map.is_tile_friendly(m.dest) for m in path.get_move_list()):
                 continue
 
-            containsFogCount = 0
+            undiscoveredAdjTiles: set[Tile] = set()
             skip = False
             for tile in path.tileSet:
+                if tile != firstMove.source and bot._map.is_tile_friendly(tile):
+                    skip = True
+                    break
                 if tile in negativeTiles:
                     skip = True
                     break
@@ -3906,18 +3911,17 @@ class BotExpansionOps:
                 if distanceFromGen < 7 or (bot.territories.territoryDistances[bot.targetPlayer][tile] > 2 and not bot.armyTracker.valid_general_positions_by_player[bot.targetPlayer][tile]):
                     skip = True
                     break
-                for adj in tile.adjacents:
-                    if not adj.discovered:
-                        containsFogCount += 1
+                if tile != firstMove.source:
+                    for adj in tile.adjacents:
+                        if not adj.discovered:
+                            undiscoveredAdjTiles.add(adj)
 
-            if skip or containsFogCount < path.length:
+            if skip or len(undiscoveredAdjTiles) < path.length:
                 continue
 
-            maxPathMove = None
-            if maxPath is not None:
-                maxPathMove = maxPath.get_first_move()
-            if maxPath is None or maxPathMove is None or maxPathMove.source.army < firstMove.source.army:
+            if maxPath is None or maxEffectiveArmy < effectiveArmy:
                 maxPath = path
+                maxEffectiveArmy = effectiveArmy
 
         if maxPath is not None:
             move = maxPath.get_first_move()

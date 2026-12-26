@@ -1,4 +1,5 @@
 import os
+import sys
 import time
 
 import queue
@@ -17,8 +18,99 @@ import BotLogging
 from ViewInfo import ViewInfo
 from base.client.map import MapBase, Tile
 
+_TRUTHY_ENV_VALUES = frozenset(('1', 'true', 'yes', 'on'))
+_FALSY_ENV_VALUES = frozenset(('0', 'false', 'no', 'off'))
+_AGENT_OR_CI_ENV_VARS = (
+    'DEVIN_SESSION_ID',
+    'DEVIN_PROJECT_DIR',
+    'CLAUDECODE',
+    'CLAUDE_CODE',
+    'CODEX_CI',
+    'CODEX_SANDBOX',
+    'WINDSURF_SESSION',
+    'CASCADE_SESSION',
+    'CURSOR_AGENT',
+    'ZED_ENVIRONMENT',
+    'ZED_TERM',
+    'CI',
+    'GITHUB_ACTIONS',
+    'AI_AGENT',
+)
+_TEST_RUNNER_ARGV_MARKERS = (
+    '_jb_unittest_runner',
+    '_jb_pytest_runner',
+    'rununittestbaseline',
+    'unittest',
+    'pytest',
+)
+
+
+def _is_test_runner_process(modules=None, argv=None, environ=None) -> bool:
+    """Whether this process is a unit-test / pytest runner (not a live bot).
+
+    Live BotHost.py imports neither unittest nor pytest nor TestBase, so a
+    real game process returns False here and keeps its viewer normally.
+    """
+    if modules is None:
+        modules = sys.modules
+    if argv is None:
+        argv = sys.argv
+    if environ is None:
+        environ = os.environ
+    if ('unittest' in modules or 'pytest' in modules
+            or 'Tests.TestBase' in modules or 'TestBase' in modules):
+        return True
+    if environ.get('PYTEST_CURRENT_TEST'):
+        return True
+    if argv:
+        argv0 = str(argv[0]).lower()
+        if any(marker in argv0 for marker in _TEST_RUNNER_ARGV_MARKERS):
+            return True
+        for i, arg in enumerate(argv):
+            if (arg == '-m' and i + 1 < len(argv)
+                    and str(argv[i + 1]).lower() in ('unittest', 'pytest')):
+                return True
+    return False
+
+
+def is_bypass_ui_enabled(environ=None, modules=None, argv=None) -> bool:
+    """Default-safe UI-bypass policy.
+
+    An explicit bypass_ui/BYPASS_UI env value always wins (truthy -> bypass,
+    falsy -> keep UI). When unset, UI is bypassed everywhere EXCEPT a live
+    bot process and a PyCharm IDE Run/Debug launch carrying no agent/CI env
+    markers — so automated agents and CLI test runs can never pop a pygame
+    window, while a human's PyCharm Run still shows the viewer.
+    """
+    if environ is None:
+        environ = os.environ
+    if modules is None:
+        modules = sys.modules
+    if argv is None:
+        argv = sys.argv
+    raw = environ.get('bypass_ui')
+    if raw is None:
+        raw = environ.get('BYPASS_UI')
+    if raw is not None:
+        norm = raw.strip().lower()
+        if norm in _TRUTHY_ENV_VALUES:
+            return True
+        if norm in _FALSY_ENV_VALUES:
+            return False
+        # Unrecognized explicit value: fall through to auto-detection.
+    if not _is_test_runner_process(modules=modules, argv=argv, environ=environ):
+        return False
+    isPyCharmRun = (
+        environ.get('PYCHARM_HOSTED') == '1'
+        and not environ.get('TERMINAL_EMULATOR')
+        and not any(environ.get(v) for v in _AGENT_OR_CI_ENV_VARS)
+    )
+    return not isPyCharmRun
+
+
 # Statically evaluated at module load: when bypass_ui is true, no test/debug tooling should ever open a viewer window.
-BYPASS_UI = os.environ.get('bypass_ui', 'False') == 'True'
+_INITIAL_BYPASS_UI: bool = is_bypass_ui_enabled()
+BYPASS_UI: bool = _INITIAL_BYPASS_UI
 
 
 class ViewerHost(object):
@@ -37,7 +129,12 @@ class ViewerHost(object):
             minUpdateSleep: float = 0.0,
             noLog: bool = False
     ):
-        self._bypass: bool = BYPASS_UI
+        if BYPASS_UI is not _INITIAL_BYPASS_UI:
+            # A test patched BYPASS_UI directly (e.g. mock.patch(..., False)):
+            # honor the patched value verbatim.
+            self._bypass = bool(BYPASS_UI)
+        else:
+            self._bypass = is_bypass_ui_enabled()
         if self._bypass:
             self.on_click: typing.Callable[[Tile, bool], None] | None = onClick
             self._started: bool = False
@@ -272,6 +369,10 @@ class DebugLiveViewerHost(object):
             waitClick: bool = False,
             bypassPause: bool = False
     ):
+        if self.viewer_host._bypass:
+            if clearViewInfoAfter:
+                self.view_info.clear_for_next_turn()
+            return
         self.viewer_host.send_update_to_viewer(self.view_info, self.map, isComplete=False)
 
         if waitClick:
@@ -308,6 +409,8 @@ class DebugLiveViewerHost(object):
         @param closeDelay:
         @return:
         """
+        if self.viewer_host._bypass:
+            return
         waitClick = False
         if closeDelay is None:
             waitClick = True
@@ -326,6 +429,9 @@ class DebugLiveViewerHost(object):
         self.viewer_host.kill()
 
     def _hold_while_paused(self):
+        if self.viewer_host._bypass:
+            self._clicked = False
+            return
         while not self.viewer_host.check_viewer_closed() and self.paused and not self._clicked:
             # self.viewer_host.send_update_to_viewer(self.view_info, self.map, isComplete=False)
             time.sleep(0.1)
@@ -385,6 +491,8 @@ def get_renderable_view_info(map: MapBase) -> ViewInfo:
 def render_view_info_debug(titleString: str, infoString: str, map: MapBase, viewInfo: ViewInfo):
     viewer = ViewerHost(titleString, cell_width=None, cell_height=None, alignTop=False, alignLeft=False, noLog=True)
     viewer.noLog = True
+    if viewer._bypass:
+        return
     if infoString is not None:
         viewInfo.infoText = infoString
     viewer.start()

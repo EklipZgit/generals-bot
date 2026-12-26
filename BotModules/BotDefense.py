@@ -257,6 +257,31 @@ class BotDefense:
         return targetArmy
 
     @staticmethod
+    def _should_bank_deferred_intercept(
+            isSortieOffThreatenedTail: bool,
+            isCommittedGarrisonSource: bool,
+            bestCaseInterceptMoves: int | None,
+            threatTurns: int,
+            conflictingPlanVt: float,
+            interceptVt: float,
+    ) -> bool:
+        """Whether a deferred intercept may fill an empty defense move slot.
+
+        bestCaseInterceptMoves is the intercept option's earliest arrival
+        (None when there is no intercept option at all). A catch that cannot
+        land before the threat does (bct > threat.turns) is dead on arrival -
+        banking it steals the slot from the doomed-tail recapture it was meant
+        to enable (zcwaremGI t309).
+        """
+        return (
+            not isSortieOffThreatenedTail
+            and not isCommittedGarrisonSource
+            and (bestCaseInterceptMoves is None
+                or (bestCaseInterceptMoves <= threatTurns
+                    and conflictingPlanVt <= interceptVt
+                    and interceptVt > 1.0)))
+
+    @staticmethod
     def get_defense_moves(
             bot: EklipZBot,
             defenseCriticalTileSet: typing.Set[Tile],
@@ -933,12 +958,13 @@ class BotDefense:
                 # the corridor banks (13,20->13,19 vt 1.13, 13,19->13,18 vt 2.21) clear both
                 # bars - no overlapping pending plan and real value density - so this gate
                 # does not suppress them.
-                bankIntercept = (
-                    not isSortieOffThreatenedTail
-                    and not isCommittedGarrisonSource
-                    and (intOption is None
-                        or (conflictingPlanVt <= interceptVt
-                            and interceptVt > 1.0)))
+                bankIntercept = BotDefense._should_bank_deferred_intercept(
+                    isSortieOffThreatenedTail,
+                    isCommittedGarrisonSource,
+                    intOption.best_case_intercept_moves if intOption is not None else None,
+                    threat.turns,
+                    conflictingPlanVt,
+                    interceptVt)
             if bankIntercept:
                 logbook.info(
                     f'banking deferred def intercept {interceptMove} vs {str(threat.path.start.tile)}->{str(threat.path.tail.tile)} '

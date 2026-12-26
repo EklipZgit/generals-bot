@@ -52,10 +52,10 @@ from BotModules.BotTimings import BotTimings
 
 
 __unittest = True
-_overrideBypass = os.environ.get('bypass_ui', 'False') == 'True'
+_overrideBypass = ViewerProcessHost.is_bypass_ui_enabled()
 
 class TestBase(unittest.TestCase):
-    GLOBAL_BYPASS_REAL_TIME_TEST = False
+    GLOBAL_BYPASS_REAL_TIME_TEST = False or _overrideBypass
     GLOBAL_BYPASS_RENDERING = False or _overrideBypass or GLOBAL_BYPASS_REAL_TIME_TEST
     """Change to True to have NO TEST bring up a viewer at all"""
 

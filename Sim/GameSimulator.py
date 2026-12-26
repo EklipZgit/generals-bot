@@ -15,6 +15,7 @@ from PerformanceTimer import NS_CONVERTER
 from SearchUtils import count, where
 from Sim.TextMapLoader import TextMapLoader
 from Sim.MoveResolver import MoveResolver
+from Viewer import ViewerProcessHost
 from base.bot_base import create_thread
 from base.client.generals import ChatUpdate
 from base.client.map import MapBase, Tile, TILE_EMPTY, TILE_OBSTACLE, Score, TILE_FOG, TILE_MOUNTAIN, TileDelta
@@ -891,6 +892,8 @@ class GameSimulatorHost(object):
         @param turns:
         @return:
         """
+        if ViewerProcessHost.is_bypass_ui_enabled():
+            run_real_time = False
         self.give_players_perfect_initial_city_information()
         self.dropped_move_counts_by_player = [0 for player in self.sim.players]
 
@@ -966,6 +969,8 @@ class GameSimulatorHost(object):
         send_update_to_viewer site silently no-ops - debugMode then appears to
         do nothing.
         """
+        if ViewerProcessHost.is_bypass_ui_enabled():
+            return
         botHost: BotHostBase
         for botHost in self.bot_hosts:
             if botHost is None:

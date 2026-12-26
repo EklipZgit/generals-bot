@@ -1,6 +1,9 @@
 """Regression tests for viewer initialization and process-exit handling."""
 import io
+import json
+import os
 import queue
+import subprocess
 import sys
 import time
 import unittest
@@ -18,6 +21,7 @@ import logbook
 from base.client.map import MapBase
 from base.viewer import GeneralsViewer, MAX_RENDERED_BACKLOG_FRAMES
 from ViewInfo import ViewInfo
+from Viewer import ViewerProcessHost
 from Viewer.ViewerProcessHost import ViewerHost, _run_main_viewer_loop
 
 if sys.platform == 'win32':
@@ -330,6 +334,162 @@ class ViewerHostShutdownTests(unittest.TestCase):
             ready.close()
             if not child_closed:
                 child_ready.close()
+
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_HOOK_PATH = os.path.join(_REPO_ROOT, '.devin', 'hooks', 'enforce_bypass_ui.py')
+
+
+class BypassUiPolicyTests(unittest.TestCase):
+    """Verify the default-safe UI-bypass policy can never open a pygame window."""
+
+    __slots__ = ()
+
+    @staticmethod
+    def _is_bypass(environ, modules, argv):
+        return ViewerProcessHost.is_bypass_ui_enabled(
+            environ=environ, modules=modules, argv=argv)
+
+    def test_truthy_bypass_ui_wins_even_under_pycharm(self) -> None:
+        """Any truthy bypass_ui spelling bypasses, even with PYCHARM_HOSTED=1."""
+        for value in ('True', 'true', 'TRUE', '1', 'yes', 'on', 'On'):
+            with self.subTest(value=value):
+                self.assertTrue(self._is_bypass(
+                    {'bypass_ui': value, 'PYCHARM_HOSTED': '1'},
+                    {'unittest'}, ['python', '-m', 'unittest']))
+        # Uppercase BYPASS_UI is honored when lowercase bypass_ui is absent.
+        self.assertTrue(self._is_bypass(
+            {'BYPASS_UI': 'true'}, {'unittest'}, ['python', '-m', 'unittest']))
+
+    def test_falsy_bypass_ui_never_bypasses(self) -> None:
+        """An explicit falsy bypass_ui keeps the UI even inside a test process."""
+        for value in ('False', 'false', 'FALSE', '0', 'no', 'off', 'Off'):
+            with self.subTest(value=value):
+                self.assertFalse(self._is_bypass(
+                    {'bypass_ui': value}, {'unittest'}, ['python', '-m', 'unittest']))
+
+    def test_unset_bypass_ui_in_test_process_defaults_to_bypass(self) -> None:
+        """Unset bypass_ui inside a test runner bypasses UI by default."""
+        self.assertTrue(self._is_bypass(
+            {}, {'unittest'}, ['python', '-m', 'unittest']))
+
+    def test_unset_bypass_ui_pycharm_run_keeps_ui(self) -> None:
+        """A clean PyCharm Run/Debug launch (no agent/terminal markers) keeps UI."""
+        self.assertFalse(self._is_bypass(
+            {'PYCHARM_HOSTED': '1'}, {'unittest'}, ['python', '-m', 'unittest']))
+
+    def test_unset_bypass_ui_pycharm_plus_agent_marker_bypasses(self) -> None:
+        """PYCHARM_HOSTED=1 combined with any agent/terminal env var still bypasses."""
+        for var in ('ZED_TERM', 'CLAUDECODE', 'TERMINAL_EMULATOR', 'DEVIN_SESSION_ID'):
+            with self.subTest(var=var):
+                self.assertTrue(self._is_bypass(
+                    {'PYCHARM_HOSTED': '1', var: '1'},
+                    {'unittest'}, ['python', '-m', 'unittest']))
+
+    def test_unset_bypass_ui_live_bot_process_keeps_ui(self) -> None:
+        """A live bot process (no test modules, BotHost argv) keeps its viewer."""
+        self.assertFalse(self._is_bypass({}, set(), ['BotHost.py']))
+
+    def _probe_testbase_globals(self, extra_env):
+        """Import Tests.TestBase in a fresh interpreter and read its bypass flags."""
+        env = dict(os.environ)
+        strip = ('bypass_ui', 'BYPASS_UI', 'PYCHARM_HOSTED', 'TERMINAL_EMULATOR',
+                 'PYTEST_CURRENT_TEST') + tuple(ViewerProcessHost._AGENT_OR_CI_ENV_VARS)
+        for var in strip:
+            env.pop(var, None)
+        env['PYTHONPATH'] = os.path.join(_REPO_ROOT, 'Tests') + os.pathsep + _REPO_ROOT
+        env.update(extra_env)
+        code = ("import Tests.TestBase as T;"
+                "print('GLOBALS', T.TestBase.GLOBAL_BYPASS_REAL_TIME_TEST,"
+                " T.TestBase.GLOBAL_BYPASS_RENDERING)")
+        proc = subprocess.run(
+            [sys.executable, '-c', code], env=env,
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for line in proc.stdout.splitlines():
+            if line.startswith('GLOBALS '):
+                _, rt, ren = line.split()
+                return rt == 'True', ren == 'True'
+        self.fail('TestBase probe did not print GLOBALS line: ' + proc.stdout)
+
+    def test_testbase_globals_follow_bypass_policy_in_subprocess(self) -> None:
+        """TestBase GLOBAL_BYPASS_* flags mirror is_bypass_ui_enabled() per env."""
+        # bypass_ui completely unset + no PyCharm -> bypass on.
+        rt, ren = self._probe_testbase_globals({})
+        self.assertTrue(rt)
+        self.assertTrue(ren)
+        # Explicit lowercase truthy bypass_ui beats PYCHARM_HOSTED=1.
+        rt, ren = self._probe_testbase_globals({'bypass_ui': 'true', 'PYCHARM_HOSTED': '1'})
+        self.assertTrue(rt)
+        self.assertTrue(ren)
+        # Unset bypass_ui + clean PyCharm run -> UI kept (both flags False).
+        rt, ren = self._probe_testbase_globals({'PYCHARM_HOSTED': '1'})
+        self.assertFalse(rt)
+        self.assertFalse(ren)
+
+    def test_run_sim_and_start_viewers_noop_when_bypass_enabled(self) -> None:
+        """run_sim forces run_real_time off and start_viewers early-returns."""
+        from Sim.GameSimulator import GameSimulatorHost
+        host = GameSimulatorHost.__new__(GameSimulatorHost)
+        host.bot_hosts = []
+        host._between_turns_funcs = []
+        host.sim = mock.Mock()
+        host.sim.players = []
+        host.sim.is_game_over.return_value = True
+        host.give_players_perfect_initial_city_information = mock.Mock()
+        host.start_viewers = mock.Mock()
+        host.execute_turn = mock.Mock(return_value=0)
+        with mock.patch.object(
+                ViewerProcessHost, 'is_bypass_ui_enabled', return_value=True):
+            result = host.run_sim(run_real_time=True, turns=1)
+        self.assertEqual(result, 0)
+        host.start_viewers.assert_not_called()
+        _, kwargs = host.execute_turn.call_args
+        self.assertFalse(kwargs['run_real_time'])
+
+        # start_viewers must return before touching any bot host.
+        host2 = GameSimulatorHost.__new__(GameSimulatorHost)
+        host2.bot_hosts = [object()]  # would AttributeError if the loop ran
+        with mock.patch.object(
+                ViewerProcessHost, 'is_bypass_ui_enabled', return_value=True):
+            host2.start_viewers()
+
+    def _run_hook(self, command: str):
+        payload = json.dumps({'tool_input': {'command': command}})
+        proc = subprocess.run(
+            [sys.executable, _HOOK_PATH], input=payload,
+            capture_output=True, text=True, timeout=30)
+        return proc.returncode, proc.stdout
+
+    def test_hook_allows_compliant_and_non_test_commands(self) -> None:
+        """The hook permits bypass_ui=True runs, the baseline runner, py_compile, git."""
+        allowed = [
+            'bypass_ui=True python3.14 -m unittest UnitTests.test_Foo',
+            'PYTHONPATH=x bypass_ui=True python3.14 Tests/test_Bar.py',
+            'python3.14 RunUnittestBaseline.py Tests.test_Baz',
+            'python3.14 -m py_compile UnitTests/test_Foo.py',
+            'git status',
+            'python3.14 scratch/probe.py',
+        ]
+        for cmd in allowed:
+            with self.subTest(cmd=cmd):
+                code, out = self._run_hook(cmd)
+                self.assertEqual(code, 0, out)
+
+    def test_hook_blocks_test_runs_without_bypass_ui(self) -> None:
+        """The hook blocks test runs missing bypass_ui=True or spoofing UI."""
+        blocked = [
+            'python3.14 -m unittest UnitTests.test_Foo',
+            'python3.14 Tests/test_Bar.py',
+            'bypass_ui=False python3.14 -m unittest UnitTests.test_Foo',
+            'bypass_ui=0 python3.14 -m pytest tests/',
+            'PYCHARM_HOSTED=1 python3.14 -m unittest UnitTests.test_Foo',
+        ]
+        for cmd in blocked:
+            with self.subTest(cmd=cmd):
+                code, out = self._run_hook(cmd)
+                self.assertEqual(code, 2, (cmd, out))
+                self.assertIn('block', out)
 
 
 if __name__ == "__main__":

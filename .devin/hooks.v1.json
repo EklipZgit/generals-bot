@@ -1,0 +1,14 @@
+{
+  "PreToolUse": [
+    {
+      "matcher": "exec",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "python3.14 .devin/hooks/enforce_bypass_ui.py",
+          "timeout": 10
+        }
+      ]
+    }
+  ]
+}
